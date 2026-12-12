@@ -1,0 +1,221 @@
+"""VPS-side runtime checks, run as the ordinary Claude user, never as root."""
+from contextlib import ExitStack
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import runpy
+import selectors
+import shlex
+import subprocess
+import sys
+
+HOME = Path('/home/claude')
+BRIDGE = '/usr/local/bin/mac-project'
+LAUNCHER = str(HOME / '.local/bin/claude-mac')
+CLI = str(HOME / '.local/bin/claude')
+HOOK = str(HOME / '.claude/hooks/route-bash-to-mac.py')
+RUN = str(HOME / '.local/bin/mac-run')
+WRAPPERS = HOME / '.local/libexec/claude-mac'
+
+
+def check(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def invoke(argv, expected=0, stdin='', env=None):
+    result = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=25, env=env)
+    check(result.returncode == expected, '%s 退出码 %d，预期 %d' % (argv[0], result.returncode, expected))
+    return result.stdout.strip()
+
+
+def verified(path, checksums):
+    file = Path(path)
+    return (file.is_file() and not file.is_symlink() and
+            hashlib.sha256(file.read_bytes()).hexdigest() == checksums.get(path))
+
+
+def memory(path=Path('/proc/meminfo')):
+    try:
+        rows = path.read_text().splitlines()
+    except OSError:
+        return None
+    values = {}
+    for row in rows:
+        field = re.fullmatch(r'(MemTotal|MemAvailable):\s+(\d+) kB', row)
+        if field:
+            values[field[1]] = int(field[2]) // 1024
+    if values.get('MemTotal') and 'MemAvailable' in values:
+        return [values['MemAvailable'], values['MemTotal']]
+    return None
+
+
+def session_report(checksums):
+    sessions = None
+    if verified(LAUNCHER, checksums):
+        launcher = runpy.run_path(LAUNCHER)
+        sessions = launcher['active_sessions']((HOME / 'claude-vps-mac').resolve())
+    return {'sessions': sessions, 'memory': memory()}
+
+
+def connection(checksums):
+    result = {'mac': False, 'peer': None, 'cli': None}
+    result.update(session_report(checksums))
+    try:
+        result['cli'] = invoke([CLI, '--version'])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    if verified(BRIDGE, checksums):
+        try:
+            lines = invoke([BRIDGE, 'check']).splitlines()
+            peers = [line[6:] for line in lines if re.fullmatch(r'peer: [0-9a-f]{64}', line)]
+            if 'system: Darwin' in lines and len(peers) == 1:
+                result.update(mac=True, peer=peers[0])
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    return result
+
+
+def concurrent_channels(project, env):
+    """Keep both SSH commands waiting for input while the test SFTP mount is active."""
+    command = 'echo ready && read -r -t 20 line && test "$line" = release'
+    with ExitStack() as stack:
+        jobs = []
+        try:
+            for _ in range(2):
+                job = stack.enter_context(subprocess.Popen(
+                    [BRIDGE, 'exec', project, command], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE))
+                jobs.append(job)
+                with selectors.DefaultSelector() as events:
+                    events.register(job.stdout, selectors.EVENT_READ)
+                    check(events.select(15) and job.stdout.readline(16) == b'ready\n',
+                          'SSH 回连并发检查失败，请核对复用连接及 Mac 的 MaxSessions。')
+            sample = memory()
+            for job in jobs:
+                job.communicate(b'release\n', timeout=6)
+                check(job.returncode == 0, 'SSH 回连通道提前关闭或超时。')
+            return sample
+        finally:
+            for job in jobs:
+                if job.poll() is None:
+                    job.kill()
+
+
+def disconnect(project, env):
+    """Close only the new test channel. Its short-lived child must disappear on the Mac."""
+    with subprocess.Popen([BRIDGE, 'exec', project, 'sleep 60 & echo $!; wait'], env=env,
+                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE) as proc:
+        try:
+            with selectors.DefaultSelector() as events:
+                events.register(proc.stdout, selectors.EVENT_READ)
+                check(events.select(20), '未收到回连测试进程号。')
+                pid = proc.stdout.readline(32).strip()
+                check(pid.isdigit() and int(pid) > 1 and proc.poll() is None, '测试通道没有正常启动。')
+        finally:
+            proc.stdout.close()
+            proc.terminate()
+            try:
+                proc.wait(timeout=6)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        return int(pid)
+
+
+def exercise(project, session, peer, token):
+    env = dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session), MAC_PROJECT_PEER=peer,
+               USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
+    check(Path('source.txt').read_text() == token, 'SSHFS 读取结果不匹配。')
+    reply = Path('reply.txt')
+    original = '-' * len(token)
+    with reply.open('x') as handle:
+        handle.write(original)
+    check(reply.read_text() == original, 'SSHFS 写后读回失败。')
+    command = 'uname -s'
+    for mode, decision in (('bypassPermissions', 'allow'), ('default', 'ask')):
+        event = {'permission_mode': mode, 'tool_input': {'command': command}}
+        routed = json.loads(invoke(['/usr/bin/python3', HOOK], env=env, stdin=json.dumps(event)))['hookSpecificOutput']
+        argv = shlex.split(routed['updatedInput']['command'])
+        check(routed.get('permissionDecision') == decision and argv == [RUN, command],
+              'Hook 改写或权限决策不符合 %s 模式。' % mode)
+    check(invoke(argv, env=env) == 'Darwin', 'mac-run 未返回 Darwin。')
+    # Change the same file on the Mac without changing its length. A cached
+    # read on the VPS must not pass just because the file size is unchanged.
+    update = ('test -f reply.txt && test ! -L reply.txt && test "$(cat reply.txt)" = ' + original
+              + ' && printf %s ' + shlex.quote(token[::-1]) + ' > reply.txt')
+    invoke([RUN, update], env=env)
+    check(reply.read_text() == token[::-1], 'Mac 等长改写后，SSHFS 未读到最新内容。')
+    local = invoke(['/usr/bin/python3', HOOK], env=env,
+                   stdin=json.dumps({'tool_input': {'command': 'uname -s #vps'}}))
+    check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
+    # Only the random test repository may belong to another Mac account.
+    check(invoke(['git', '-c', 'safe.directory=' + str(session), 'rev-parse', '--show-toplevel'], env=env)
+          == str(session), 'Git 项目路径映射失败。')
+    files = invoke(['rg', '--no-config', '--files', '-g', 'source.txt', str(session)], env=env)
+    check(files == str(session / 'source.txt'), 'rg 文件搜索或路径映射失败。')
+    matches = invoke(['rg', '--no-config', '--no-filename', '-F', token, 'source.txt'], env=env)
+    check(matches == token, 'rg 内容搜索不匹配。')
+    invoke(['rg', '--no-config', '-F', 'absent-' + token, 'source.txt'], expected=1, env=env)
+    return disconnect(project, env)
+
+
+def deep(request):
+    project, token = request['project'], request['token']
+    check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
+          '只允许检查本次创建的临时目录。')
+    for path in (LAUNCHER, BRIDGE, RUN, HOOK, str(WRAPPERS / 'rg'), str(WRAPPERS / 'git')):
+        check(verified(path, request['checksums']), '组件与仓库不同，跳过深度检查 ' + path)
+    launcher = runpy.run_path(LAUNCHER)
+    key = hashlib.sha256(project.encode()).hexdigest()
+    control = (HOME / 'claude-vps-mac').resolve()
+    session = control / 'projects' / key
+    peer = invoke([BRIDGE, 'check', project])
+    check(re.fullmatch('[0-9a-f]{64}', peer) and peer == request['peer'],
+          'Mac 回连身份已变化，请重新体检。')
+    check(session not in launcher['mounts']() and not os.path.lexists(session), '临时挂载点已存在。')
+    source = ('fuse.sshfs', 'mac-project-' + key + '-' + peer)
+    try:
+        launcher['mount_project'](project, session, peer)
+        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_PEER=peer))
+        pid = exercise(project, session, peer, token)
+    finally:
+        os.chdir(HOME)
+        cleanup(launcher, control, session, source)
+    check(invoke([CLI, '--version']) == request['cli'], '体检期间 CLI 版本变化，请重新运行 doctor --deep。')
+    return {'pid': pid, 'memory': sample}
+
+
+def cleanup(launcher, control, session, source):
+    lockfile = control / 'mounts' / (session.name + '.lock')
+    if not lockfile.is_file():
+        return
+    with lockfile.open('r') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        current = launcher['mounts']().get(session)
+        if current:
+            check(current == source, '临时挂载来源已变化，未卸载。')
+            invoke(['/usr/bin/fusermount3', '-u', str(session)])
+            check(session not in launcher['mounts'](), '临时项目仍在挂载。')
+        if session.exists():
+            session.rmdir()
+    lockfile.unlink()
+
+
+if __name__ == '__main__':
+    try:
+        check(os.geteuid() != 0 and Path.home() == HOME, '请使用 VPS 普通账号 claude。')
+        os.chdir(HOME)
+        data = json.load(sys.stdin)
+        action = sys.argv[1]
+        if action == 'deep':
+            result = deep(data)
+        elif action == 'sessions':
+            result = session_report(data['checksums'])
+        else:
+            result = connection(data['checksums'])
+        print(json.dumps(result))
+    except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
+        sys.exit(str(error))

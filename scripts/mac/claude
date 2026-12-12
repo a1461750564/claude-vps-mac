@@ -30,6 +30,11 @@ def load_config(config=None, *, include_mosh=False):
             raise ValueError('mosh must be true or false')
         if not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', alias):
             raise ValueError('Invalid SSH alias')
+        daily = config.get('session_ssh_alias')
+        if 'session_ssh_alias' in config and (
+                not isinstance(daily, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', daily)
+                or daily.lower() == alias.lower()):
+            raise ValueError('session_ssh_alias 必须是独立的日常 SSH 别名')
         if address not in ipaddress.ip_network('100.64.0.0/10'):
             raise ValueError('Expected a Tailscale IPv4 address')
         if (not isinstance(host_key, str) or host_key == '__VPS_PUBLIC_HOSTNAME_OR_IP__'
@@ -38,7 +43,32 @@ def load_config(config=None, *, include_mosh=False):
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise SystemExit('Claude Mac launcher configuration error at %s: %s' % (path, error))
     entry = (alias, str(address), host_key)
-    return (*entry, mosh) if include_mosh else entry
+    return (*entry, mosh, daily) if include_mosh else entry
+
+
+def ssh_options(host_key, daily):
+    options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes']
+    if daily:
+        # Never reuse the management master, even with a shared ControlPath in Host *.
+        options += ['-o', 'User=claude', '-o', 'ControlPath=~/.ssh/claude-session-%C',
+                    '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes']
+    return options
+
+
+def check_login(settings):
+    admin, address, host_key, _, daily = settings
+    if not daily:
+        return 'WARN', '旧配置沿用管理入口 %s，建议配置 session_ssh_alias' % admin
+    command = 'test "$HOME" = /home/claude && test "$(/usr/bin/id -u)" != 0 && /usr/bin/id -un'
+    try:
+        result = subprocess.run(['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                                 '-o', 'HostName=' + address, *ssh_options(host_key, daily), daily, command],
+                                stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return 'FAIL', '日常 SSH 检查失败 %s (%s)' % (daily, type(error).__name__)
+    if result.returncode or result.stdout.strip() != 'claude':
+        return 'FAIL', '日常 SSH 未核实 claude 账号及主目录，请检查 %s 的独立授权。' % daily
+    return 'OK', '%s → claude，管理入口 %s 单独认证' % (daily, admin)
 
 
 def wants_mosh(name, args, interactive, mosh):
@@ -49,12 +79,26 @@ def wants_mosh(name, args, interactive, mosh):
             and not {'-h', '--help', '-v', '--version', '-p', '--print'} & set(args))
 
 
-def mosh_ports_full(probe_output):
-    """The probe counts busy ports in the four-port pool; unreadable output counts as full."""
-    try:
-        return int(probe_output.strip()) >= 4
-    except ValueError:
-        return True
+# A pipeline ending in wc would report zero when ss failed. Check its exit
+# status before counting. Missing Mosh is a capability result, not an SSH error.
+MOSH_PROBE = """if ! command -v mosh-server >/dev/null 2>&1; then
+    echo missing
+elif sockets=$(ss -Hlun sport ge :60001 and sport le :60004); then
+    if [ -z "$sockets" ]; then echo 0; else printf '%s\\n' "$sockets" | wc -l; fi
+else
+    echo unknown
+fi"""
+
+
+def mosh_unavailable(probe_output):
+    value = probe_output.strip()
+    if value == 'missing':
+        return 'VPS 未找到 mosh-server'
+    if not re.fullmatch('[0-9]+', value):
+        return '无法确认 VPS 的 Mosh 端口占用'
+    if int(value) >= 4:
+        return 'Mosh 端口池已满'
+    return None
 
 
 def route_status(address):
@@ -94,16 +138,18 @@ def ssh_failure(code, stderr, address):
 def main():
     if sys.platform != 'darwin':
         raise SystemExit('Run this launcher in the Mac project terminal.')
-    alias, address, host_key, prefer_mosh = load_config(include_mosh=True)
+    admin, address, host_key, prefer_mosh, daily = load_config(include_mosh=True)
+    alias = daily or admin
     name, args = Path(sys.argv[0]).name, sys.argv[1:]
-    remote = ['/root/.local/bin/claude-mac', '--mac-project', os.getcwd(), '--', *args]
+    home = '/home/claude' if daily else '/root'
+    remote = [home + '/.local/bin/claude-mac', '--mac-project', os.getcwd(), '--', *args]
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
-    batch_mode = 'BatchMode=no' if interactive else 'BatchMode=yes'
+    batch_mode = 'BatchMode=no' if interactive and not daily else 'BatchMode=yes'
     mosh = shutil.which('mosh') if prefer_mosh or name == 'claude-mosh' else None
     use_mosh = wants_mosh(name, args, interactive, mosh)
-    pinned = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes']
+    pinned = ssh_options(host_key, daily)
     tailnet = ['-o', 'HostName=' + address, *pinned]
-    probe = 'ss -Hlun sport ge :60001 and sport le :60004 | wc -l' if use_mosh else 'true'
+    probe = MOSH_PROBE if use_mosh else 'true'
     ready = subprocess.run(['/usr/bin/ssh', '-o', batch_mode, '-o', 'ConnectTimeout=6',
                             '-o', 'ControlPersist=1h', *tailnet, alias, probe],
                            stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
@@ -118,9 +164,11 @@ def main():
             raise SystemExit(ready.returncode)
         sys.stderr.write('尝试公网 SSH，Mac 操作仍需要 Tailscale。\n')
         tailnet, use_mosh = pinned, False
-    elif use_mosh and mosh_ports_full(ready.stdout):
-        sys.stderr.write('Mosh 端口池已满，本次使用 SSH。\n')
-        use_mosh = False
+    elif use_mosh:
+        reason = mosh_unavailable(ready.stdout)
+        if reason:
+            sys.stderr.write('%s，本次使用私网 SSH。\n' % reason)
+            use_mosh = False
     if use_mosh:
         env = os.environ.copy()
         if not any('UTF-8' in env.get(key, '').upper() for key in ('LC_ALL', 'LC_CTYPE', 'LANG')):

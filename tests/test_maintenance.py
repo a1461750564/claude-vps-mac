@@ -1,0 +1,583 @@
+import base64
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from helpers import ROOT, load
+
+cvm = load('scripts/cvm', 'maintenance_cvm')
+files = load('scripts/cvm_files.py', 'files')
+server = load('scripts/setup_vps.py', 'detach')
+checks = load('scripts/cvm_checks.py', 'checks')
+
+
+class Temporary(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name).resolve()
+        self.state = self.root / 'state'
+        self.entry = self.root / 'bin/claude'
+        self.link = self.entry.with_name('claude-ssh')
+        self.output = io.StringIO()
+        redirect = contextlib.redirect_stdout(self.output)
+        redirect.__enter__()
+        self.addCleanup(redirect.__exit__, None, None, None)
+
+    def payload(self, version='old', action='install', dry=False, adopt=False):
+        return dict(state=str(self.state), action=action, commit=version, dry_run=dry, adopt=adopt,
+                    files=[dict(path=str(self.entry), owner=None, mode=0o755,
+                                data=base64.b64encode(version.encode()).decode()),
+                           dict(path=str(self.link), link='claude')])
+
+    def apply(self, *args, **kwargs):
+        return files.apply(self.payload(*args, **kwargs))
+
+
+class Files(Temporary):
+    def test_upgrade_rollback_and_uninstall_preserve_adopted_native_symlink(self):
+        self.entry.parent.mkdir()
+        self.entry.symlink_to('../native')
+        native = self.root / 'native'
+        native.write_text('personal')
+        self.assertEqual(self.apply(adopt=True), 0)
+        self.assertEqual(self.apply('new', 'upgrade', dry=True), 0)
+        self.assertFalse((self.state / 'versions').exists())
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(self.entry.read_text(), 'new')
+        self.assertEqual(files.status(self.payload())['versions'], ['old'])
+        self.assertEqual(self.apply('other', 'rollback'), 3)
+        self.assertEqual(self.apply('old', 'rollback'), 0)
+        self.assertEqual(self.entry.read_text(), 'old')
+        self.assertEqual(self.apply('new', 'rollback'), 0)
+        self.assertEqual(self.entry.read_text(), 'new')
+        self.assertEqual(self.apply(action='uninstall', dry=True), 0)
+        self.assertEqual(self.entry.read_text(), 'new')
+        self.assertEqual(self.apply(action='uninstall'), 0)
+        self.assertEqual(os.readlink(self.entry), '../native')
+        self.assertEqual(self.entry.read_text(), 'personal')
+        self.assertFalse(os.path.lexists(self.link))
+        self.assertIsNone(files.status(self.payload())['commit'])
+        self.assertEqual(self.apply(action='uninstall'), 0)
+        self.assertEqual(self.entry.read_text(), 'personal')
+
+    def test_original_mode_and_identical_preexisting_file_survive_uninstall(self):
+        self.entry.parent.mkdir()
+        self.entry.write_text('old')
+        self.entry.chmod(0o755)
+        self.link.write_text('do not lose me')
+        self.link.chmod(0o640)
+        self.assertEqual(self.apply(adopt=True), 0)
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(self.apply(action='uninstall'), 0)
+        self.assertEqual(self.entry.read_text(), 'old')
+        self.assertEqual(self.link.read_text(), 'do not lose me')
+        self.assertEqual(self.link.stat().st_mode & 0o777, 0o640)
+
+    def test_legacy_manifest_captures_installed_version_before_upgrade(self):
+        self.assertEqual(self.apply(), 0)
+        path = self.state / 'manifest.json'
+        manifest = files.read(path)
+        del manifest['origins']
+        path.write_text(json.dumps(manifest))
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(self.apply('old', 'rollback'), 0)
+        self.assertEqual(self.entry.read_text(), 'old')
+        self.assertEqual(self.apply(action='uninstall', dry=True), 0)
+        self.assertIn('旧清单', self.output.getvalue())
+
+    def test_dry_run_and_unknown_install_do_not_create_state_or_delete(self):
+        self.assertEqual(self.apply(dry=True), 0)
+        self.assertEqual(self.apply('old', 'upgrade'), 3)
+        self.assertEqual(self.apply('old', 'uninstall'), 3)
+        self.assertFalse(self.state.exists())
+
+    def test_drift_is_not_adopted_by_maintenance(self):
+        self.apply()
+        self.apply('new', 'upgrade')
+        self.link.unlink()
+        self.link.symlink_to('personal')
+        for action in ('upgrade', 'rollback', 'uninstall'):
+            with self.subTest(action=action):
+                self.assertEqual(self.apply('old', action), 3)
+                self.assertEqual(self.entry.read_text(), 'new')
+                self.assertEqual(os.readlink(self.link), 'personal')
+                self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_version_collision_does_not_overwrite_history(self):
+        self.apply()
+        changed = self.payload('old', 'upgrade')
+        changed['files'][0]['data'] = base64.b64encode(b'other').decode()
+        self.assertEqual(files.apply(changed), 3)
+        self.assertEqual(self.entry.read_text(), 'old')
+        changed['action'] = 'install'
+        self.assertEqual(files.apply(changed), 0)
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(len(files.versions(self.state)), 2)
+        self.assertNotIn('old', files.status(self.payload())['versions'])
+        self.assertEqual(self.apply('old', 'rollback'), 3)
+        self.assertEqual(self.entry.read_text(), 'new')
+
+    def test_corrupt_object_and_native_backup_block_before_write(self):
+        self.entry.parent.mkdir()
+        self.entry.write_text('native')
+        self.apply(adopt=True)
+        self.apply('new', 'upgrade')
+        (self.state / 'objects' / files.digest(b'old')).write_text('corrupt')
+        self.assertEqual(self.apply('old', 'rollback'), 3)
+        backup = next(p for p in (self.state / 'backups').rglob('claude') if p.read_text() == 'native')
+        backup.write_text('changed')
+        self.assertEqual(self.apply(action='uninstall'), 3)
+        self.assertEqual(self.entry.read_text(), 'new')
+        self.assertTrue(self.link.is_symlink())
+
+    def test_interruption_after_replace_is_reconciled_before_resuming(self):
+        real_replace = files.replace
+
+        def interrupted(path, *args):
+            real_replace(path, *args)
+            if path == self.entry:
+                raise OSError('interrupted')
+
+        with mock.patch.object(files, 'replace', side_effect=interrupted):
+            self.assertEqual(self.apply(), 3)
+        report = files.status(self.payload())
+        self.assertEqual(report['pending'], 'install old')
+        self.assertEqual(report['files'], {str(self.entry): '已完成', str(self.link): '待处理'})
+        self.assertEqual(self.apply('other'), 3)
+        changed = self.payload()
+        changed['files'][0]['data'] = base64.b64encode(b'different').decode()
+        self.assertEqual(files.apply(changed), 3)
+        changed = self.payload()
+        changed['files'][0]['mode'] = 0o700
+        self.assertEqual(files.apply(changed), 3)
+        self.assertFalse(self.link.is_symlink())
+        self.assertEqual(files.status(self.payload()), report)
+        self.assertEqual(self.apply(), 0)
+        self.assertFalse((self.state / 'pending.json').exists())
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(self.entry.read_text(), 'new')
+
+    def test_interruption_never_overwrites_later_edits(self):
+        self.apply()
+        with mock.patch.object(files, 'backup', side_effect=OSError('full')):
+            self.assertEqual(self.apply('new', 'upgrade'), 3)
+        self.entry.write_text('manual')
+        self.assertEqual(self.apply('new', 'upgrade'), 3)
+        self.assertEqual(files.status(self.payload())['files'][str(self.entry)], '冲突')
+        self.assertEqual(self.entry.read_text(), 'manual')
+
+    def test_matching_target_after_interrupted_adoption_still_requires_native_backup(self):
+        self.entry.parent.mkdir()
+        self.entry.write_text('native')
+        self.entry.chmod(0o755)
+        with mock.patch.object(files, 'backup', side_effect=OSError('full')):
+            self.assertEqual(self.apply(adopt=True), 3)
+        self.entry.write_text('old')
+        self.assertIn('备份缺失', files.status(self.payload())['files'][str(self.entry)])
+        self.assertEqual(self.apply(dry=True, adopt=True), 3)
+        self.assertEqual(self.apply(adopt=True), 3)
+        self.assertFalse((self.state / 'manifest.json').exists())
+        self.assertFalse(self.link.is_symlink())
+        self.entry.write_text('native')
+        self.assertEqual(self.apply(adopt=True), 0)
+        self.assertEqual(self.apply(action='uninstall'), 0)
+        self.assertEqual(self.entry.read_text(), 'native')
+
+    def test_interrupted_upgrade_resumes_after_verified_replacement(self):
+        self.assertEqual(self.apply(), 0)
+        real_replace = files.replace
+
+        def interrupted(path, *args):
+            real_replace(path, *args)
+            if path == self.entry:
+                raise OSError('interrupted')
+
+        with mock.patch.object(files, 'replace', side_effect=interrupted):
+            self.assertEqual(self.apply('new', 'upgrade'), 3)
+        self.assertEqual(files.status(self.payload())['files'][str(self.entry)], '已完成')
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.assertEqual(self.apply('old', 'rollback'), 0)
+        self.assertEqual(self.entry.read_text(), 'old')
+
+    def test_ssh_status_payload_is_read_only(self):
+        self.apply()
+        command = shlex.split(cvm.remote_command('status'))
+        result = subprocess.run([sys.executable, *command[1:]], input=json.dumps(self.payload()),
+                                capture_output=True, text=True, check=True, timeout=10)
+        self.assertEqual(json.loads(result.stdout), files.status(self.payload()))
+
+    def test_new_manual_edit_invalidates_confirmed_plan(self):
+        self.apply()
+        data = self.payload('new', 'upgrade')
+        data['snapshot'] = files.snapshot(data)
+        self.entry.write_text('locally changed')
+        self.assertEqual(files.apply(data), 3)
+        self.assertIn('预览后', self.output.getvalue())
+        self.assertEqual(self.entry.read_text(), 'locally changed')
+
+
+class Detach(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.settings = self.root / 'settings.json'
+        self.mountinfo = self.root / 'mountinfo'
+        self.mountinfo.write_text('')
+        self.request = dict(dry_run=True,
+                            group=cvm.load_json(ROOT / 'examples/claude-settings.json')['hooks']['PreToolUse'][0],
+                            status=cvm.load_json(ROOT / 'examples/claude-statusline.json')['statusLine'])
+        self.user = {'permissions': {'defaultMode': 'default'}, 'env': {'LANG': 'ja_JP.UTF-8'},
+                     'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [{'command': 'other'}]}]}}
+        self.combined = json.loads(json.dumps(self.user))
+        self.combined['hooks']['PreToolUse'][0]['hooks'] += self.request['group']['hooks']
+        self.combined['statusLine'] = dict(self.request['status'])
+        self.settings.write_text(json.dumps(self.combined))
+        patch = mock.patch.multiple(server, HOME=self.root, SETTINGS=self.settings, MOUNTINFO=self.mountinfo)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_remove_exact_hook_and_status_only(self):
+        result = server.detach(self.request)
+        self.assertEqual(result['remove'], ['Bash Hook', 'statusLine'])
+        self.assertEqual(files.read(self.settings), self.combined)
+        self.request.update(dry_run=False, digest=result['digest'])
+        saved = server.detach(self.request)
+        self.assertEqual(files.read(self.settings), self.user)
+        self.assertEqual(files.read(Path(saved['backup'])), self.combined)
+
+    def test_two_host_upgrade_interruption_retry_rollback_and_uninstall(self):
+        real_payload = cvm.payload
+        version = 'old'
+
+        def sandbox(target, dry_run, adopt):
+            data = real_payload(target, dry_run, adopt)
+            root = self.root / target
+            data.update(state=str(root / 'state'), commit=version)
+            for item in data['files']:
+                dest = Path(item['path'])
+                item['path'] = str(root / (dest.name if target == 'mac' else dest.relative_to('/')))
+                item['owner'] = None
+                if version == 'old' and 'data' in item:
+                    item['data'] = base64.b64encode(b'old').decode()
+            return data
+
+        def remote(config, action, data, capture):
+            if action == 'setup':
+                self.assertEqual(data['action'], 'detach')
+                return subprocess.CompletedProcess([], 0, json.dumps(server.detach(data)), '')
+            self.assertIn(action, ('snapshot', 'apply'))
+            command = shlex.split(cvm.remote_command(action))
+            return subprocess.run([sys.executable, *command[1:]], input=json.dumps(data), capture_output=True,
+                                  text=True, cwd=self.root, timeout=10)
+
+        def versions():
+            return [files.status(sandbox(host, True, False))['commit'] for host in ('vps', 'mac')]
+
+        native = self.root / 'mac/claude'
+        native.parent.mkdir()
+        native.write_text('native')
+        with mock.patch.object(cvm, 'launcher_config', return_value=('alias', 'addr', 'key')), \
+                mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'vps', side_effect=remote), \
+                mock.patch.object(cvm, 'payload', side_effect=sandbox), mock.patch('sys.stdin.isatty', return_value=True), \
+                mock.patch('builtins.input', side_effect=['upgrade', 'upgrade', 'rollback', 'uninstall']), \
+                contextlib.redirect_stderr(self.output):
+            self.assertEqual(cvm.main(['install', 'vps']), 0)
+            self.assertEqual(cvm.main(['install', 'mac', '--adopt']), 0)
+            version = 'new'
+            self.assertEqual(cvm.main(['upgrade', '--dry-run']), 0)
+            self.assertEqual(versions(), ['old', 'old'])
+            with mock.patch.object(cvm, 'apply', side_effect=lambda data: files.apply(data) if data['dry_run'] else 3):
+                self.assertEqual(cvm.main(['upgrade']), 1)
+            self.assertEqual(versions(), ['new', 'old'])
+            self.assertEqual(cvm.main(['upgrade']), 0, self.output.getvalue())
+            self.assertEqual(versions(), ['new', 'new'])
+            for host in ('mac', 'vps'):
+                for entry in sandbox(host, True, False)['files']:
+                    self.assertTrue(files.matches(files.metadata(Path(entry['path'])), files.desired(entry)))
+            self.assertEqual(cvm.main(['rollback', 'old']), 0, self.output.getvalue())
+            self.assertEqual(versions(), ['old', 'old'])
+            self.assertEqual(native.read_text(), 'old')
+            self.assertEqual(cvm.main(['uninstall']), 0, self.output.getvalue())
+            self.assertEqual(versions(), [None, None])
+            self.assertEqual(native.read_text(), 'native')
+            self.assertEqual(files.read(self.settings), self.user)
+            self.assertFalse(any(os.path.lexists(item['path']) for item in sandbox('vps', True, False)['files']))
+
+    def test_drift_and_mounts_block_detach(self):
+        result = server.detach(self.request)
+        self.request.update(dry_run=False, digest=result['digest'])
+        self.settings.write_text(json.dumps(self.combined) + '\n')
+        with self.assertRaisesRegex(ValueError, '变化'):
+            server.detach(self.request)
+        self.mountinfo.write_text('1 2 3:4 / %s/claude-vps-mac/projects/1234 rw - fuse.sshfs x rw\n' %
+                                  str(self.root).replace(' ', r'\040'))
+        with self.assertRaisesRegex(ValueError, '挂载'):
+            server.detach(self.request)
+        self.assertEqual(files.read(self.settings), self.combined)
+
+    def test_custom_registration_is_not_removed(self):
+        self.combined['statusLine']['padding'] = 2
+        self.settings.write_text(json.dumps(self.combined))
+        with self.assertRaisesRegex(ValueError, '状态栏'):
+            server.detach(self.request)
+        self.assertEqual(files.read(self.settings), self.combined)
+
+
+class Commands(Temporary):
+    def test_session_command_uses_only_the_daily_entry_and_displays_conflicts(self):
+        config = {'ssh_alias': 'ADMIN', 'session_ssh_alias': 'DAILY',
+                  'host_key_alias': 'example.org', 'tailscale_host': '100.64.0.8'}
+        path = self.root / 'config'
+        path.write_text(json.dumps(config))
+        report = {'sessions': [{'project': '/tmp/a\x1b[31m', 'pid': n} for n in [13, 16]], 'memory': [128, 4096]}
+        with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(path)), mock.patch(
+                'subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(report), '')) as run:
+            self.assertEqual(cvm.main(['sessions']), 0)
+            run.assert_called_once()
+            argv = run.call_args.args[0]
+            self.assertEqual(argv[-2], 'DAILY')
+            self.assertNotIn('ADMIN', argv)
+            self.assertIn('User=claude', argv)
+            self.assertNotIn('runuser', argv[-1])
+            self.assertEqual(shlex.split(argv[-1])[-1], 'sessions')
+        out = self.output.getvalue()
+        self.assertIn('1 个，共 2 个会话', out)
+        self.assertIn('13, 16', out)
+        self.assertNotIn('\x1b', out)
+        self.assertIn('冲突', out)
+        self.assertIn('建议减少并发', out)
+
+    def test_unknown_sessions_and_memory_are_not_reported_as_empty_or_healthy(self):
+        self.assertFalse(cvm.show_sessions({'sessions': None, 'memory': None}))
+        self.assertNotIn('活跃项目 0', self.output.getvalue())
+        self.assertIn('未取得', self.output.getvalue())
+        mem = self.root / 'meminfo'
+        mem.write_text('MemTotal:   4128768 kB\nMemAvailable:  524288 kB\nMemFree: 100 kB\n')
+        self.assertEqual(checks.memory(mem), [512, 4032])
+        mem.write_text('MemFree:  100 kB\n')
+        self.assertIsNone(checks.memory(mem))
+
+    def test_two_channels_overlap_and_a_rejected_second_channel_is_reported(self):
+        bridge = self.root / 'bridge'
+        bridge.write_text('#!/bin/bash\ncd "$2" || exit 1\nexec /bin/bash -c "$3"\n')
+        bridge.chmod(0o700)
+        with mock.patch.object(checks, 'BRIDGE', str(bridge)), mock.patch.object(
+                checks, 'memory', return_value=[512, 4000]):
+            self.assertEqual(checks.concurrent_channels(str(self.root), os.environ), [512, 4000])
+            bridge.write_text('#!/bin/bash\ncd "$2" || exit 1\nmkdir busy 2>/dev/null || exit 1\n'
+                              'exec /bin/bash -c "$3"\n')
+            with self.assertRaisesRegex(ValueError, '并发'):
+                checks.concurrent_channels(str(self.root), os.environ)
+
+    def test_both_hosts_preview_before_first_write_and_stop_on_error(self):
+        seen = []
+
+        def local(data):
+            seen.append(('mac', data['dry_run']))
+            return 3
+
+        def remote(config, action, data, capture):
+            seen.append(('vps', data['dry_run']))
+            return subprocess.CompletedProcess([], 0)
+
+        with mock.patch.object(cvm, 'launcher_config', return_value=('vps', 'addr', 'key')), \
+                mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'vps', side_effect=remote), \
+                mock.patch.object(cvm, 'query', return_value='vps-snapshot'), \
+                mock.patch.object(cvm, 'payload', side_effect=lambda *args: self.payload(dry=True)), \
+                mock.patch.object(cvm, 'apply', side_effect=local), contextlib.redirect_stderr(self.output):
+            self.assertEqual(cvm.main(['upgrade']), 1)
+        self.assertEqual(seen, [('vps', True), ('mac', True)])
+
+    def test_rollback_requires_explicit_target_and_confirmation(self):
+        with mock.patch.object(cvm, 'launcher_config', return_value=('vps', 'addr', 'key')), \
+                mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'vps') as remote, \
+                mock.patch.object(cvm, 'query', return_value='vps-snapshot'), \
+                mock.patch.object(cvm, 'payload', side_effect=lambda *args: self.payload(dry=True)), \
+                mock.patch.object(cvm, 'apply', return_value=0) as local, \
+                mock.patch('sys.stdin.isatty', return_value=True), mock.patch('builtins.input', return_value='n'), \
+                contextlib.redirect_stderr(self.output):
+            remote.return_value.returncode = 0
+            for argv in (['rollback'], ['rollback', '--dry-run'], ['uninstall', '--adopt'], ['doctor', '--force']):
+                with self.assertRaises(SystemExit):
+                    cvm.main(argv)
+            self.assertEqual(cvm.main(['rollback', 'old']), 1)
+            self.assertEqual(remote.call_count, 1)
+            self.assertTrue(local.call_args.args[0]['dry_run'])
+            cvm.require_clean.side_effect = ['one', 'two']
+            with mock.patch('builtins.input', return_value='rollback'):
+                self.assertEqual(cvm.main(['rollback', 'old']), 1)
+            self.assertIn('仓库提交已变化', self.output.getvalue())
+            self.assertTrue(all(c.args[2]['dry_run'] for c in remote.call_args_list))
+
+    def test_status_on_healthy_hosts_and_cli_update(self):
+        self.apply()
+        report = files.status(self.payload())
+        checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000]}
+        with mock.patch.object(cvm, 'payload', return_value=self.payload()), \
+                mock.patch.object(cvm, 'launcher_module') as launcher, \
+                mock.patch.object(cvm, 'query', side_effect=[report, checks]):
+            launcher.return_value.route_status.return_value = ('OK', 'utun1')
+            launcher.return_value.check_login.return_value = ('OK', 'daily')
+            launcher.return_value.load_config.return_value = ('alias', '100.64.1.5', 'key', True, 'daily')
+            self.assertEqual(cvm.main(['status']), 0)
+        self.assertIn('深度体检', self.output.getvalue())
+        self.assertFalse((self.state / 'doctor.json').exists())
+
+    def test_deep_result_is_bound_to_installation_and_cleared_on_failure(self):
+        config = ('alias', '100.64.1.5', 'key')
+        manifest = {'commit': 'a', 'installed_at': '1'}
+        pair = cvm.deployment_id(config, {}, manifest, 'peer')
+        self.assertNotEqual(pair, cvm.deployment_id(config, {}, dict(manifest, installed_at='2'), 'peer'))
+        self.assertNotEqual(pair, cvm.deployment_id(('other',), {}, manifest, 'peer'))
+        self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'other'))
+        record = self.state / 'doctor.json'
+        files.save(record, {'cli': 'old', 'deep_cli': 'old', 'deep_deployment': pair, 'deep_at': 'yesterday'})
+        with mock.patch.object(cvm, 'MAC_STATE', str(self.state)), mock.patch.dict(os.environ, HOME=str(self.root)), \
+                mock.patch.object(cvm, 'launcher_module') as launcher, \
+                mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 255, '', 'offline')), \
+                mock.patch.object(cvm, 'deep_check') as check:
+            launcher.return_value.load_config.return_value = config
+            launcher.return_value.route_status.return_value = ('OK', 'utun1')
+            launcher.return_value.check_login.return_value = ('WARN', 'legacy')
+            launcher.return_value.ssh_failure.return_value = (False, 'offline')
+            self.assertEqual(cvm.main(['doctor', '--deep']), 1)
+            check.assert_not_called()
+        self.assertEqual(files.read(record), {'cli': 'old'})
+
+    def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
+        record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05')
+        cvm.show_deep_result(record, 'current', 'pair')
+        cvm.show_deep_result(record, 'new', 'pair')
+        cvm.show_deep_result(record, 'current', 'other')
+        cvm.show_deep_result(dict(record, deep_at=None), 'current', 'pair')
+        lines = self.output.getvalue().splitlines()
+        self.assertIn(record['deep_at'], lines[0])
+        self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[1:]))
+
+    def test_deep_creates_and_reads_back_a_temporary_project(self):
+        visited = []
+
+        def remote(config, action, data):
+            p = Path(data['project'])
+            visited.append(p)
+            self.assertTrue((p / '.git').is_dir())
+            self.assertEqual((p / 'source.txt').read_text(), data['token'])
+            (p / 'reply.txt').write_text(data['token'][::-1])
+            return {'pid': 123, 'memory': [3500, 4000]}
+
+        with mock.patch.object(cvm, 'query', side_effect=remote), mock.patch('os.kill', side_effect=ProcessLookupError):
+            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', pwd.getpwuid(os.getuid()).pw_name)
+        self.assertFalse(visited[0].exists())
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACLs')
+    def test_separate_login_access_rules_apply_only_to_temporary_project(self):
+        account = pwd.getpwuid(os.getuid())
+        def remote(config, action, data):
+            project = Path(data['project'])
+            rules = subprocess.check_output(['/bin/ls', '-led', project / 'source.txt'], text=True)
+            self.assertIn('inherited allow read', rules)
+            (project / 'reply.txt').write_text(data['token'][::-1])
+            return {'pid': 456, 'memory': [1000, 4000]}
+
+        # Exercise actual chmod and inheritance on a throwaway directory with the current user only.
+        with mock.patch('pwd.getpwnam', return_value=mock.Mock(pw_uid=-1, pw_name=account.pw_name)), \
+                mock.patch.object(cvm, 'query', side_effect=remote), \
+                mock.patch('os.kill', side_effect=[PermissionError, ProcessLookupError]):
+            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', account.pw_name)
+
+    def test_deep_stops_on_peer_change_or_cli_update_and_cleans_up(self):
+        token = 'b' * 32
+        request = {'project': '/tmp/cvm-check-' + token, 'token': token, 'checksums': {},
+                   'peer': 'a' * 64, 'cli': 'old'}
+        mount = mock.Mock()
+        launcher = {'mount_project': mount, 'mounts': lambda: {}}
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        with mock.patch.multiple(checks, HOME=self.root, verified=lambda *_: True), \
+                mock.patch.object(checks, 'invoke', side_effect=['c' * 64, 'a' * 64, 'new']), \
+                mock.patch('runpy.run_path', return_value=launcher), \
+                mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise'), \
+                mock.patch.object(checks, 'cleanup') as cleanup:
+            with self.assertRaisesRegex(ValueError, '回连身份已变化'):
+                checks.deep(request)
+            mount.assert_not_called()
+            with self.assertRaisesRegex(ValueError, 'CLI 版本变化'):
+                checks.deep(request)
+            mount.assert_called_once()
+            cleanup.assert_called_once()
+
+    @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
+    def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
+        # Local transport replaces the SSH hop. Distinct directories make a VPS fallback fail.
+        project, mount = self.root / 'project', self.root / 'mount'
+        wrappers = self.root / 'wrappers'
+        home = self.root / 'account'
+        runner = home / '.local/bin/mac-run'
+        bridge = self.root / 'mac-project'
+        for directory in (project, mount, wrappers, runner.parent):
+            directory.mkdir(parents=True)
+        token = '0123456789abcdef' * 2
+        for path in (project, mount):
+            (path / 'source.txt').write_text(token)
+        subprocess.run(['git', 'init', '-q', '--template=', str(project)], check=True, cwd=project)
+        bridge.write_text('#!/bin/bash\ncd "$2" || exit 1\nPATH="${PATH#*:}"\n'
+                          'if [[ "$3" == *"uname -s" ]]; then echo Darwin; else exec /bin/bash -c "$3"; fi\n')
+        bridge.chmod(0o755)
+        for name, dest in [('mac-run', runner), ('mac-git', wrappers / 'git'), ('mac-rg', wrappers / 'rg')]:
+            src = (ROOT / 'scripts/vps' / (name + '.py')).read_text()
+            dest.write_text(src.replace('/usr/local/bin/mac-project', str(bridge)))
+            dest.chmod(0o755)
+        original = checks.invoke
+
+        def invoke(argv, **kwargs):
+            if argv[0] == '/bin/bash':
+                return 'Linux'
+            if argv[0] == str(runner) and 'reply.txt' in argv[1]:
+                # Share only the test file, keeping the Git and rg paths distinct.
+                if shared:
+                    os.link(mount / 'reply.txt', project / 'reply.txt')
+                else:
+                    shutil.copyfile(mount / 'reply.txt', project / 'reply.txt')
+            return original(argv, **kwargs)
+
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(mount)
+        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.multiple(
+                checks, HOOK=str(ROOT / 'scripts/vps/route-bash-hook.py'), RUN=str(runner),
+                WRAPPERS=wrappers, invoke=invoke), mock.patch.object(checks, 'disconnect', return_value=42):
+            shared = False
+            with self.assertRaisesRegex(ValueError, '未读到最新内容'):
+                checks.exercise(str(project), mount, 'p', token)
+            for path in (project, mount):
+                (path / 'reply.txt').unlink()
+            shared = True
+            self.assertEqual(checks.exercise(str(project), mount, 'p', token), 42)
+        self.assertEqual((mount / 'reply.txt').read_text(), token[::-1])
+
+    def test_deep_cleanup_refuses_foreign_mount(self):
+        session = self.root / 'projects/abc'
+        (self.root / 'mounts').mkdir()
+        lock = self.root / 'mounts/abc.lock'
+        lock.touch()
+        with mock.patch.object(checks, 'invoke') as run, self.assertRaisesRegex(ValueError, '来源'):
+            checks.cleanup({'mounts': lambda: {session: ('fuse.sshfs', 'other')}}, self.root, session, ('x', 'y'))
+        run.assert_not_called()
+        self.assertTrue(lock.exists())
+
+    def test_non_matching_bridge_is_not_run(self):
+        with mock.patch.object(checks, 'invoke', return_value='2.1.300') as invoke:
+            report = checks.connection({})
+        self.assertFalse(report['mac'])
+        self.assertEqual(invoke.call_count, 1)
+        self.assertEqual(invoke.call_args.args[0], [checks.CLI, '--version'])

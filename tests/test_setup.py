@@ -83,11 +83,15 @@ class Preflight(unittest.TestCase):
 SSH.extend(['-F', %r])
 def fake_ssh(path, argv):
     assert argv[-2] == 'mac-project' and 'Darwin' in argv[-1]
+    if 'test -r README.md' in argv[-1]:
+        raise SystemExit(1)
     print('system: Darwin\\nuser: example\\nhome: /Users/example\\ngit: git\\nrg: rg')
 os.execv = fake_ssh
 ''' % str(config)
             with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'):
                 self.assertTrue(server.verify_peer(source, PEER))
+                with self.assertRaisesRegex(ValueError, '读取部署仓库'):
+                    server.verify_peer(source, PEER, '/Volumes/Test/Example Project')
                 self.assertFalse(server.REGISTRATION.exists())
                 with self.assertRaisesRegex(ValueError, 'ssh -G'):
                     server.verify_peer(source, dict(PEER, user='other'))
@@ -243,28 +247,31 @@ class Wizard(unittest.TestCase):
                        'plan': {'digest': None, 'changed': True, 'bypass': False},
                        'prepare': {'version': '2.1.295', 'digest': 'updated', 'backup': None},
                        'configure': {'backup': None}, 'auth': {'logged_in': True}}
-        self.answers = ['', CONFIG['tailscale_host'], CONFIG['host_key_alias'], ENV['TZ'], ENV['LANG'],
+        self.answers = ['', '', CONFIG['tailscale_host'], CONFIG['host_key_alias'], ENV['TZ'], ENV['LANG'],
                         '', '', '', '', '', 'setup']
         self.install = mock.Mock(return_value=0)
         self.doctor = mock.Mock(return_value=0)
+        self.require_clean = mock.Mock(return_value='first')
 
     def transport(self, config, action, data, capture):
         self.assertEqual(config, launcher.load_config(CONFIG))
         self.assertEqual(action, 'setup')
         self.actions.append(data['action'])
+        if data['action'] == 'peer':
+            self.peer = data['peer']
         return subprocess.CompletedProcess([], 0, json.dumps(self.report[data['action']]), '')
 
-    def run_setup(self, dry=False, tty=True):
+    def run_setup(self, dry=False, tty=True, extra=()):
         output = io.StringIO()
         with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(self.path)), mock.patch('sys.platform', 'darwin'), \
                 mock.patch('os.getuid', return_value=501), mock.patch('pwd.getpwuid', return_value=mock.Mock(
                     pw_name=PEER['user'], pw_dir=PEER['home'])), mock.patch('sys.stdin.isatty', return_value=tty), \
                 mock.patch.object(launcher, 'route_status', return_value=('OK', 'utun4')), \
-                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'claude\n', '')), \
                 mock.patch('builtins.input', side_effect=self.answers), contextlib.redirect_stdout(output), \
                 contextlib.redirect_stderr(output):
-            result = wizard.setup(['--dry-run'] if dry else [], ROOT, lambda: launcher,
-                                  self.transport, self.install, mock.Mock(), self.doctor)
+            result = wizard.setup((['--dry-run'] if dry else []) + list(extra), ROOT, lambda: launcher,
+                                  self.transport, self.install, self.require_clean, self.doctor)
         self.output = output.getvalue()
         return result
 
@@ -279,7 +286,7 @@ class Wizard(unittest.TestCase):
             self.doctor.assert_not_called()
 
     def test_exit_mismatch_stops_before_deployment(self):
-        self.answers[4] = 'ja_JP.UTF-8'
+        self.answers[5] = 'ja_JP.UTF-8'
         self.assertEqual(self.run_setup(), 1)
         self.assertEqual(self.actions, ['inspect'])
         self.install.assert_not_called()
@@ -287,7 +294,7 @@ class Wizard(unittest.TestCase):
 
     def test_small_server_requires_confirmation_for_fresh_install(self):
         self.facts['memory'] = 3800
-        self.answers = self.answers[:3] + ['n']
+        self.answers = self.answers[:4] + ['n']
         self.assertEqual(self.run_setup(), 1)
         self.assertIn('内存规格', self.output)
         self.assertEqual(self.actions, ['inspect'])
@@ -297,6 +304,28 @@ class Wizard(unittest.TestCase):
         self.install.return_value = 3
         self.assertEqual(self.run_setup(), 1)
         self.assertEqual(self.actions, ['inspect', 'peer'])
+        self.assertFalse(self.path.exists())
+
+    def test_launcher_created_during_confirmation_blocks_remote_writes(self):
+        answers = iter(self.answers)
+
+        def reply(prompt):
+            answer = next(answers)
+            if answer == 'setup':
+                self.path.write_text('personal')
+            return answer
+
+        self.answers = reply
+        self.assertEqual(self.run_setup(), 1)
+        self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
+        self.assertEqual(self.path.read_text(), 'personal')
+        self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
+
+    def test_clean_checkout_changed_during_confirmation_stops_setup(self):
+        self.require_clean.side_effect = ['first', 'second']
+        self.assertEqual(self.run_setup(), 1)
+        self.assertIn('仓库提交已变化', self.output)
+        self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
         self.assertFalse(self.path.exists())
 
     def test_noninteractive_never_writes(self):
@@ -313,14 +342,25 @@ class Wizard(unittest.TestCase):
         self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
                          [('mac', True), ('vps', True), ('vps', False), ('mac', False)])
         self.assertTrue(all(not call.kwargs['adopt'] for call in self.install.call_args_list))
-        self.assertEqual(json.loads(self.path.read_text()), dict(CONFIG, mosh=False))
+        self.assertEqual(json.loads(self.path.read_text()), dict(CONFIG, mosh=False, session_ssh_alias='CLAUDE-SESSION'))
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.doctor.assert_called_once()
         self.report['auth']['logged_in'] = False
-        self.answers = self.answers[3:] + ['n']
+        self.answers = self.answers[4:] + ['n']
         self.assertEqual(self.run_setup(), 1)
         self.assertIn('未确认 Claude 登录', self.output)
         self.doctor.assert_called_once()
+
+    def test_dedicated_mac_login_uses_actual_account_and_rejects_root(self):
+        account = mock.Mock(pw_name='developer', pw_uid=503, pw_dir='/Volumes/Home/dev')
+        with mock.patch('pwd.getpwnam', return_value=account):
+            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 0, self.output)
+            self.assertEqual(self.peer, dict(PEER, user='developer', home='/Volumes/Home/dev'))
+            self.actions.clear()
+            account.pw_uid = 0
+            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'root']), 1)
+            self.assertFalse(self.actions)
+            self.assertFalse(self.path.exists())
 
 
 if __name__ == '__main__':

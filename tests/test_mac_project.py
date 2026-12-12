@@ -54,7 +54,7 @@ class Command(unittest.TestCase):
     def test_check_reports_the_host(self):
         command = shlex.split(shlex.split(self.run_main('check')[-1])[3])
         self.assertEqual(command[3], mac_project.VERIFY + mac_project.CHECK)
-        self.assertEqual(command[4:], ['example', '/Users/example'])
+        self.assertEqual(command[4:], ['example', '/Users/example', mac_project.registration()[2]])
 
     def test_registration_must_match_real_ssh_g_without_contacting_a_host(self):
         user, home, peer = mac_project.registration()
@@ -118,6 +118,11 @@ class Guard(unittest.TestCase):
         result = invoke(mac_project.GUARD, 'echo verified')
         self.assertEqual((result.returncode, result.stdout), (0, 'verified\n'), result.stderr)
         self.assertEqual(invoke(mac_project.CHECK, 'peer').stdout, 'peer\n')
+        overview = subprocess.run([sys.executable, '-c', mac_project.VERIFY + mac_project.CHECK,
+                                   account.pw_name, account.pw_dir, 'a' * 64],
+                                  env=dict(os.environ, HOME=account.pw_dir), capture_output=True,
+                                  check=True, text=True, timeout=10)
+        self.assertIn('peer: ' + 'a' * 64, overview.stdout.splitlines())
         settings = Path(self.directory.name, '.claude/settings.local.json')
         settings.parent.mkdir()
         for value in ('{"disableAllHooks":true}', '{"env":{"CLAUDE_CODE_SIMPLE":"1"}}'):

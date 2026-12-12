@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from helpers import Exec, load
+from helpers import Exec, ROOT, load
 
 launcher = load('scripts/mac/claude', 'mac_launcher')
 CONFIG = {'ssh_alias': 'CLAUDE-VPS', 'tailscale_host': '100.70.1.2', 'host_key_alias': 'vps.example.net'}
@@ -40,7 +40,29 @@ class WantsMosh(unittest.TestCase):
     def test_port_pool_probe(self):
         for output, full in (('0\n', False), ('3', False), ('4', True), ('7', True), ('', True), ('x', True)):
             with self.subTest(output=output):
-                self.assertEqual(launcher.mosh_ports_full(output), full)
+                self.assertEqual(bool(launcher.mosh_unavailable(output)), full)
+
+    def test_probe_distinguishes_missing_server_failed_ss_and_empty_pool(self):
+        with tempfile.TemporaryDirectory() as directory:
+            def probe():
+                result = subprocess.run(['/bin/sh', '-c', launcher.MOSH_PROBE], env={'PATH': directory},
+                                        text=True, capture_output=True, check=True, timeout=5)
+                return launcher.mosh_unavailable(result.stdout)
+
+            os.symlink('/usr/bin/wc', directory + '/wc')
+            self.assertIn('mosh-server', probe())
+            os.symlink('/bin/sh', directory + '/mosh-server')
+            self.assertIn('无法确认', probe())
+            for body, expected in [('echo partial; exit 1', '无法确认'), ('exit 0', None),
+                                   ('echo one; echo two; echo three; echo four', '已满')]:
+                with open(directory + '/ss', 'w') as handle:
+                    handle.write('#!/bin/sh\n' + body + '\n')
+                os.chmod(directory + '/ss', 0o700)
+                reason = probe()
+                if expected:
+                    self.assertIn(expected, reason)
+                else:
+                    self.assertIsNone(reason)
 
 
 class LoadConfig(unittest.TestCase):
@@ -62,6 +84,7 @@ class LoadConfig(unittest.TestCase):
                dict(CONFIG, ssh_alias='bad alias'), dict(CONFIG, ssh_alias='-oProxyCommand=x'),
                dict(CONFIG, host_key_alias='a b'), dict(CONFIG, host_key_alias='__VPS_PUBLIC_HOSTNAME_OR_IP__'),
                dict(CONFIG, mosh='false'), {'ssh_alias': 'x'}, 'not json']
+        bad += [dict(CONFIG, session_ssh_alias=value) for value in ('claude-vps', '', None, 'bad name', '-p')]
         for data in bad:
             with self.subTest(data=data), self.assertRaises(SystemExit):
                 self.load_with(data)
@@ -73,6 +96,41 @@ class LoadConfig(unittest.TestCase):
 
 
 class Diagnosis(unittest.TestCase):
+    def test_openssh_resolves_distinct_accounts_keys_and_control_sockets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = os.path.join(directory, 'ssh.config')
+            templates = [(ROOT / 'examples' / name).read_text()
+                         for name in ('mac-ssh.config', 'mac-session-ssh.config')]
+            with open(path, 'w') as handle:
+                handle.write('\n'.join(templates).replace('__VPS_PUBLIC_HOSTNAME_OR_IP__', CONFIG['host_key_alias']))
+            effective = []
+            for alias in ('CLAUDE-VPS', 'CLAUDE-SESSION'):
+                options = launcher.ssh_options(CONFIG['host_key_alias'], alias == 'CLAUDE-SESSION')
+                result = subprocess.run(['/usr/bin/ssh', '-G', '-T', '-F', path, *options,
+                                         '-o', 'HostName=' + CONFIG['tailscale_host'], alias],
+                                        text=True, capture_output=True, check=True, timeout=5)
+                fields = dict(line.split(None, 1) for line in result.stdout.splitlines() if ' ' in line)
+                self.assertEqual(fields['hostkeyalias'], CONFIG['host_key_alias'])
+                self.assertIn(fields['stricthostkeychecking'], ('yes', 'true'))
+                effective.append(fields)
+            self.assertEqual([item['user'] for item in effective], ['root', 'claude'])
+            for key in ('controlpath', 'identityfile'):
+                self.assertNotEqual(effective[0][key], effective[1][key])
+
+    def test_new_account_is_checked_without_management_fallback(self):
+        settings = launcher.load_config(dict(CONFIG, session_ssh_alias='DAILY'), include_mosh=True)
+        with mock.patch('subprocess.run') as run:
+            self.assertEqual(launcher.check_login(launcher.load_config(CONFIG, include_mosh=True))[0], 'WARN')
+            run.assert_not_called()
+            for code, user, level in [(0, 'root', 'FAIL'), (255, '', 'FAIL'), (0, 'claude\n', 'OK')]:
+                run.return_value = subprocess.CompletedProcess([], code, user, '')
+                self.assertEqual(launcher.check_login(settings)[0], level)
+                self.assertIn('User=claude', run.call_args.args[0])
+                self.assertEqual(run.call_args.args[0][-2], 'DAILY')
+                self.assertNotIn('CLAUDE-VPS', run.call_args.args[0])
+            run.side_effect = subprocess.TimeoutExpired('ssh', 20)
+            self.assertEqual(launcher.check_login(settings)[0], 'FAIL')
+
     def test_route_reports_the_actual_interface_without_asserting_which_vpn(self):
         for interface, level in (('utun5', 'OK'), ('en1', 'WARN'), ('bridge0', 'WARN')):
             result = subprocess.CompletedProcess([], 0, '  gateway: 192.0.2.1\n  interface: ' + interface + '\n')
@@ -99,12 +157,12 @@ class Diagnosis(unittest.TestCase):
 
 class Main(unittest.TestCase):
     def launch(self, args, tty=True, probe=(0, '1\n'), mosh='/opt/homebrew/bin/mosh', name='claude', error='',
-               prefer_mosh=True):
+               prefer_mosh=True, daily=None):
         ready = subprocess.CompletedProcess([], probe[0], stdout=probe[1], stderr=error)
         with mock.patch('sys.platform', 'darwin'), mock.patch('sys.argv', ['/x/' + name, *args]), \
                 mock.patch('sys.stdin', Tty(tty)), mock.patch('sys.stdout', Tty(tty)), \
                 mock.patch('sys.stderr'), mock.patch.object(launcher, 'load_config',
-                                                           return_value=('CLAUDE-VPS', '100.70.1.2', 'vps', prefer_mosh)), \
+                                                return_value=('CLAUDE-VPS', '100.70.1.2', 'vps', prefer_mosh, daily)), \
                 mock.patch('shutil.which', return_value=mosh), mock.patch('os.getcwd', return_value=CWD), \
                 mock.patch.object(launcher, 'route_status', return_value=('WARN', 'en1')) as route, \
                 mock.patch('subprocess.run', return_value=ready) as run, \
@@ -123,6 +181,21 @@ class Main(unittest.TestCase):
 
     def remote(self, *args):
         return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--', *args]
+
+    def test_daily_never_switches_to_root_on_ssh_mosh_or_public_fallback(self):
+        for options in ({}, {'tty': False}, {'probe': (255, ''),
+                         'error': 'ssh: connect to host 100.70.1.2 port 22: Operation timed out\n'}):
+            run, ssh, mosh = self.launch(['-c'], daily='DAILY', **options)
+            probe = run.call_args.args[0]
+            launch = (ssh if ssh.called else mosh).call_args.args[1]
+            for command in (probe, launch):
+                self.assertIn('DAILY', command)
+                self.assertNotIn('CLAUDE-VPS', command)
+                self.assertIn('User=claude', ' '.join(command))
+                self.assertIn('ControlPath=~/.ssh/claude-session-%C', ' '.join(command))
+                self.assertIn('BatchMode=yes', ' '.join(command))
+            self.assertIn('/home/claude/.local/bin/claude-mac', ' '.join(launch))
+            self.assertNotIn('/root/', ' '.join(launch))
 
     def test_mosh_can_be_disabled_without_losing_the_explicit_entry(self):
         _, ssh, mosh = self.launch([], prefer_mosh=False)
@@ -175,6 +248,16 @@ class Main(unittest.TestCase):
         _, execv, execve = self.launch([], probe=(0, '4\n'))
         self.assertIn('-tt', execv.call_args[0][1])
         execve.assert_not_called()
+
+    def test_mosh_preflight_does_not_change_account_or_try_public_ssh(self):
+        for output in ('missing', 'unknown', 'banner\n0', '-1'):
+            run, ssh, mosh = self.launch(['-c'], daily='DAILY', probe=(0, output))
+            run.assert_called_once()
+            ssh.assert_called_once()
+            argv = ssh.call_args.args[1]
+            self.assertIn('HostName=100.70.1.2', argv)
+            self.assertEqual(argv[-2], 'DAILY')
+            mosh.assert_not_called()
 
     def test_forced_ssh_name(self):
         run, execv, _ = self.launch([], name='claude-ssh')

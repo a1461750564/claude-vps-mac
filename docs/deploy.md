@@ -32,7 +32,7 @@ cd claude-vps-mac
 
 1. **准备 Mac。** 开启[远程登录](setup-mac.md#1-私网与远程登录)，确认登录环境能找到 Git 和 rg。若 `~/.local/bin/claude` 已是本机 CLI，先按[共存步骤](setup-mac.md#与本机原生-cli-共存)保存原入口。若出现 `unmanaged`，向导会停止。可按分步安装流程保留本机入口，在完成私有 `launcher.json` 配置后单独核对接管。
 2. **准备 VPS。** 按 [VPS 第 1 节](setup-vps.md#1-系统与网络前提)补齐依赖和 Tailscale，按 Anthropic 实际出口设置系统时区、UTF-8 语言和时钟同步。按[第 2 节](setup-vps.md#2-普通账号与官方订阅登录)准备 `claude` 账号，确认该用户的实际出口路径，暂不安装或登录 CLI。代理仅在交互 shell 生效时，先按分步流程确认安装和日常运行使用的出口。
-3. **准备密钥和 SSH。** 配好 [Mac → VPS 管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口)并用[私网地址验证非交互认证](setup-mac.md#4-准备启动器配置)。按 [VPS 第 4 节](setup-vps.md#4-vps-到-mac-的-ssh)生成或复用专用回连密钥，完成[授权公钥](setup-mac.md#2-授权-vps-公钥)、`mac-project` 别名、固定主机公钥和 SSH 文件权限。先不用执行依赖登记文件和桥接脚本的命令。向导只支持通过 Tailscale IPv4 直接管理 VPS，既不生成私钥，也不替你信任主机或修改 SSH、系统语言、网络和防火墙。
+3. **准备密钥和 SSH。** 分别配置 [Mac → VPS 管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口) 和[日常 SSH](setup-mac.md#日常-ssh-入口)，用[私网地址验证非交互认证](setup-mac.md#4-准备启动器配置)。按 [VPS 第 4 节](setup-vps.md#4-vps-到-mac-的-ssh)生成或复用专用回连密钥，完成[授权公钥](setup-mac.md#2-授权-vps-公钥)、`mac-project` 别名、固定主机公钥和 SSH 文件权限。先不用执行依赖登记文件和桥接脚本的命令。向导只支持通过 Tailscale IPv4 直接管理 VPS，既不生成私钥，也不替你信任主机或修改 SSH、系统语言、网络和防火墙。
 
 ### 使用向导
 
@@ -43,18 +43,20 @@ scripts/cvm setup --dry-run
 scripts/cvm setup
 ```
 
+如已准备[独立 Mac 开发账号](setup-mac.md#独立开发账号)，把两条命令分别改为 `scripts/cvm setup --mac-user dev --dry-run` 和 `scripts/cvm setup --mac-user dev`，将 `dev` 换成实际短用户名。Mac 启动器仍装在当前用户下，VPS 回连才使用开发账号。
+
 | 步骤 | 做什么 |
 | --- | --- |
-| 1. Mac | 检查登录环境、路由接口，读取已有 `launcher.json`。首次使用提示输入管理别名、VPS 私网地址和已核对的 HostKeyAlias。 |
+| 1. Mac | 检查登录环境、路由接口，读取已有 `launcher.json`。首次使用提示输入管理别名、日常别名、VPS 私网地址和已核对的 HostKeyAlias。单独验证日常登录为 `claude` 且主目录正确。 |
 | 2. VPS | 检查 Debian 12、架构、工具、内存、磁盘余量、服务、TUN/FUSE、时钟同步、系统时区和 locale，验证普通账号能使用 UTF-8。正式安装要求输入根据实际出口核实的时区和 locale，与系统逐项比对。 |
-| 3. 回连 | 从管理 SSH 来源地址和当前 Mac 账号推导登记值，核对 `ssh -G mac-project`，再实际回连检查 Darwin、用户名、主目录和 Git/rg。已有登记必须匹配。 |
+| 3. 回连 | 从管理 SSH 来源地址和指定或当前 Mac 账号推导登记值，核对 `ssh -G mac-project`，再实际回连检查 Darwin、用户名、主目录和 Git/rg。指定开发账号时还会检查部署仓库是否可读。已有登记必须匹配。 |
 | 4. 安装预览 | 显示是否需要安装官方 CLI 和两端文件清单。出现 `modified` 或 `unmanaged` 就停止，向导不使用 `--adopt`。 |
-| 5. 偏好与执行 | 选偏好，核对设置冲突和磁盘余量。正式执行前退出相关会话，输入 `setup` 才会写入。正式安装要求 `scripts/` 和 `examples/` 没有未提交的改动。 |
+| 5. 偏好与执行 | 选偏好，核对设置冲突和磁盘余量。退出相关会话，输入 `setup` 确认。正式安装要求 `scripts/` 和 `examples/` 没有未提交的改动。确认后会复查仓库提交与启动器配置。若等待期间更换了提交或新建了 `launcher.json`，先重新预检。 |
 | 6. 登录和验收 | 使用 [`claude auth status`](https://code.claude.com/docs/en/cli-reference) 的退出状态检查登录。需要登录时，另开 VPS 终端切到 `claude` 账号，由本人完成[官方登录](setup-vps.md#安装和登录)，退出后回到向导复查。通过后运行 `doctor`，再按[首次验收](operations.md#首次验收)验证实际项目工具。 |
 
 **预览会联网检查双向 SSH**，不写部署文件，不下载或调用 CLI，不运行 `doctor`，也不检查真实出口归属。非交互预览要求已有 `launcher.json`，按默认选项检查。预览不会保存选择。VPS 显示的是扣除内核保留量后的可见内存。低于 4096 MiB 且需要新装 CLI 时，须另行确认标称规格至少 4 GB。剩余磁盘空间会列出供人工核对。FUSE 设备权限通过后仍需实际挂载验证。
 
-**偏好范围**　Git 和搜索路由随桥接启用。新建启动器时，两端装有 Mosh 才会询问是否优先使用它，未配齐时新配置默认使用 SSH。中文状态栏和关闭可选遥测默认选中。示例的 `272000` 压缩窗口、`1h` 缓存、`bypassPermissions` 默认不选，不改模型、全局规则和已有未选偏好。用户级权限放宽会影响该账号的其他项目，且 Bash 路由 Hook 独立放行发往 Mac 的命令。[权限和遥测说明](setup-vps.md#5-cli-设置与全局规则)
+**偏好范围**　Git 和搜索路由随桥接启用。新建启动器时，两端装有 Mosh 才会询问是否优先使用它，未配齐时新配置默认使用 SSH。中文状态栏和关闭可选遥测默认选中。示例的 `272000` 压缩窗口、`1h` 缓存、`bypassPermissions` 默认不选，不改模型、全局规则和已有未选偏好。普通模式下路由 Hook 请求确认改写后的命令。自动批准单独选择，会影响该账号的其他项目。已有自动批准设置不会被取消。[权限和遥测说明](setup-vps.md#5-cli-设置与全局规则)
 
 **确认后的顺序**　若缺少 `~/.local/bin/claude`，先为 VPS 普通账号写入时区、语言和已选环境变量，再以该账号运行[官方安装脚本](https://code.claude.com/docs/en/setup)。已有 CLI 只核对版本，不重装。然后安装 VPS 桥接脚本、合并 Bash Hook 与所选偏好、补建缺失的回连登记与 Mac 启动器配置，最后安装 Mac 启动器。已存在的连接 JSON 保留原样。设置仅补缺失的键，包括旧路由 Hook 缺少的 `onFailure`。发现值冲突、重复键或预览后设置变化时停止。
 
@@ -63,7 +65,7 @@ scripts/cvm setup
 ### 分步安装
 
 1. **先准备 VPS 环境，再安装官方 CLI。** 补齐依赖并加入 Tailscale，核实实际公网出口 IP 及地区，配置匹配的系统时区、语言和时钟同步。切换到普通用户 `claude`，核对安装 shell 的环境，并在用户 settings 中固定同一组时区和语言；通过后才安装并登录官方 CLI。Mac 开启远程登录，确认非交互环境能找到工具、能读写项目。Mosh 可稍后配置。[VPS 准备](setup-vps.md#1-系统与网络前提) · [CLI 准备与安装](setup-vps.md#2-普通账号与官方订阅登录) · [Mac 准备](setup-mac.md#1-私网与远程登录) · [连接要求](setup-vps.md#6-本项目所需的端口)
-2. **准备 Mac 到 VPS 的入口。** 按 [管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口) 配置 SSH 别名与已核对的主机密钥，再填写 [启动器配置](setup-mac.md#4-准备启动器配置)。用相同 Tailscale 地址和主机密钥别名验证非交互 SSH。使用原密码时，先建立可复用的已认证连接。
+2. **准备 Mac 到 VPS 的入口。** 按 [管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口) 和[日常 SSH](setup-mac.md#日常-ssh-入口) 配置两个别名与已核对的主机密钥，再填写 [启动器配置](setup-mac.md#4-准备启动器配置)。用相同 Tailscale 地址和主机密钥别名验证非交互 SSH。使用原密码时，先建立可复用的已认证连接。
 3. **安装两端脚本。** 逐条执行下列命令，保存 dry run 输出和已有安装清单，以便分清新增与替换文件。出现 `modified` 或 `unmanaged`，先核对归属，确认接管后才使用 `--adopt`。Mac 已有原生 `claude` 时，先完成 [入口共存](setup-mac.md#与本机原生-cli-共存)。
 
    ```bash
@@ -81,4 +83,23 @@ scripts/cvm setup
 
 ## 后续维护
 
-升级时保存当前版本、安装清单和配置，核对 dry run，退出相关会话后更新两端，再执行环境与工具验收。故障时按实际变更定点回退；首次新增的文件没有旧备份，需结合部署前记录辨认。完整撤除时还应解除挂载、撤销专用密钥授权并恢复原生入口。[升级部署](operations.md#升级部署) · [定点回退](operations.md#定点回退) · [完整撤除桥接部署](operations.md#完整撤除桥接部署)
+新装后或官方 CLI 自动更新时，在 Mac 仓库目录执行下面两条命令。向导已经做过基础体检，深度体检会另外创建临时项目，不发送模型对话。
+
+```bash
+scripts/cvm status
+scripts/cvm doctor --deep
+```
+
+先确认两端安装版本一致、日常登录和双向 SSH 正常，且没有未完成的操作。深检会在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。完成后再运行 `scripts/cvm status`，查看本次深检的 UTC 时间。
+
+更换回连账号、重装桥接或更新 CLI 后要重新深检。若 CLI 在检查中自动更新，等版本稳定后重跑。最后按[更新后复检](operations.md#cli-更新后复检)验证真实 Claude 工具和 SSH、Mosh 会话。多开终端前用 [`scripts/cvm sessions`](operations.md#多会话与容量) 查看使用中的项目和内存。
+
+| 操作 | 预览命令 | 确认前核对 |
+| --- | --- | --- |
+| 升级 | `scripts/cvm upgrade --dry-run` | 当前仓库是要安装的提交，两端已备份，无手工修改 |
+| 回退 | `scripts/cvm rollback VERSION --dry-run` | `VERSION` 为 `status` 列出的共同历史版本完整名称，目标脚本与当前设置兼容 |
+| 卸载 | `scripts/cvm uninstall --dry-run` | 相关会话、后台任务和挂载已退出，已核对原生入口、Hook 与状态栏 |
+
+核实预览后，去掉 `--dry-run` 再运行，按终端提示确认。交互确认期间若仓库提交、管理入口或两端待维护文件发生变化，命令会停止，需重新预览。命令使用当前仓库和安装记录，不自动拉取代码、升级官方 CLI、修改系统服务或撤销 SSH 授权。升级与回退只处理桥接脚本和链接。卸载还会按模板移除匹配的 Bash Hook 和中文状态栏注册，其他偏好和登录保留。
+
+中断后先看 `scripts/cvm status`，核对每个路径的进度。替换目标已到位但原文件备份缺失或变化时，先停下核实备份。按[中断恢复](operations.md#维护命令)使用原提交重新预览。旧版未记录原文件时须自行核对备份。完整撤除还需按[撤除步骤](operations.md#完整撤除桥接部署)处理密钥和连接配置。

@@ -134,12 +134,19 @@ class HookProcess(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
 
-    def test_rewrite_is_returned_as_an_allowed_updated_input(self):
+    def test_rewrite_without_a_mode_needs_approval(self):
         output = json.loads(self.run_hook(json.dumps({'tool_input': {'command': 'ls', 'timeout': 9}})))
         specific = output['hookSpecificOutput']
-        self.assertEqual((specific['hookEventName'], specific['permissionDecision']), ('PreToolUse', 'allow'))
+        self.assertEqual((specific['hookEventName'], specific['permissionDecision']), ('PreToolUse', 'ask'))
         self.assertEqual(specific['updatedInput']['timeout'], 9)
         self.assertEqual(shlex.split(specific['updatedInput']['command'])[1], 'ls')
+
+    def test_only_active_bypass_mode_can_approve_a_rewrite(self):
+        for mode in ('default', 'acceptEdits', 'plan', 'auto', 'dontAsk', 'unknown', 'bypassPermissions'):
+            event = {'tool_input': {'command': 'ls', 'permission_mode': 'bypassPermissions'}, 'permission_mode': mode}
+            output = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']
+            self.assertEqual(output['permissionDecision'], 'allow' if mode == 'bypassPermissions' else 'ask')
+            self.assertEqual(shlex.split(output['updatedInput']['command'])[1], 'ls')
 
     def test_errors_deny_instead_of_running_on_the_vps(self):
         for payload in ('{"tool_input": {}}', 'not json', '{}'):

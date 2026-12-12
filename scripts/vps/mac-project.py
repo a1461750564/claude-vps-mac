@@ -77,6 +77,7 @@ if len(sys.argv) == 3:
                 sys.exit('无法核对项目设置 %s：%s' % (name, error))
     print(sys.argv[2])
 else:
+    print('peer:', sys.argv[1])
     print('host:', os.uname().nodename)
     print('user:', account.pw_name)
     print('system:', os.uname().sysname)
@@ -153,7 +154,7 @@ def main(proposed=None):
         if not project.startswith('/') or '\x00' in project or '\n' in project:
             raise SystemExit('Give the full absolute Mac project path; ~ is not expanded here.')
     user, home, identity = registration(proposed)
-    if action == 'check' and args:
+    if action == 'check':
         args.append(identity)
     program = VERIFY + (CHECK if action == 'check' else GUARD)
     command = 'exec ' + shlex.join(['/usr/bin/python3', '-c', program, user, home, *args])

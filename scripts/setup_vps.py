@@ -16,6 +16,7 @@ import sys
 import tempfile
 
 HOME = Path('/home/claude')
+MOUNTINFO = Path('/proc/self/mountinfo')
 SETTINGS = HOME / '.claude/settings.json'
 REGISTRATION = HOME / 'claude-vps-mac/mac-connection.json'
 CLI = HOME / '.local/bin/claude'
@@ -132,7 +133,7 @@ def save(path, original, value):
         temporary.unlink(missing_ok=True)
 
 
-def verify_peer(source, proposed):
+def verify_peer(source, proposed, project=None):
     existing = read_file(REGISTRATION)
     if existing is not None:
         actual = json.loads(existing, object_pairs_hook=unique_keys)
@@ -140,7 +141,8 @@ def verify_peer(source, proposed):
                 '已有 mac-connection.json 与本次 Mac 不符，未替换。')
     # Run the repository's check with a proposed registration before writing it to disk.
     check = "__name__ = 'mac_project'\n" + source + '\nmain(json.load(sys.stdin))'
-    result = subprocess.run(['/usr/bin/python3', '-I', '-c', check, 'check'], input=json.dumps(proposed),
+    argv = ['/usr/bin/python3', '-I', '-c', check]
+    result = subprocess.run([*argv, 'check'], input=json.dumps(proposed),
                             text=True, capture_output=True, timeout=30)
     require(not result.returncode, '回连失败，请按 docs/setup-vps.md 第 4 节核对 mac-project。' +
             result.stderr.strip())
@@ -148,6 +150,10 @@ def verify_peer(source, proposed):
     require(fields.get('system') == 'Darwin' and fields.get('user') == proposed['user'] and
             fields.get('home') == proposed['home'] and fields.get('git') and fields.get('rg'),
             '请核对 Mac 远程登录账号、主目录和 Git/rg 的 PATH。')
+    if project is not None:
+        access = subprocess.run([*argv, 'exec', project, 'test -r README.md'], input=json.dumps(proposed),
+                                text=True, capture_output=True, timeout=30)
+        require(not access.returncode, 'Mac 开发账号无法读取部署仓库，请核对共享路径和权限。')
     return existing is None
 
 
@@ -241,9 +247,52 @@ def settings_step(action, request, facts):
     return {'backup': backup}
 
 
+def detach(request):
+    """Remove only matching bridge registrations. Keep preferences, SSH and session files."""
+    projects = (HOME / 'claude-vps-mac').resolve() / 'projects'
+    for line in MOUNTINFO.read_text().splitlines():
+        point = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
+        require(point != projects and projects not in point.parents,
+                '仍有项目挂载，请按 docs/operations.md 退出会话并正常卸载 ' + str(point))
+    raw = read_file(SETTINGS)
+    current = {} if raw is None else json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(current, dict), '请先核对 settings.json。')
+    hooks = current.get('hooks', {})
+    require(isinstance(hooks, dict) and isinstance(hooks.get('PreToolUse', []), list), '请先核对现有 Hook。')
+    remove = []
+    template = request['group']['hooks'][0]
+    groups = hooks.get('PreToolUse', [])
+    for group in list(groups):
+        require(isinstance(group, dict) and isinstance(group.get('hooks'), list), '请先核对 PreToolUse。')
+        for hook in list(group['hooks']):
+            require(isinstance(hook, dict), '请先核对 PreToolUse。')
+            if 'route-bash-to-mac.py' not in str(hook.get('command', '')):
+                continue
+            require(group.get('matcher') == 'Bash' and hook == template and 'Bash Hook' not in remove,
+                    '存在改动过或重复的路由 Hook，请手动核对后再卸载。')
+            group['hooks'].remove(hook)
+            if not group['hooks']:
+                groups.remove(group)
+            remove.append('Bash Hook')
+    if 'Bash Hook' in remove and not groups:
+        del hooks['PreToolUse']
+        if not hooks:
+            del current['hooks']
+    if 'statusline-zh.py' in str(current.get('statusLine', '')):
+        require(current['statusLine'] == request['status'], '中文状态栏设置有变化，请核对后再卸载。')
+        del current['statusLine']
+        remove.append('statusLine')
+    if request['dry_run']:
+        return {'digest': fingerprint(raw), 'remove': remove}
+    require(fingerprint(raw) == request['digest'], '预览后用户设置已变化，请重新预览。')
+    return {'backup': save(SETTINGS, raw, current) if remove else None}
+
+
 def remote(request):
     source_ip = as_claude(request['address'])
     action = request['action']
+    if action == 'detach':
+        return detach(request)
     facts = system_check()
     if action == 'inspect':
         return dict(facts, source_ip=source_ip)
@@ -254,7 +303,7 @@ def remote(request):
                                 stderr=subprocess.DEVNULL, timeout=15)
         return {'logged_in': status.returncode == 0}
     if action in ('peer', 'prepare', 'configure'):
-        new_peer = verify_peer(request['bridge'], request['peer'])
+        new_peer = verify_peer(request['bridge'], request['peer'], request.get('project'))
         if action == 'peer':
             return {'new_peer': new_peer}
         require(new_peer == request['new_peer'], '回连登记已变化，请重新预检。')

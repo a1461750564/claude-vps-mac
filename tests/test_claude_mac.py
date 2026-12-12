@@ -1,8 +1,10 @@
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest import mock
@@ -44,6 +46,7 @@ class StateDirectory(unittest.TestCase):
                         mock.patch.object(claude_mac.os, 'geteuid', return_value=1000), \
                         mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--', '-c']), \
                         mock.patch.object(claude_mac, 'check_routing'), \
+                        mock.patch.object(claude_mac, 'active_sessions', return_value=[]), \
                         mock.patch.object(claude_mac.subprocess, 'run',
                                           return_value=subprocess.CompletedProcess([], 0, PEER, '')), \
                         mock.patch.object(claude_mac, 'release_idle_mounts') as release, \
@@ -118,6 +121,11 @@ class Routing(unittest.TestCase):
         self.hook.write_text('import time; time.sleep(5)')
         with self.assertRaises(subprocess.TimeoutExpired):
             claude_mac.check_hook_script(self.hook, 0.2)
+
+    def test_legacy_unconditional_approval_cannot_pass_preflight(self):
+        self.hook.write_text(self.hook.read_text().replace("else 'ask'", "else 'allow'"))
+        with mock.patch.dict(os.environ, HOME=str(self.home)), self.assertRaisesRegex(RuntimeError, '自检失败'):
+            claude_mac.check_hook_script(self.hook, 3)
 
     def test_missing_script_and_unsafe_hook_configurations_stop_before_launch(self):
         for changes in ({'onFailure': 'continue'}, {'onFailure': None}, {'async': True}, {'if': 'Bash(ls)'},
@@ -250,13 +258,114 @@ class SessionEnv(unittest.TestCase):
         self.assertEqual(env['USE_BUILTIN_RIPGREP'], '0')
 
     def test_other_sessions_drop_both_even_when_inherited(self):
-        inherited = dict(self.base, MAC_PROJECT_DIR='/x', MAC_PROJECT_MOUNT='/y', USE_BUILTIN_RIPGREP='0',
+        inherited = dict(self.base, CVM_SESSION_ID='123', MAC_PROJECT_DIR='/x', MAC_PROJECT_MOUNT='/y', USE_BUILTIN_RIPGREP='0',
                          PATH=self.wrappers + ':' + self.base['PATH'])
         env = claude_mac.session_env(inherited, self.wrappers)
         self.assertNotIn('MAC_PROJECT_DIR', env)
+        self.assertNotIn('CVM_SESSION_ID', env)
         self.assertNotIn('MAC_PROJECT_MOUNT', env)
         self.assertNotIn('USE_BUILTIN_RIPGREP', env)
         self.assertEqual(env['PATH'], self.base['PATH'])
+
+
+class ActiveSessions(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.control = Path(temp.name)
+        self.project = '/Volumes/示例盘/项目/demo app'
+        key = hashlib.sha256(self.project.encode()).hexdigest()
+        self.mount = self.control / 'projects' / key
+
+    def test_session_is_not_duplicated_by_children_or_retained_after_exit(self):
+        proc = self.control / 'proc'
+        proc.mkdir()
+        records = self.control / 'session-pids'
+        records.mkdir()
+        for pid in ('22', '23', '24', '25', '26'):
+            folder = proc / pid
+            folder.mkdir()
+            if pid == '26':
+                (folder / 'environ').mkdir()  # Trying to read an unregistered PID would fail.
+                continue
+            label = pid + '-' + 'a' * 32
+            (records / label).touch()
+            if pid == '25':
+                continue  # Exited before the snapshot was read.
+            marker = '22-' + 'a' * 32 if pid == '23' else label
+            mount = self.mount if pid != '24' else self.control
+            fields = ['IGNORED=private', 'MAC_PROJECT_DIR=' + self.project, 'MAC_PROJECT_MOUNT=' + str(mount),
+                      'CVM_SESSION_ID=' + marker]
+            (folder / 'environ').write_bytes(('\0'.join(fields) + '\0').encode())
+        self.assertEqual(claude_mac.active_sessions(self.control, proc), [{'pid': 22, 'project': self.project}])
+        (proc / '22/environ').unlink()
+        self.assertEqual(claude_mac.active_sessions(self.control, proc), [])
+        self.assertEqual(len(list(records.iterdir())), 4)
+        self.assertEqual(claude_mac.active_sessions(self.control, proc, prune=True), [])
+        self.assertEqual([p.name for p in records.iterdir()], ['24-' + 'a' * 32])
+
+    def test_same_project_warns_without_blocking_or_leaking_other_paths(self):
+        records = [{'pid': 37, 'project': self.project}]
+        for name, warn in [(self.project, True), (self.project + '-other', False)]:
+            with mock.patch.object(claude_mac, 'active_sessions', return_value=records), \
+                    mock.patch('sys.stderr', new_callable=io.StringIO) as stderr, \
+                    mock.patch('os.execve', side_effect=Exec), self.assertRaises(Exec):
+                claude_mac.launch_session(self.control, ['cli'], {'MAC_PROJECT_DIR': name})
+            self.assertEqual('PID 37' in stderr.getvalue(), warn)
+            self.assertNotIn(self.project, stderr.getvalue())
+            self.assertEqual(list((self.control / 'session-pids').iterdir()), [])
+
+    def test_exec_preserves_marker_and_releases_startup_lock(self):
+        # Two real local processes; no CLI, mount or network connection.
+        proc = Path('/proc') if sys.platform == 'linux' else self.control / 'proc'
+        child = """
+import os, sys
+from pathlib import Path
+marker = os.environ['CVM_SESSION_ID']
+assert marker.startswith(str(os.getpid()) + '-')
+if sys.platform != 'linux':
+    # Mirror only the three non-secret fields used by the Linux reader.
+    directory = Path(sys.argv[1]) / str(os.getpid())
+    directory.mkdir(parents=True)
+    fields = [k + '=' + os.environ[k] for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'CVM_SESSION_ID')]
+    (directory / 'environ').write_bytes(chr(0).join(fields).encode())
+print("ready", flush=True)
+sys.stdin.read()
+if sys.platform != 'linux':
+    (directory / 'environ').unlink()
+"""
+        code = """
+import os, runpy, sys
+from pathlib import Path
+launcher = runpy.run_path(sys.argv[1])
+env = launcher['session_env']({}, '/test', sys.argv[3], sys.argv[4])
+if sys.platform != 'linux':
+    launcher['active_sessions'].__defaults__ = (Path(sys.argv[6]),)
+launcher['launch_session'](Path(sys.argv[2]), [sys.executable, '-c', sys.argv[5], sys.argv[6]], env)
+"""
+        argv = [sys.executable, '-c', code, str(ROOT / 'scripts/vps/claude-mac.py'),
+                str(self.control), self.project, str(self.mount), child, str(proc)]
+
+        def stop(job):
+            if job.poll() is None:
+                job.kill()
+            job.communicate(timeout=5)
+
+        import selectors
+        jobs = []
+        for _ in range(2):
+            job = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            jobs.append(job)
+            self.addCleanup(stop, job)
+            with selectors.DefaultSelector() as events:
+                events.register(job.stdout, selectors.EVENT_READ)
+                self.assertTrue(events.select(5))
+                self.assertEqual(job.stdout.readline(), b'ready\n')
+        found = claude_mac.active_sessions(self.control, proc)
+        self.assertEqual({item['pid'] for item in found}, {job.pid for job in jobs})
+        self.assertIn(str(jobs[0].pid).encode(), jobs[1].communicate(timeout=5)[1])
+        jobs[0].communicate(timeout=5)
+        self.assertEqual(claude_mac.active_sessions(self.control, proc), [])
 
 
 if __name__ == '__main__':

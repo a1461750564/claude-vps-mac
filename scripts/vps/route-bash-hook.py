@@ -194,7 +194,8 @@ def deny(reason):
 
 def main():
     try:
-        updated = decide(json.load(sys.stdin), os.environ)
+        event = json.load(sys.stdin)
+        updated = decide(event, os.environ)
     except Refused as error:
         deny(str(error))
         return
@@ -202,8 +203,11 @@ def main():
         deny('Mac 路由 hook 出错，命令未执行：%s' % error)
         return
     if updated is not None:
+        # Only the active CLI mode can authorize automatic approval. Never infer
+        # it from a project setting, a tool argument or a missing event field.
+        decision = 'allow' if event.get('permission_mode') == 'bypassPermissions' else 'ask'
         print(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse', 'permissionDecision': 'allow',
+            'hookEventName': 'PreToolUse', 'permissionDecision': decision,
             'updatedInput': updated}}, ensure_ascii=False))
 
 

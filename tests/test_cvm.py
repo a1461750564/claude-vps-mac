@@ -110,8 +110,8 @@ class Apply(unittest.TestCase):
 
     def test_runs_as_python_c_without_its_own_file(self):
         argv = shlex.split(cvm.remote_command('apply'))
-        self.assertEqual(argv[1:2] + argv[3:], ['-c', 'apply'])
-        self.assertEqual(argv[2], (ROOT / 'scripts/cvm').read_text())
+        self.assertEqual(argv[1:3] + argv[4:], ['-I', '-c', 'apply'])
+        self.assertEqual(argv[3], (ROOT / 'scripts/cvm_files.py').read_text())
         payload = {'state': str(self.state), 'commit': 'c1', 'dry_run': False, 'adopt': False,
                    'files': [entry(self.target)]}
         result = subprocess.run([sys.executable] + argv[1:], input=json.dumps(payload), capture_output=True,
@@ -138,16 +138,18 @@ class Payload(unittest.TestCase):
 
 
 def healthy(repository):
-    routed = json.dumps({'hookSpecificOutput': {'updatedInput': {'command': "/home/claude/.local/bin/mac-run 'uname -s'"}}})
+    routed = json.dumps({'hookSpecificOutput': {'permissionDecision': 'ask',
+                         'updatedInput': {'command': "/home/claude/.local/bin/mac-run 'uname -s'"}}})
     return {
         'files': {path: {'sha': sha, 'owner': owner, 'mode': mode} for path, (sha, owner, mode) in repository.items()},
         'manifest': {'commit': 'v0.3.0'}, 'cli': [0, '2.1.296 (Claude Code)', ''],
-        'mac': [0, 'host: m\nsystem: Darwin', ''], 'hook': [[0, routed, ''], [0, '', '']],
+        'mac': [0, 'host: m\nsystem: Darwin\nuser: example\npeer: ' + 'a' * 64, ''],
+        'hook': [[0, routed, ''], [0, '', '']],
         'mac_tools': [0, 'git version 2.39.5\nripgrep 15.2.0', ''],
         'routing': [0, 'onFailure=block', ''], 'git': [0, 'git version 2.39.5', ''],
         'rg': [0, 'ripgrep 13.0.0', ''],
         'services': {'tailscaled': 'active', 'ssh': 'active'},
-        'mosh': 'UNCONN 0 0 100.101.1.2:60001 0.0.0.0:*',
+        'mosh_server': True, 'mosh': [0, 'UNCONN 0 0 100.101.1.2:60001 0.0.0.0:*', ''],
     }
 
 
@@ -160,6 +162,15 @@ class Evaluate(unittest.TestCase):
     def test_a_healthy_deployment_is_all_ok(self):
         levels = self.levels(healthy(self.repository), last='2.1.296 (Claude Code)')
         self.assertEqual(set(levels.values()), {'OK'}, levels)
+
+    def test_ambiguous_peer_and_unavailable_mosh_diagnostics(self):
+        report = healthy(self.repository)
+        report['mac'][1] += '\npeer: ' + 'b' * 64
+        self.assertEqual(self.levels(report)['VPS → Mac'], 'FAIL')
+        report['mosh_server'] = False
+        report['mosh'] = [1, '', 'ss failed']
+        self.assertEqual(self.levels(report)['VPS Mosh'], 'WARN')
+        self.assertEqual(self.levels(report)['Mosh 端口'], 'WARN')
 
     def test_vps_rg_does_not_hide_a_missing_mac_rg(self):
         report = healthy(self.repository)
@@ -184,7 +195,7 @@ class Evaluate(unittest.TestCase):
         report['files']['/home/claude/.local/libexec/claude-mac/git'] = None
         report['mac'] = [255, '', 'ssh: connect timed out']
         report['hook'][0] = [0, '', '']
-        report['mosh'] += '\nUNCONN 0 0 0.0.0.0:60002 0.0.0.0:*'
+        report['mosh'][1] += '\nUNCONN 0 0 0.0.0.0:60002 0.0.0.0:*'
         report['manifest'] = None
         levels = self.levels(report, last='2.1.200 (Claude Code)')
         expected = {'/usr/local/bin/mac-project': 'FAIL', '/home/claude/.local/bin/mac-run': 'WARN',
@@ -194,6 +205,23 @@ class Evaluate(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
+    def test_deep_check_stops_on_mixed_installations_even_if_files_match(self):
+        repository = {dest: (cvm.digest((ROOT / src).read_bytes()), owner, mode)
+                      for src, dest, owner, mode in cvm.VPS_FILES}
+        report = healthy(repository)
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
+                mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
+                mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 0, json.dumps(report), '')), \
+                mock.patch.object(cvm, 'run') as run, mock.patch.object(cvm, 'deep_check') as check:
+            module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host', True, 'daily')
+            module.return_value.check_login.return_value = ('OK', 'daily')
+            module.return_value.route_status.return_value = ('OK', 'utun1')
+            self.assertEqual(cvm.apply(dict(cvm.payload('mac', False, False), commit='other')), 0)
+            self.assertEqual(cvm.doctor(deep=True), 1)
+            self.assertIn('两端安装版本不同', out.getvalue())
+            run.assert_not_called()
+            check.assert_not_called()
+
     def test_mixed_versions_skip_new_probes_and_the_real_launcher(self):
         response = io.StringIO()
         paths = ['/home/claude/.local/bin/claude-mac', '/usr/local/bin/mac-project']
@@ -214,6 +242,7 @@ class Main(unittest.TestCase):
                 mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 255, '', 'auth')), \
                 mock.patch.object(cvm, 'run') as run, contextlib.redirect_stdout(io.StringIO()) as output:
             module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host')
+            module.return_value.check_login.return_value = ('WARN', 'legacy')
             module.return_value.route_status.return_value = ('WARN', 'en1')
             module.return_value.ssh_failure.return_value = (False, '认证失败')
             self.assertEqual(cvm.doctor(), 1)

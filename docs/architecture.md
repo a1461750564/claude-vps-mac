@@ -4,21 +4,22 @@
 
 CLI、官方订阅登录和模型请求在 VPS；源码、依赖、构建、测试在 Mac。Mac 终端只负责显示对话、输入任务和选择项目。住宅出口是原部署的网络条件，并不是本项目生成或验证的能力。
 
-## 三条通道
+## 四条通道
 
 | 通道 | 路径 | 作用 |
 | --- | --- | --- |
 | 对话 | Mac → Mosh 或 SSH → VPS CLI | 按键和终端画面 |
 | 操作 | VPS → SSH/Tailscale → Mac | Bash 命令与 SSHFS 文件操作 |
 | 模型 | VPS CLI → 官方服务 | 使用 VPS 原有出站网络 |
+| 部署 | Mac 仓库 → 独立管理 SSH → VPS | 安装、升级、回退、体检和卸载 |
 
 Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅监听 VPS 的 Tailscale IPv4；其私网 UDP 端口与 Tailscale 公网直连的 41641/UDP 是两层不同用途的端口。
 
 ## 一次启动
 
 1. Mac 启动器读取本机私有 JSON，传入当前项目路径和 CLI 参数。
-2. 预检 Tailscale SSH；同时统计 Mosh 端口池占用，复用 SSH 主连接。
-3. root 分发器只通过 runuser 切换到普通用户 claude，不执行模型或项目工具。
+2. 预检 Tailscale SSH。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
+3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
 4. VPS 启动器检查 Bash 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
 5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
@@ -28,7 +29,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
-- Bash 的 PreToolUse hook 保留 timeout、run_in_background 等输入字段，将命令包装为 mac-run。
+- Bash 的 PreToolUse hook 保留 timeout、run_in_background 等输入字段，将命令包装为 mac-run。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - mac-run 根据 VPS cwd 映射 Mac cwd，并将命令内的挂载路径替换成 Mac 路径；在挂载外时拒绝执行。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - CLI 自身的 git 调用（会话开头的 status/log、diff、worktree）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
@@ -43,13 +44,15 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 SSHFS 用 direct_io 避免文件内容缓存；同步写入等待 Mac 返回，元数据缓存仍可能短暂滞后。它避免双向副本同步，却没有解决本地编辑器、多个 Claude 会话同时写同一文件的竞争。
 
-Mac 公钥限制来源地址、禁用转发和 PTY，但普通 SSH 仍继承登录账号的文件权限；只挂载项目不能阻止 Bash 访问该账号可读的其他目录。独立账号和真实文件权限是另一项工程，本项目没有声称完成目录隔离。
+启动器在最终检查和 `execve` 之间短暂持锁，启动后即释放。状态目录的 `session-pids/` 用空文件登记进程号和随机标识，不保存项目路径。查询仅核对登记过的普通账号进程，匹配 `CVM_SESSION_ID` 和挂载目录摘要，排除子进程及被复用的进程号。退出后立即不再计数，下一次启动时清理失效标记。同一目录已有会话时提示，不阻止多开。范围见[多会话与容量](operations.md#多会话与容量)。
+
+Mac 回连公钥限制来源地址、禁用转发和 PTY，普通 SSH 仍继承登录账号的文件权限。只挂载项目不能阻止 Bash 访问该账号可读的其他目录。可以使用[独立开发账号](setup-mac.md#独立开发账号)，实际访问范围由 macOS 授权决定。
 
 CLI 的 bypassPermissions 不授予 Linux root，也不关闭模型安全规则。VPS 保存订阅令牌、会话记录和读过的代码上下文，项目“不建副本”不等于“内容从不离开 Mac”。
 
 ## 失败与回退
 
-没有 Mosh、非交互调用、help/version/print、端口池已满时使用 SSH。仅预检明确报告私网地址连接超时或网络不可达时才尝试一次公网 SSH，保持严格主机密钥校验。认证失败、主机密钥异常、拒绝连接和无法分类的错误都停止。Mac 操作仍依赖 Tailscale。
+非交互调用、help/version/print、任一端缺少 Mosh、端口池已满或端口检查失败时使用 SSH。Mosh 条件不满足时保留原私网入口和账号。仅预检明确报告私网地址连接超时或网络不可达时才尝试一次公网 SSH，保持严格主机密钥校验。认证失败、主机密钥异常、拒绝连接和无法分类的错误都停止。Mac 操作仍依赖 Tailscale。
 
 启动器验证用户配置中 Bash 路由命令及 `onFailure=block`，并检查常见的禁用参数与配置。命令路由脚本内部错误返回拒绝，脚本无法启动或超时由已加载该配置的 CLI 处理。启动检查无法覆盖所有受管策略、插件或会话中途的配置变化，升级后仍要核对真实工具行为。
 

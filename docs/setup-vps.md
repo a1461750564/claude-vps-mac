@@ -70,6 +70,8 @@ useradd --create-home --user-group --shell /bin/bash claude
 chmod 700 /home/claude
 ```
 
+新装时给 `claude` 单独配置[日常 SSH 公钥](setup-mac.md#日常-ssh-入口)，确认可以通过 Tailscale 直接登录。管理 SSH 仍用于安装与维护。
+
 以 root 切到实际运行 CLI 的账号；以下准备操作在该账号的 shell 中进行，仍未安装 CLI：
 
 ```bash
@@ -220,6 +222,8 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
 
+无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
+
 ## 5. CLI 设置与全局规则
 
 将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 Bash PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
@@ -232,9 +236,11 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 返回 `onFailure=block` 表示用户注册、脚本改写自检和 CLI 版本检查通过。自检会向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
 
-路由 Hook 对转发的 Bash 命令返回 `allow`；安装前要理解其执行权限。它与 CLI 的 `permissions.defaultMode` 分开生效，仅改后者不会改变路由 Hook 的放行行为。
+**普通确认**　路由 Hook 按 Claude Code 传来的 `permission_mode` 决定是否请求确认。普通模式下改写命令后返回 `ask`，检查提示里的 `mac-run` 和实际参数再决定是否执行。缺少模式或模式未知也请求确认。在无人应答的非交互调用中，命令可能被拒绝。`#vps` 等无需改写的调用仍由 CLI 处理。参见[官方 PreToolUse 决策说明](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)。
 
-[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选的实装偏好示例。想复用这组偏好时，选择所需的键合并，保留已有 `env`、模型、权限和插件设置。示例包含 Opus、对应的思考强度、`272000` 自动压缩窗口、主会话 `1h` 缓存设置和 `bypassPermissions`。模型和配置项以所装 CLI 及账号可用能力为准。[官方模型配置](https://code.claude.com/docs/en/model-config)、[环境变量](https://code.claude.com/docs/en/env-vars)
+**自动批准（可选，风险高）**　仅当当前模式是 `bypassPermissions`，Hook 才对成功改写的命令返回 `allow`。无法正确路由时仍拒绝。此设置已从通用偏好移到[独立模板](../examples/claude-auto-approve.json)，默认不选。若用户设置里已有 `permissions.defaultMode`，升级和不勾选都不会重置它。需要恢复普通确认时核对并单独调整该键，也可在 Mac 用 `claude-ssh --permission-mode default` 试用。生效范围还受 CLI 参数和管理策略影响，验收时核对当前模式。
+
+[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选的实装偏好示例。想复用这组偏好时，选择所需的键合并，保留已有 `env`、模型、权限和插件设置。示例包含 Opus、对应的思考强度、`272000` 自动压缩窗口、主会话 `1h` 缓存设置。模型和配置项以所装 CLI 及账号可用能力为准。[官方模型配置](https://code.claude.com/docs/en/model-config)、[环境变量](https://code.claude.com/docs/en/env-vars)
 
 遥测字段为原部署选择；不使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 总开关。遥测关闭可能影响部分远程功能开关，应按实际版本验证。
 

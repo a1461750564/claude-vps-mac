@@ -61,7 +61,7 @@ def check_hook_script(script, timeout):
     if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
         raise RuntimeError('Bash 路由 Hook 的 timeout 必须为正数。')
     probe = subprocess.run(
-        ['/usr/bin/python3', str(script)], input='{"tool_input":{"command":"uname -s"}}',
+        ['/usr/bin/python3', str(script)], input='{"permission_mode":"default","tool_input":{"command":"uname -s"}}',
         env=dict(os.environ, MAC_PROJECT_DIR='/doctor/project', MAC_PROJECT_MOUNT='/doctor/mount'),
         capture_output=True, text=True, timeout=min(timeout, 10),
     )
@@ -69,7 +69,7 @@ def check_hook_script(script, timeout):
         try:
             output = json.loads(probe.stdout)['hookSpecificOutput']
             command = output['updatedInput']['command']
-            if (output['hookEventName'] == 'PreToolUse' and output['permissionDecision'] == 'allow'
+            if (output['hookEventName'] == 'PreToolUse' and output['permissionDecision'] == 'ask'
                     and isinstance(command, str)
                     and shlex.split(command) == [str(Path.home() / '.local/bin/mac-run'), 'uname -s']):
                 return
@@ -247,6 +247,7 @@ def mount_project(project, session, peer):
 def session_env(environ, wrappers, project=None, mount=None):
     """Project variables and tool wrappers exist only in Mac project sessions."""
     env = dict(environ)
+    env.pop('CVM_SESSION_ID', None)
     path = [entry for entry in env.get('PATH', '').split(':') if entry and entry != wrappers]
     if project is None:
         env.pop('MAC_PROJECT_PEER', None)
@@ -261,6 +262,63 @@ def session_env(environ, wrappers, project=None, mount=None):
         path.insert(0, wrappers)
     env['PATH'] = ':'.join(path)
     return env
+
+
+def active_sessions(control, proc=Path('/proc'), *, prune=False):
+    """Look up only PIDs registered by our launcher. A random ID handles PID reuse."""
+    sessions = []
+    directory = control / 'session-pids'
+    try:
+        records = list(directory.iterdir())
+    except FileNotFoundError:
+        return []
+    for record in records:
+        match = re.fullmatch(r'([1-9][0-9]*)-[a-f0-9]{32}', record.name)
+        if not match:
+            continue
+        process = proc / match[1]
+        try:
+            fields = ((process / 'environ').read_bytes().split(b'\0')
+                      if process.stat().st_uid == os.geteuid() else [])
+        except (FileNotFoundError, ProcessLookupError):
+            fields = []
+        if b'CVM_SESSION_ID=' + record.name.encode() not in fields:
+            if prune:
+                record.unlink(missing_ok=True)
+            continue
+        project = next((f.split(b'=', 1)[1] for f in fields if f.startswith(b'MAC_PROJECT_DIR=/')), None)
+        if not project:
+            continue
+        mount = control / 'projects' / hashlib.sha256(project).hexdigest()
+        if b'MAC_PROJECT_MOUNT=' + os.fsencode(mount) in fields:
+            sessions.append({'pid': int(process.name), 'project': os.fsdecode(project)})
+    return sorted(sessions, key=lambda item: (item['project'], item['pid']))
+
+
+def launch_session(control, argv, env):
+    # Serialize the final check through exec. Python closes the lock on exec,
+    # so neither the CLI nor its children keep a lock during the conversation.
+    with (control / 'sessions.lock').open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        directory = control / 'session-pids'
+        directory.mkdir(mode=0o700, exist_ok=True)
+        try:
+            active = active_sessions(control, prune=True)
+        except OSError as error:
+            # The conflict check is advisory. Never present missing visibility as an idle project.
+            print('提醒：无法确认其他会话，请自行核对并发写入。%s' % error, file=sys.stderr)
+            active = []
+        others = [str(row['pid']) for row in active if row['project'] == env['MAC_PROJECT_DIR']]
+        if others:
+            print('提醒：同一项目已有会话（PID %s）。并发写入可能覆盖修改，请指定一个写入者或使用独立工作树。'
+                  % ', '.join(others), file=sys.stderr)
+        record = directory / ('%d-%s' % (os.getpid(), os.urandom(16).hex()))
+        env['CVM_SESSION_ID'] = record.name
+        record.touch(mode=0o600, exist_ok=False)
+        try:
+            os.execve(argv[0], argv, env)
+        finally:
+            record.unlink(missing_ok=True)  # Only reached when exec fails.
 
 
 def main():
@@ -281,7 +339,10 @@ def main():
     # Use the real path for mounts and tool routing to preserve cwd/session identity.
     control = (Path.home() / 'claude-vps-mac').resolve()
     wrappers = str(Path.home() / '.local/libexec/claude-mac')
-    env = session_env(os.environ, wrappers)
+    base = dict(os.environ)
+    base.pop('CLAUDE_CONFIG_DIR', None)
+    base['PATH'] = str(Path.home() / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin'
+    env = session_env(base, wrappers)
     # No tool allowlist: retain the native harness, including file tools and agents.
     claude_args = [str(Path.home() / '.local/bin/claude')]
     if project is not None or args == ['--check-routing']:
@@ -317,7 +378,7 @@ def main():
         except (OSError, RuntimeError, ValueError) as error:
             raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
         release_idle_mounts(control, session)
-        env = session_env(os.environ, wrappers, project, str(session))
+        env = session_env(base, wrappers, project, str(session))
         env['MAC_PROJECT_PEER'] = peer
         # Rebuild old Bash-only session prompts when continuing a conversation.
         claude_args += ['--system-prompt-snapshot', 'off', '--append-system-prompt',
@@ -330,6 +391,8 @@ def main():
                         + '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
                         + 'export 等 shell 状态不跨命令保留。'
                         + '用户已选择此项目；通用操作规则见 ~/.claude/CLAUDE.md。']
+        if not {'--version', '-v', '--help', '-h'} & set(args):
+            return launch_session(control, claude_args + args, env)
     else:
         os.chdir(control)
     os.execve(claude_args[0], claude_args + args, env)

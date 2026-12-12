@@ -14,6 +14,12 @@
 
 先运行 `/bin/zsh -lc 'command -v git; command -v rg; /usr/bin/python3 --version'` 检查登录环境。只写在 `.zshrc` 中的交互配置不一定会加载；按已有环境管理器的方式让非交互登录 shell 找到项目工具。Apple Silicon 与 Intel 的工具安装路径可能不同，不直接复制其他电脑的 PATH。`/usr/bin/python3` 不可用时，先完成 Apple Command Line Tools 的安装与授权，再继续部署。
 
+### 独立开发账号
+
+默认由 VPS 回连运行向导的 Mac 账号。需要缩小权限时，可先在 Mac 创建普通开发账号，例如 `dev`。只允许它远程登录、读写选定项目，在它自己的登录环境中准备 Git、rg 和项目工具。Mac 日常账号仍持有启动器和管理 SSH 密钥，部署仓库也要放在开发账号能进入并读取 README 的位置。
+
+VPS 的 `mac-project` 别名和登记文件填写开发账号，下面的回连公钥也只授权给它。预览和安装均带 `--mac-user dev`。向导从本机账号记录读取真实主目录，不创建用户、不改项目权限。用临时项目验证读写，包括新建文件后另一个账号能否修改。Git 提示仓库属主不同时，先核实目录归属与可信性，避免全局信任所有仓库。
+
 ## 2. 授权 VPS 公钥
 
 先用 `mkdir -p ~/.ssh` 和 `chmod 700 ~/.ssh` 准备目录，再把 VPS 普通 claude 用户生成的 **公钥**追加到本项目账号 `~/.ssh/authorized_keys`（首次使用则创建此文件）。保留现有密钥，一行示例：
@@ -36,7 +42,7 @@ restrict 禁止转发和 PTY，但仍允许普通命令和 SFTP。来源地址�
 
 沿用现有已验证的管理入口。根据 `examples/mac-ssh.config` 合并 `~/.ssh/config`，填写固定公网主机名/IP、SSH端口及认证方式。
 
-若使用服务商原密码，去掉模板的 `IdentityFile`，设置 `PubkeyAuthentication no` 和 `PreferredAuthentications password`；保留 `ControlMaster auto`、`ControlPersist` 和 `ControlPath`。交互运行 `claude` 时，OpenSSH会提示密码并建立复用连接，密码不写入启动器配置。非交互入口、`cvm setup`、`cvm install vps` 和 `cvm doctor` 不主动询问密码，需要先通过同一别名、Tailscale地址和HostKeyAlias建立已认证连接。VPS自动回连Mac仍使用前文登记的专用公钥，与管理登录分开。
+若使用服务商原密码，去掉模板的 `IdentityFile`，设置 `PubkeyAuthentication no` 和 `PreferredAuthentications password`；保留 `ControlMaster auto`、`ControlPersist` 和 `ControlPath`。先按第 4 节交互登录管理入口建立复用连接，密码不写入启动器配置。`cvm setup`、`cvm install vps` 和 `cvm doctor` 不主动询问密码，需要先通过同一别名、Tailscale地址和HostKeyAlias建立已认证连接。VPS自动回连Mac仍使用前文登记的专用公钥，与管理登录分开。
 
 若使用管理密钥，沿用已有密钥；新环境才生成独立密钥并通过供应商控制台等可信路径安装公钥。
 
@@ -46,7 +52,24 @@ restrict 禁止转发和 PTY，但仍允许普通命令和 SFTP。来源地址�
 __VPS_PUBLIC_HOSTNAME_OR_IP__ ssh-ed25519 __VERIFIED_VPS_PUBLIC_HOST_KEY__
 ```
 
-第一列是 `HostKeyAlias`，须与启动器 JSON 中一致。此处的 root SSH 入口负责管理和分发，实际 CLI 经 `runuser` 以 `claude` 用户运行。
+第一列是 `HostKeyAlias`，须与启动器 JSON 中一致。此处的 root SSH 入口负责安装和维护。缺少日常别名的旧配置仍通过此入口调用 `runuser`。
+
+### 日常 SSH 入口
+
+新装另配 [CLAUDE-SESSION](../examples/mac-session-ssh.config)，与管理别名使用同一台 VPS、端口和已核实的主机密钥。使用独立密钥，合并模板到 Mac 的 `~/.ssh/config`，保留其他 Host 块。新密钥只在目标文件不存在时生成，例如在 Mac 执行下列命令，妥善保管私钥。若有口令，先在自己的 SSH 代理中解锁。
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/claude_vps_session_ed25519 -C claude-mac-session
+cat ~/.ssh/claude_vps_session_ed25519.pub
+```
+
+把**公钥**通过已验证的管理通道追加到 VPS 普通账号 `/home/claude/.ssh/authorized_keys`，保留旧授权。目录和文件归 `claude` 所有，权限分别为 700 和 600。保留交互终端所需的 PTY，建议对这行授权禁用端口、代理和 X11 转发。例如：
+
+```text
+no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 __MAC_SESSION_PUBLIC_KEY__ claude-mac-session
+```
+
+日常入口固定使用 `User=claude`、批处理认证和独立复用路径，SSH、Mosh、私网预检及公网回退共用这一选择。只允许私网来源的公钥在公网回退时会被拒绝，启动器不会转用管理账号。管理密钥和 VPS 回连 Mac 的密钥都应与这把密钥分开。
 
 ## 4. 准备启动器配置
 
@@ -61,11 +84,12 @@ cp examples/launcher.json ~/.config/claude-mac/launcher.json
 chmod 600 ~/.config/claude-mac/launcher.json
 ```
 
-编辑 launcher.json 的三个字段：
+按表填写 `launcher.json`。
 
 | 字段 | 内容 |
 | --- | --- |
 | ssh_alias | 对应 ~/.ssh/config 的管理别名，默认 CLAUDE-VPS |
+| session_ssh_alias | 新装使用独立别名 `CLAUDE-SESSION`。旧配置缺少此键时沿用管理别名和 root 分发器，体检提示升级 |
 | tailscale_host | VPS 的 Tailscale IPv4，不是公网 IP |
 | host_key_alias | 与已验证 VPS 主机密钥条目一致的主机名/IP |
 | mosh（可选） | 布尔值。设为 `false` 时 `claude` 交互会话也走 SSH，未填时保留原来的 Mosh 优先行为 |
@@ -75,11 +99,12 @@ chmod 600 ~/.config/claude-mac/launcher.json
 ```bash
 ssh -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PUBLIC_HOSTNAME_OR_IP__ CLAUDE-VPS true
 ssh -o BatchMode=yes -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PUBLIC_HOSTNAME_OR_IP__ CLAUDE-VPS id -u
+ssh -o BatchMode=yes -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PUBLIC_HOSTNAME_OR_IP__ CLAUDE-SESSION id -un
 ```
 
-第一条可交互认证；第二条应无需再次输入密码并输出 `0`，确认非交互连接使用 root。密码方式依赖 `ControlMaster` 复用；只登录过公网地址不能代替这项检查。`HostKeyAlias` 用于查找已固定的主机公钥，实际连接地址由 `HostName` 决定。
+第一条可交互认证；第二条应无需再次输入密码并输出 `0`，确认非交互连接使用 root。第三条独立输出 `claude`，不应提示输入服务器密码。密码方式依赖 `ControlMaster` 复用；只登录过公网地址不能代替这项检查。`HostKeyAlias` 用于查找已固定的主机公钥，实际连接地址由 `HostName` 决定。
 
-启动器在私网和公网入口都使用同一 `HostKeyAlias` 并强制严格校验。仅在预检明确报告目标私网地址连接超时或网络不可达时，才会尝试一次管理别名的公网 SSH。认证失败、主机密钥异常、连接被拒绝、错误原因不明都会停止。请确保两个入口指向同一台 VPS。
+启动器在私网和公网入口都使用同一 `HostKeyAlias` 并强制严格校验。仅在预检明确报告目标私网地址连接超时或网络不可达时，才会尝试一次同一日常别名的公网 SSH。认证失败、主机密钥异常、连接被拒绝、错误原因不明都会停止。请确保两个入口指向同一台 VPS。
 
 预检失败时启动器会读取 `/sbin/route -n get <VPS 的 Tailscale IPv4>`。若显示 `en0`、`en1` 等物理接口，请检查 Tailscale 是否在线，其他 TUN 是否将 `100.64.0.0/10` 送往本地网关。`utun` 只能说明选中了隧道接口，仍需验证实际 SSH。启动器和体检都不会改动本机网络配置。
 
@@ -127,7 +152,9 @@ scripts/cvm install mac --adopt
 
 Mosh 本身也要求两端有可用的 UTF-8 locale。若在 CLI 启动前就提示 locale 不可用，先核对两端 `locale` 和 `locale -a`；可只给这一次启动指定两端均支持的 locale，例如 `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 LANGUAGE=en_US:en claude`，不用改变整台 Mac 的语言。CLI 启动后仍须按 VPS 用户设置与实际出口检查环境。[Mosh locale 说明](https://mosh.org/#faq)
 
-交互终端按 `launcher.json` 的 `mosh` 选项决定是否优先使用 Mosh。`claude-ssh` 强制 SSH，`claude-mosh` 可临时尝试 Mosh。非终端、help/version/print 和子命令走 SSH。Mosh 端口占满时回退 SSH；UDP 建立阶段失败时需手动选择 claude-ssh，不自动启动第二个会话。
+交互终端按 `launcher.json` 的 `mosh` 选项决定是否优先使用 Mosh。`claude-ssh` 强制 SSH，`claude-mosh` 可临时尝试 Mosh。非终端、help/version/print 和子命令走 SSH。
+
+私网 SSH 可用时，启动器在同一次预检里查看 VPS 是否有 `mosh-server`，用 `ss` 检查 UDP 60001–60004。服务端缺失、无法确认占用或端口池已满时，会说明原因并沿用同一账号走私网 SSH。预检不保证 UDP 能连通。若启动 Mosh 后才卡住，先用 `scripts/cvm sessions` 核对会话，再决定是否手动用 `claude-ssh` 进入。启动器不会自动再开一个会话。
 
 ## 7. 首次使用
 
