@@ -20,7 +20,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 1. Mac 启动器读取本机私有 JSON，传入当前项目路径和 CLI 参数。
 2. 预检 Tailscale SSH。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
 3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
-4. VPS 启动器检查 Bash 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
+4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
 5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
@@ -29,16 +29,16 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
-- Bash 的 PreToolUse hook 保留 timeout、run_in_background 等输入字段，将命令包装为 mac-run。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
-- mac-run 根据 VPS cwd 映射 Mac cwd，并将命令内的挂载路径替换成 Mac 路径；在挂载外时拒绝执行。
+- `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
+- mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示改用相对路径或 `"$MAC_PROJECT_DIR"`。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - CLI 自身的 git 调用（会话开头的 status/log、diff、worktree）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)
 - 命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
 - 命令首行或末行末尾的 `#vps`、单独 cd 不走 Mac 包装。单独 cd 用来保存原生 Bash 的 cwd；export 不跨调用保存。
-- hook 按 shell 词法找出各简单命令的程序（解释器取其脚本，heredoc 正文视为数据）。程序只在 VPS 存在时整条留在 VPS：mac-project、`~/.claude` 下的技能脚本、VPS 家目录或 Claude 临时目录中挂载外的文件。这类程序在 Mac 上必然找不到，路由到 Mac 只会失败。同一条命令若还含项目工具链（包管理、构建、测试或项目脚本）则拒绝并提示拆分，不在 VPS 执行项目工作；其余命令（文本处理、`python3 -c` 等）随之在 VPS 执行。无法解析的命令按原规则送往 Mac。
+- hook 按 shell 词法找出各简单命令的程序（解释器取其脚本，heredoc 正文视为数据）。可识别 `env`、`command`、`timeout` 及它们的组合。无法确定这些包装实际执行的程序，又混有 VPS 专属程序时，拒绝并提示拆分。程序只在 VPS 存在时整条留在 VPS：mac-project、`~/.claude` 下的技能脚本、VPS 家目录或 Claude 临时目录中挂载外的文件。这类程序在 Mac 上必然找不到，路由到 Mac 只会失败。同一条命令若还含项目工具链（包管理、构建、测试或项目脚本）则拒绝并提示拆分，不在 VPS 执行项目工作；其余命令（文本处理、`python3 -c` 等）随之在 VPS 执行。无法解析且含 `mac-project` 的命令会被拒绝，其他解析失败的命令交给 Mac 的 shell 报错。
 
-这些路由是工作流，不是安全沙箱。Bash 命令中的挂载路径替换是文本替换，包含该路径的数据文本也会改变；rg 的命中文本不参与路径替换。项目 hooks、MCP、插件、语言服务器仍按它们自己的执行主机运行，不能从“工具全保留”推导为“全部在 Mac 执行”。
+路由不提供安全隔离。挂载路径的转换只处理传给 Bash 的这一层命令，数据文本中的完整挂载路径也可能被换掉。嵌套脚本请传位置参数或环境变量，避免把绝对路径写进另一层代码字符串。rg 的命中文本保持原样。项目 hooks、MCP、插件、语言服务器仍按它们自己的执行主机运行，不能从“工具全保留”推导为“全部在 Mac 执行”。
 
 ## 一致性和权限
 
@@ -54,7 +54,7 @@ CLI 的 bypassPermissions 不授予 Linux root，也不关闭模型安全规则�
 
 非交互调用、help/version/print、任一端缺少 Mosh、端口池已满或端口检查失败时使用 SSH。Mosh 条件不满足时保留原私网入口和账号。仅预检明确报告私网地址连接超时或网络不可达时才尝试一次公网 SSH，保持严格主机密钥校验。认证失败、主机密钥异常、拒绝连接和无法分类的错误都停止。Mac 操作仍依赖 Tailscale。
 
-启动器验证用户配置中 Bash 路由命令及 `onFailure=block`，并检查常见的禁用参数与配置。命令路由脚本内部错误返回拒绝，脚本无法启动或超时由已加载该配置的 CLI 处理。启动检查无法覆盖所有受管策略、插件或会话中途的配置变化，升级后仍要核对真实工具行为。
+启动器验证用户配置中的路由命令及 `onFailure=block`，并检查常见的禁用参数与配置。命令路由脚本内部错误返回拒绝，脚本无法启动或超时由已加载该配置的 CLI 处理。启动检查无法覆盖所有受管策略、插件或会话中途的配置变化，升级后仍要核对真实工具行为。
 
 SSHFS 新挂载和复用时都对随机子路径做限时只读查询，避免仅命中挂载根目录的属性缓存。旧版本、登记变化或失效的已有挂载只尝试一次普通卸载，成功后重挂并复查。忙挂载、外部文件系统和非空本地目录不会被强制替换。进入目录后再次核对挂载来源，其他空闲挂载也仅回收能识别为本项目的条目。
 

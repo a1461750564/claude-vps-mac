@@ -127,6 +127,9 @@ def main():
     project, mount = os.environ.get('MAC_PROJECT_DIR', ''), os.environ.get('MAC_PROJECT_MOUNT', '')
     routed = plan(project, mount, os.getcwd(), args, os.environ) if project.startswith('/') and mount.startswith('/') else None
     if routed is None:
+        if os.environ.get('CVM_REQUIRE_MAC_ROUTE') == '1':
+            print('深检要求 rg 经 Mac 执行，当前参数或环境会使用 VPS rg。', file=sys.stderr)
+            sys.exit(2)  # 1 is a successful search with no matches.
         os.execv(REAL_RG, [REAL_RG, *args])
     target, command, mode = routed
     if os.isatty(0):

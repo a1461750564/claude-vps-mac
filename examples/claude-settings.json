@@ -1,7 +1,7 @@
 {
   "hooks": {
     "PreToolUse": [{
-      "matcher": "Bash",
+      "matcher": "Bash|Monitor",
       "hooks": [{
         "type": "command",
         "command": "/usr/bin/python3 /home/claude/.claude/hooks/route-bash-to-mac.py",

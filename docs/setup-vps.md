@@ -109,6 +109,8 @@ locale charmap
 
 这组值必须与前面已核实的服务器环境一致，属于部署配置，不是可选的模型偏好。CLI 的用户 `env` 设置会覆盖终端传入的同名变量；`LC_ALL` 统一 locale 分类，`LANGUAGE` 避免保留客户端的翻译语言。这样 SSH、Mosh 可以继续使用 Mac 自己的语言，而 CLI 按 VPS 的部署环境运行。[官方 env 设置及优先级](https://code.claude.com/docs/en/settings-reference#env)
 
+部署后，`scripts/cvm status` 和 `scripts/cvm doctor` 会复查 `timedatectl`、`/etc/default/locale` 和 `locale charmap`，再逐项核对 `claude` 用户设置中的 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`。检查只返回核对过的环境字段，不会自动修改设置。项目或管理策略仍可能影响会话，请按[运行环境验收](operations.md#运行环境验收)核对生效值。
+
 ```bash
 chmod 600 ~/.claude/settings.json
 /usr/bin/python3 -m json.tool ~/.claude/settings.json >/dev/null
@@ -226,21 +228,25 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 ## 5. CLI 设置与全局规则
 
-将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 Bash PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 `Bash|Monitor` PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**旧版升级** 时直接在原有 `matcher: Bash` 下找到路由脚本的命令对象，在与 `timeout` 同一层加入 `"onFailure": "block"`。保持模板中的命令路径和同步、无条件执行方式，其他 Hook 无需改动。以 VPS 的 `claude` 用户运行：
+**旧版升级** 时先备份设置。用 `scripts/cvm setup` 可以迁移旧注册。手工操作时，找到执行 `route-bash-to-mac.py` 的那一项，单独放进 `"matcher": "Bash|Monitor"` 的组内，保留原命令和超时，在命令对象中补 `"onFailure": "block"`。删除原组中这条重复注册。原组还有其他 Hook 时保留它们的 `Bash` 匹配范围。路由命令须同步、无条件执行。
+
+Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。这个版本及更高版本遇到旧注册会在启动前停止。更早版本仍能使用原 Bash 入口，并提示迁移。深度体检要求新注册。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
+
+以 VPS 的 `claude` 用户运行下列命令检查注册。
 
 ```bash
 ~/.local/bin/claude-mac --check-routing
 ```
 
-返回 `onFailure=block` 表示用户注册、脚本改写自检和 CLI 版本检查通过。自检会向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
+输出应同时包含 `Bash|Monitor` 和 `onFailure=block`。自检会模拟 Bash 和 Monitor 分别向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
 
 **普通确认**　路由 Hook 按 Claude Code 传来的 `permission_mode` 决定是否请求确认。普通模式下改写命令后返回 `ask`，检查提示里的 `mac-run` 和实际参数再决定是否执行。缺少模式或模式未知也请求确认。在无人应答的非交互调用中，命令可能被拒绝。`#vps` 等无需改写的调用仍由 CLI 处理。参见[官方 PreToolUse 决策说明](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)。
 
 **自动批准（可选，风险高）**　仅当当前模式是 `bypassPermissions`，Hook 才对成功改写的命令返回 `allow`。无法正确路由时仍拒绝。此设置已从通用偏好移到[独立模板](../examples/claude-auto-approve.json)，默认不选。若用户设置里已有 `permissions.defaultMode`，升级和不勾选都不会重置它。需要恢复普通确认时核对并单独调整该键，也可在 Mac 用 `claude-ssh --permission-mode default` 试用。生效范围还受 CLI 参数和管理策略影响，验收时核对当前模式。
 
-[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选的实装偏好示例。想复用这组偏好时，选择所需的键合并，保留已有 `env`、模型、权限和插件设置。示例包含 Opus、对应的思考强度、`272000` 自动压缩窗口、主会话 `1h` 缓存设置。模型和配置项以所装 CLI 及账号可用能力为准。[官方模型配置](https://code.claude.com/docs/en/model-config)、[环境变量](https://code.claude.com/docs/en/env-vars)
+[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选的实装偏好示例。想复用这组偏好时，选择所需的键合并，保留已有 `env`、模型、权限和插件设置。示例包含 Opus、对应的思考强度、`272000` 自动压缩窗口、主会话 `1h` 缓存设置。为了兼容较早版本，示例使用完整 token 数。Claude Code 2.1.304 起可以写 `272k` 或 `1M`。压缩窗口的下限为 100,000，最高不超过模型上下文。用 `/autocompact` 核对会话实际设置。[官方窗口规则](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window) · [环境变量](https://code.claude.com/docs/en/env-vars)
 
 遥测字段为原部署选择；不使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 总开关。遥测关闭可能影响部分远程功能开关，应按实际版本验证。
 

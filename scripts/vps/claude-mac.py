@@ -60,22 +60,23 @@ def check_hook_script(script, timeout):
     """Run the hook without executing its rewritten command. Reject silent success."""
     if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
         raise RuntimeError('Bash 路由 Hook 的 timeout 必须为正数。')
-    probe = subprocess.run(
-        ['/usr/bin/python3', str(script)], input='{"permission_mode":"default","tool_input":{"command":"uname -s"}}',
-        env=dict(os.environ, MAC_PROJECT_DIR='/doctor/project', MAC_PROJECT_MOUNT='/doctor/mount'),
-        capture_output=True, text=True, timeout=min(timeout, 10),
-    )
-    if not probe.returncode:
+    for tool in ('Bash', 'Monitor'):
+        event = {'tool_name': tool, 'permission_mode': 'default', 'tool_input': {'command': 'uname -s'}}
+        probe = subprocess.run(
+            ['/usr/bin/python3', str(script)], input=json.dumps(event),
+            env=dict(os.environ, MAC_PROJECT_DIR='/doctor/project', MAC_PROJECT_MOUNT='/doctor/mount'),
+            capture_output=True, text=True, timeout=min(timeout, 10),
+        )
         try:
             output = json.loads(probe.stdout)['hookSpecificOutput']
             command = output['updatedInput']['command']
-            if (output['hookEventName'] == 'PreToolUse' and output['permissionDecision'] == 'ask'
+            if (not probe.returncode and output['hookEventName'] == 'PreToolUse' and output['permissionDecision'] == 'ask'
                     and isinstance(command, str)
                     and shlex.split(command) == [str(Path.home() / '.local/bin/mac-run'), 'uname -s']):
-                return
+                continue
         except (ValueError, KeyError, TypeError):
             pass
-    raise RuntimeError('Bash 路由脚本自检失败，请核对脚本版本和输出。')
+        raise RuntimeError('%s 路由脚本自检失败，请核对脚本版本和输出。' % tool)
 
 
 def check_routing(cli):
@@ -88,15 +89,15 @@ def check_routing(cli):
     check_settings(settings, '用户设置')
     command = '/usr/bin/python3 ' + str(script)
     try:
-        entries = [item for group in settings.get('hooks', {}).get('PreToolUse', [])
-                   if group.get('matcher') == 'Bash' for item in group['hooks']
-                   if item.get('command') == command]
+        entries = [(group.get('matcher'), item) for group in settings.get('hooks', {}).get('PreToolUse', [])
+                   for item in group['hooks'] if script.name in str(item.get('command', ''))]
     except (AttributeError, TypeError, KeyError) as error:
         raise RuntimeError('PreToolUse 配置格式错误') from error
-    if len(entries) != 1 or entries[0].get('type') != 'command':
-        raise RuntimeError('请按 examples/claude-settings.json 注册唯一的 Bash 路由 Hook。')
-    hook = entries[0]
-    if (hook.get('onFailure') != 'block' or hook.get('async') or hook.get('asyncRewake')
+    if len(entries) != 1 or entries[0][0] not in ('Bash', 'Bash|Monitor'):
+        raise RuntimeError('请按 examples/claude-settings.json 注册唯一的 Bash|Monitor 路由 Hook。')
+    matcher, hook = entries[0]
+    if (hook.get('command') != command or hook.get('type') != 'command'
+            or hook.get('onFailure') != 'block' or hook.get('async') or hook.get('asyncRewake')
             or 'if' in hook or 'args' in hook):
         raise RuntimeError('Bash 路由 Hook 必须同步、无条件，并设置 onFailure 为 block。')
     check_settings({'env': dict(os.environ)}, '启动环境')
@@ -110,6 +111,12 @@ def check_routing(cli):
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', version.stdout.strip())
     if version.returncode or not match or tuple(map(int, match.groups())) < (2, 1, 295):
         raise RuntimeError('无法确认 Claude Code 版本支持 onFailure，需 2.1.295 或更新版本。')
+    if matcher == 'Bash':
+        detail = '旧 Bash Hook 不能保证 Monitor 命令在 Mac 执行，请按 docs/setup-vps.md 第 5 节改为 Bash|Monitor。'
+        if tuple(map(int, match.groups())) >= (2, 1, 314):
+            raise RuntimeError(detail)
+        print('WARN  ' + detail, file=sys.stderr)
+    return matcher
 
 
 def cache_outdated(options):
@@ -248,6 +255,7 @@ def session_env(environ, wrappers, project=None, mount=None):
     """Project variables and tool wrappers exist only in Mac project sessions."""
     env = dict(environ)
     env.pop('CVM_SESSION_ID', None)
+    env.pop('CVM_REQUIRE_MAC_ROUTE', None)
     path = [entry for entry in env.get('PATH', '').split(':') if entry and entry != wrappers]
     if project is None:
         env.pop('MAC_PROJECT_PEER', None)
@@ -347,11 +355,11 @@ def main():
     claude_args = [str(Path.home() / '.local/bin/claude')]
     if project is not None or args == ['--check-routing']:
         try:
-            check_routing(claude_args[0])
+            matcher = check_routing(claude_args[0])
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             raise SystemExit('Bash 路由预检失败，未启动 Claude。%s' % error)
         if project is None:
-            print('Bash 路由 Hook 已注册，onFailure=block，CLI 版本符合要求')
+            print('%s 路由 Hook 已注册，onFailure=block，CLI 版本符合要求' % matcher)
             return
     # The ordinary user's Claude settings choose the default permission mode.
     # Explicit flags supplied by the caller retain the native CLI's precedence.
@@ -386,7 +394,8 @@ def main():
                         + '；当前 VPS 工作目录是该项目的 SSHFS 实时读写挂载：'
                         + json.dumps(str(session), ensure_ascii=False)
                         + '。原生文件工具可直接操作当前目录，文件立即写回 Mac。'
-                        + 'Bash 工具的命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
+                        + ('Bash 和 Monitor' if matcher == 'Bash|Monitor' else 'Bash')
+                        + ' 的 shell 命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
                         + 'BSD 命令行工具，可用 rg；命令中的挂载路径会换成 Mac 路径），不必再写 mac-project；'
                         + '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
                         + 'export 等 shell 状态不跨命令保留。'

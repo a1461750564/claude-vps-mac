@@ -45,6 +45,7 @@ class StatusLine(unittest.TestCase):
 
     def test_wide_and_narrow_windows_keep_all_fields_and_bars(self):
         now = int(time.time())
+        self.data['context_window']['context_window_size'] = 1000000
         self.settings.write_text(json.dumps({'env': {WINDOW: '272000'}}))
         self.data.update({
             'prompt_cache': {'warm': True, 'hit_ratio': 0.94, 'expires_at': now + 65},
@@ -74,10 +75,30 @@ class StatusLine(unittest.TestCase):
                 self.assertIn('本周', display)
 
     def test_effective_compact_window_takes_priority_over_settings(self):
+        self.data['context_window']['context_window_size'] = 1000000
         self.settings.write_text(json.dumps({'env': {WINDOW: '272000'}}))
         display, errors = self.run_status(**{WINDOW: '300000'})
         self.assertEqual(errors, '')
         self.assertIn('183k/300k窗', display)
+
+    def test_window_suffixes_minimum_and_model_cap(self):
+        self.data['version'] = '2.1.304'
+        self.data['context_window']['context_window_size'] = 1000000
+        for value, expected in [('272k', '272k'), ('1M', '1000k'), ('50000', '100k'), ('200', '100k')]:
+            with self.subTest(value=value):
+                display, errors = self.run_status(**{WINDOW: value})
+                self.assertEqual(errors, '')
+                self.assertIn('183k/' + expected + '窗', display)
+        self.data['context_window']['context_window_size'] = 200000
+        self.assertIn('183k/200k窗', self.run_status(**{WINDOW: '272000'})[0])
+        self.data['version'] = '2.1.303'
+        display, errors = self.run_status(**{WINDOW: '150k'})
+        self.assertIn('2.1.304', errors)
+        self.assertNotIn('k窗', display)
+        for invalid in ('-3', 'NaN', '272KB', '1e309'):
+            display, errors = self.run_status(**{WINDOW: invalid})
+            self.assertIn('invalid', errors)
+            self.assertNotIn('k窗', display)
 
     def test_output_speed_uses_the_last_response_block_and_reuses_its_cache(self):
         transcript = self.home / 'example.jsonl'

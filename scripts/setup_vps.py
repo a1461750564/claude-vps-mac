@@ -63,6 +63,32 @@ def environment(clock, defaults):
     return {'TZ': zone, 'LANG': lang, 'LC_ALL': lang, 'LANGUAGE': language}
 
 
+def system_environment():
+    clock = subprocess.check_output(['/usr/bin/timedatectl', 'show', '-p', 'Timezone', '-p', 'NTPSynchronized'],
+                                    timeout=6, text=True)
+    defaults = shlex.split(Path('/etc/default/locale').read_text(), comments=True)
+    env = environment(dict(line.split('=', 1) for line in clock.splitlines()),
+                      dict(pair.split('=', 1) for pair in defaults if '=' in pair))
+    locale = subprocess.run(['/usr/bin/locale', 'charmap'], env=dict(os.environ, **env),
+                            text=True, capture_output=True, timeout=5)
+    require(not locale.returncode and not locale.stderr and locale.stdout.strip() == 'UTF-8',
+            'claude 用户无法使用所选 UTF-8 locale，请检查 locale-gen。')
+    return env
+
+
+def check_environment():
+    """Read as claude. Never return the user's settings or apply missing defaults."""
+    expected = system_environment()
+    raw = read_file(SETTINGS)
+    require(raw is not None, '缺少 claude 用户的 settings.json。')
+    settings = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(settings, dict) and isinstance(settings.get('env'), dict),
+            '请核对 claude 用户 settings.json 的 env 对象。')
+    conflicts = [key for key, value in expected.items() if settings['env'].get(key) != value]
+    require(not conflicts, 'settings.json 中以下环境变量缺失或与系统不符：' + '、'.join(conflicts))
+    return expected
+
+
 def system_check():
     require(sys.version_info >= (3, 10), '需要 Debian 12 的系统 Python 3。')
     distro = platform.freedesktop_os_release()
@@ -80,15 +106,8 @@ def system_check():
     for name in ('ssh', 'tailscaled'):
         require(subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', name], timeout=6).returncode == 0,
                 name + ' 服务未运行。')
-    clock = subprocess.check_output(['/usr/bin/timedatectl', 'show', '-p', 'Timezone', '-p', 'NTPSynchronized'],
-                                    timeout=6, text=True)
-    defaults = shlex.split(Path('/etc/default/locale').read_text(), comments=True)
-    env = environment(dict(line.split('=', 1) for line in clock.splitlines()),
-                      dict(pair.split('=', 1) for pair in defaults if '=' in pair))
+    env = system_environment()
     os.environ.update(env)
-    locale = subprocess.run(['/usr/bin/locale', 'charmap'], text=True, capture_output=True, timeout=5)
-    require(not locale.returncode and not locale.stderr and locale.stdout.strip() == 'UTF-8',
-            'claude 用户无法使用所选 UTF-8 locale，请检查 locale-gen。')
     memory = int(next(line for line in Path('/proc/meminfo').read_text().splitlines()
                       if line.startswith('MemTotal:')).split()[1]) // 1024
     if installed:
@@ -133,7 +152,7 @@ def save(path, original, value):
         temporary.unlink(missing_ok=True)
 
 
-def verify_peer(source, proposed, project=None):
+def verify_peer(source, proposed, project):
     existing = read_file(REGISTRATION)
     if existing is not None:
         actual = json.loads(existing, object_pairs_hook=unique_keys)
@@ -150,10 +169,10 @@ def verify_peer(source, proposed, project=None):
     require(fields.get('system') == 'Darwin' and fields.get('user') == proposed['user'] and
             fields.get('home') == proposed['home'] and fields.get('git') and fields.get('rg'),
             '请核对 Mac 远程登录账号、主目录和 Git/rg 的 PATH。')
-    if project is not None:
-        access = subprocess.run([*argv, 'exec', project, 'test -r README.md'], input=json.dumps(proposed),
-                                text=True, capture_output=True, timeout=30)
-        require(not access.returncode, 'Mac 开发账号无法读取部署仓库，请核对共享路径和权限。')
+    # Mode bits alone can look correct when macOS denies remote access to a volume.
+    access = subprocess.run([*argv, 'exec', project, 'test -f README.md && /bin/cat README.md >/dev/null'],
+                            input=json.dumps(proposed), text=True, capture_output=True, timeout=30)
+    require(not access.returncode, 'Mac 回连账号无法读取部署仓库，请核对路径、远程登录和磁盘访问权限。')
     return existing is None
 
 
@@ -180,21 +199,31 @@ def merged_settings(current, env, choices, group):
     groups = hooks.setdefault('PreToolUse', [])
     require(isinstance(groups, list), 'PreToolUse 应为数组。')
     command = group['hooks'][0]['command']
-    found = False
-    for entry in groups:
+    found = None
+    for index, entry in enumerate(groups):
         require(isinstance(entry, dict) and isinstance(entry.get('hooks'), list), 'PreToolUse 格式错误。')
         for hook in entry['hooks']:
             require(isinstance(hook, dict), 'PreToolUse Hook 格式错误。')
-            if hook.get('command') != command:
+            if 'route-bash-to-mac.py' not in str(hook.get('command', '')):
                 continue
-            require(not found and entry.get('matcher') == 'Bash' and hook.get('type') == 'command'
+            require(found is None and hook.get('command') == command and entry.get('matcher') in ('Bash', 'Bash|Monitor')
+                    and hook.get('type') == 'command'
                     and not hook.get('async') and not hook.get('asyncRewake') and 'if' not in hook
                     and 'args' not in hook and hook.setdefault('onFailure', 'block') == 'block'
                     and type(hook.get('timeout', 10)) in (int, float) and 0 < hook.get('timeout', 10) < float('inf'),
                     '已有 Bash 路由 Hook 重复或配置冲突，请按 docs/setup-vps.md 第 5 节核对。')
-            found = True
-    if not found:
+            found = index, entry, hook
+    if found is None:
         groups.append(group)
+    else:
+        index, entry, hook = found
+        if entry['matcher'] == 'Bash':
+            if len(entry['hooks']) == 1:
+                entry['matcher'] = group['matcher']
+            else:
+                # Do not subscribe unrelated Bash hooks to Monitor.
+                entry['hooks'].remove(hook)
+                groups.insert(index + 1, dict(entry, matcher=group['matcher'], hooks=[hook]))
     return result
 
 
@@ -268,7 +297,7 @@ def detach(request):
             require(isinstance(hook, dict), '请先核对 PreToolUse。')
             if 'route-bash-to-mac.py' not in str(hook.get('command', '')):
                 continue
-            require(group.get('matcher') == 'Bash' and hook == template and 'Bash Hook' not in remove,
+            require(group.get('matcher') in ('Bash', 'Bash|Monitor') and hook == template and 'Bash Hook' not in remove,
                     '存在改动过或重复的路由 Hook，请手动核对后再卸载。')
             group['hooks'].remove(hook)
             if not group['hooks']:
@@ -293,6 +322,8 @@ def remote(request):
     action = request['action']
     if action == 'detach':
         return detach(request)
+    if action == 'environment':
+        return check_environment()
     facts = system_check()
     if action == 'inspect':
         return dict(facts, source_ip=source_ip)
@@ -303,7 +334,7 @@ def remote(request):
                                 stderr=subprocess.DEVNULL, timeout=15)
         return {'logged_in': status.returncode == 0}
     if action in ('peer', 'prepare', 'configure'):
-        new_peer = verify_peer(request['bridge'], request['peer'], request.get('project'))
+        new_peer = verify_peer(request['bridge'], request['peer'], request['project'])
         if action == 'peer':
             return {'new_peer': new_peer}
         require(new_peer == request['new_peer'], '回连登记已变化，请重新预检。')

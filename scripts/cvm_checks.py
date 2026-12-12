@@ -9,6 +9,7 @@ import re
 import runpy
 import selectors
 import shlex
+import shutil
 import subprocess
 import sys
 
@@ -28,7 +29,12 @@ def check(condition, detail):
 
 def invoke(argv, expected=0, stdin='', env=None):
     result = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=25, env=env)
+    if result.returncode != expected and result.stderr.startswith('深检要求 '):
+        raise ValueError(result.stderr.strip())
     check(result.returncode == expected, '%s 退出码 %d，预期 %d' % (argv[0], result.returncode, expected))
+    if expected == 1:
+        # A bridge failure can also exit 1. A real no-match has no output.
+        check(not result.stdout and not result.stderr, 'rg 返回了额外输出，无法确认搜索无匹配。')
     return result.stdout.strip()
 
 
@@ -61,11 +67,20 @@ def session_report(checksums):
     return {'sessions': sessions, 'memory': memory()}
 
 
+def routing_matcher():
+    output = invoke([LAUNCHER, '--check-routing'])
+    check('onFailure=block' in output and output.startswith(('Bash ', 'Bash|Monitor ')),
+          '无法确认路由 Hook 注册，请重新运行 doctor。')
+    return output.split()[0]
+
+
 def connection(checksums):
-    result = {'mac': False, 'peer': None, 'cli': None}
+    result = {'mac': False, 'peer': None, 'cli': None, 'routing': None}
     result.update(session_report(checksums))
     try:
         result['cli'] = invoke([CLI, '--version'])
+        if result['sessions'] is not None and verified(HOOK, checksums):
+            result['routing'] = routing_matcher()
     except (OSError, ValueError, subprocess.TimeoutExpired):
         pass
     if verified(BRIDGE, checksums):
@@ -125,6 +140,24 @@ def disconnect(project, env):
         return int(pid)
 
 
+def check_project_tools(session, token, env):
+    # The same files are visible over SSHFS. Correct output alone would also
+    # pass when Git or rg stayed on Linux. Require our wrappers and Mac route.
+    env = dict(env, CVM_REQUIRE_MAC_ROUTE='1')
+    for name in ('git', 'rg'):
+        check(shutil.which(name, path=env['PATH']) == str(WRAPPERS / name),
+              'PATH 未命中项目的 %s 包装。' % name)
+    git, rg = str(WRAPPERS / 'git'), str(WRAPPERS / 'rg')
+    # Only the random test repository may belong to another Mac account.
+    check(invoke([git, '-c', 'safe.directory=' + str(session), 'rev-parse', '--show-toplevel'], env=env)
+          == str(session), 'Git 项目路径映射失败。')
+    files = invoke([rg, '--files', '-g', 'source.txt', str(session)], env=env)
+    check(files == str(session / 'source.txt'), 'rg 文件搜索或路径映射失败。')
+    matches = invoke([rg, '--no-config', '--no-filename', '-F', token, 'source.txt'], env=env)
+    check(matches == token, 'rg 内容搜索不匹配。')
+    invoke([rg, '--no-config', '-F', 'absent-' + token, 'source.txt'], expected=1, env=env)
+
+
 def exercise(project, session, peer, token):
     env = dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session), MAC_PROJECT_PEER=peer,
                USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
@@ -135,13 +168,15 @@ def exercise(project, session, peer, token):
         handle.write(original)
     check(reply.read_text() == original, 'SSHFS 写后读回失败。')
     command = 'uname -s'
-    for mode, decision in (('bypassPermissions', 'allow'), ('default', 'ask')):
-        event = {'permission_mode': mode, 'tool_input': {'command': command}}
-        routed = json.loads(invoke(['/usr/bin/python3', HOOK], env=env, stdin=json.dumps(event)))['hookSpecificOutput']
-        argv = shlex.split(routed['updatedInput']['command'])
-        check(routed.get('permissionDecision') == decision and argv == [RUN, command],
-              'Hook 改写或权限决策不符合 %s 模式。' % mode)
-    check(invoke(argv, env=env) == 'Darwin', 'mac-run 未返回 Darwin。')
+    for tool in ('Bash', 'Monitor'):
+        for mode, decision in (('bypassPermissions', 'allow'), ('default', 'ask')):
+            event = {'tool_name': tool, 'permission_mode': mode, 'tool_input': {'command': command}}
+            result = invoke(['/usr/bin/python3', HOOK], env=env, stdin=json.dumps(event))
+            routed = json.loads(result)['hookSpecificOutput']
+            argv = shlex.split(routed['updatedInput']['command'])
+            check(routed.get('permissionDecision') == decision and argv == [RUN, command],
+                  '%s Hook 改写或权限决策不符合 %s 模式。' % (tool, mode))
+        check(invoke(argv, env=env) == 'Darwin', '%s 经 mac-run 未返回 Darwin。' % tool)
     # Change the same file on the Mac without changing its length. A cached
     # read on the VPS must not pass just because the file size is unchanged.
     update = ('test -f reply.txt && test ! -L reply.txt && test "$(cat reply.txt)" = ' + original
@@ -151,14 +186,7 @@ def exercise(project, session, peer, token):
     local = invoke(['/usr/bin/python3', HOOK], env=env,
                    stdin=json.dumps({'tool_input': {'command': 'uname -s #vps'}}))
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
-    # Only the random test repository may belong to another Mac account.
-    check(invoke(['git', '-c', 'safe.directory=' + str(session), 'rev-parse', '--show-toplevel'], env=env)
-          == str(session), 'Git 项目路径映射失败。')
-    files = invoke(['rg', '--no-config', '--files', '-g', 'source.txt', str(session)], env=env)
-    check(files == str(session / 'source.txt'), 'rg 文件搜索或路径映射失败。')
-    matches = invoke(['rg', '--no-config', '--no-filename', '-F', token, 'source.txt'], env=env)
-    check(matches == token, 'rg 内容搜索不匹配。')
-    invoke(['rg', '--no-config', '-F', 'absent-' + token, 'source.txt'], expected=1, env=env)
+    check_project_tools(session, token, env)
     return disconnect(project, env)
 
 
@@ -185,6 +213,8 @@ def deep(request):
         os.chdir(HOME)
         cleanup(launcher, control, session, source)
     check(invoke([CLI, '--version']) == request['cli'], '体检期间 CLI 版本变化，请重新运行 doctor --deep。')
+    check(verified(LAUNCHER, request['checksums']) and verified(HOOK, request['checksums'])
+          and routing_matcher() == 'Bash|Monitor', '体检期间路由 Hook 已变化，请重新运行 doctor --deep。')
     return {'pid': pid, 'memory': sample}
 
 

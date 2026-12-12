@@ -19,6 +19,7 @@ cvm = load('scripts/cvm', 'maintenance_cvm')
 files = load('scripts/cvm_files.py', 'files')
 server = load('scripts/setup_vps.py', 'detach')
 checks = load('scripts/cvm_checks.py', 'checks')
+ENV = dict(TZ='Asia/Tokyo', LANG='ja_JP.UTF-8', LC_ALL='ja_JP.UTF-8', LANGUAGE='ja_JP:ja')
 
 
 class Temporary(unittest.TestCase):
@@ -85,16 +86,107 @@ class Files(Temporary):
         self.assertEqual(self.link.stat().st_mode & 0o777, 0o640)
 
     def test_legacy_manifest_captures_installed_version_before_upgrade(self):
-        self.assertEqual(self.apply(), 0)
-        path = self.state / 'manifest.json'
-        manifest = files.read(path)
-        del manifest['origins']
-        path.write_text(json.dumps(manifest))
+        self.entry.parent.mkdir()
+        self.entry.write_text('old')
+        self.entry.chmod(0o755)
+        self.link.symlink_to('claude')
+        files.save(self.state / 'manifest.json', {
+            'commit': 'old', 'installed_at': '20261013T000000Z',
+            'files': {str(self.entry): files.digest(b'old'), str(self.link): 'link:claude'},
+        })
         self.assertEqual(self.apply('new', 'upgrade'), 0)
         self.assertEqual(self.apply('old', 'rollback'), 0)
         self.assertEqual(self.entry.read_text(), 'old')
         self.assertEqual(self.apply(action='uninstall', dry=True), 0)
         self.assertIn('旧清单', self.output.getvalue())
+
+    def test_v030_upgrade_and_rollback_restore_the_unmanaged_status_line_path(self):
+        for preexisting in ('absent', 'identical', 'personal'):
+            with self.subTest(preexisting=preexisting):
+                base = self.root / preexisting
+                data = cvm.payload('vps', False, False)
+                state = base / 'state'
+                data.update(state=str(state), commit='new', action='upgrade')
+                legacy = {}
+                for entry in data['files']:
+                    path = base / entry['path'].lstrip('/')
+                    entry.update(path=str(path), owner=None)
+                    path.parent.mkdir(exist_ok=True, parents=True)
+                    if path.name == 'statusline-zh.py':
+                        status = path
+                        if preexisting == 'identical':
+                            status.write_bytes(base64.b64decode(entry['data']))
+                            status.chmod(0o700)
+                        elif preexisting == 'personal':
+                            status.write_text('personal')
+                            status.chmod(0o640)
+                        continue
+                    path.write_text('old-' + path.name)
+                    path.chmod(entry['mode'])
+                    legacy[str(path)] = files.digest(path.read_bytes())
+                initial = files.metadata(status)
+                files.save(state / 'manifest.json', dict(commit='v0.3.0', installed_at='old', files=legacy))
+                self.assertEqual(len(files.status(data)['files']), 7)
+                if preexisting == 'personal':
+                    self.assertEqual(files.apply(data), 3)
+                    self.assertEqual(files.metadata(status), initial)
+                    data.update(action='install', adopt=True)
+                self.assertEqual(files.apply(dict(data, dry_run=True)), 0)
+                self.assertFalse((state / 'versions').exists())
+                self.assertEqual(files.apply(data), 0)
+                self.assertIn('v0.3.0', files.status(data)['versions'])
+                self.assertTrue(status.is_file())
+                rollback = dict(data, action='rollback', commit='v0.3.0', adopt=False)
+                self.assertEqual(files.apply(dict(rollback, dry_run=True)), 0)
+                self.assertEqual(files.apply(rollback), 0)
+                self.assertEqual(files.metadata(status), initial)
+                self.assertEqual(files.read(state / 'manifest.json')['files'], legacy)
+                self.assertEqual(set(files.status(data)['files'].values()), {'正常'})
+                self.assertEqual(files.apply(rollback), 0)
+                if preexisting != 'personal':
+                    self.assertEqual(files.apply(dict(rollback, commit='new')), 0)
+                    self.assertEqual(files.apply(rollback), 0)
+                self.assertEqual(files.apply(dict(rollback, action='uninstall')), 0)
+                self.assertEqual(files.metadata(status), initial)
+
+    def test_incomplete_manifest_never_allows_partial_removal_or_success(self):
+        self.assertEqual(self.apply(), 0)
+        path = self.state / 'manifest.json'
+        initial = files.read(path)
+        for broken in (None, {}, dict(initial, files={}), dict(initial, files={str(self.link): 'link:claude'}),
+                       dict(initial, origins={}), dict(initial, installed_at=None), dict(initial, commit='')):
+            with self.subTest(broken=broken):
+                path.write_text(json.dumps(broken))
+                before = path.read_bytes()
+                with self.assertRaises(ValueError):
+                    files.status(self.payload())
+                for action in ('upgrade', 'rollback', 'uninstall'):
+                    self.assertEqual(self.apply('new', action), 3)
+                self.assertEqual(path.read_bytes(), before)
+                self.assertEqual(self.entry.read_text(), 'old')
+                self.assertEqual(os.readlink(self.link), 'claude')
+                self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_lost_origin_is_not_misread_as_a_pre_journal_install(self):
+        self.entry.parent.mkdir()
+        self.entry.write_text('native')
+        self.assertEqual(self.apply(adopt=True), 0)
+        path = self.state / 'manifest.json'
+        manifest = files.read(path)
+        for origins in (None, dict.fromkeys(manifest['files'])):
+            changed = dict(manifest)
+            if origins is None:
+                del changed['origins']
+            else:
+                changed['origins'] = origins
+            files.save(path, changed)
+            self.assertEqual(self.apply(action='uninstall'), 3)
+            self.assertIn('完成记录不符', self.output.getvalue())
+            self.assertEqual(self.entry.read_text(), 'old')
+            self.assertTrue(self.link.is_symlink())
+        files.save(path, manifest)
+        self.assertEqual(self.apply(action='uninstall'), 0)
+        self.assertEqual(self.entry.read_text(), 'native')
 
     def test_dry_run_and_unknown_install_do_not_create_state_or_delete(self):
         self.assertEqual(self.apply(dry=True), 0)
@@ -225,6 +317,29 @@ class Files(Temporary):
         self.assertEqual(files.apply(data), 3)
         self.assertIn('预览后', self.output.getvalue())
         self.assertEqual(self.entry.read_text(), 'locally changed')
+
+    def test_root_snapshot_refuses_redirected_parent_before_reading_target(self):
+        target = self.root / 'other'
+        target.mkdir()
+        self.entry.parent.symlink_to(target)
+        with mock.patch.object(files.os, 'geteuid', return_value=0), mock.patch.object(files, 'metadata') as read:
+            with self.assertRaisesRegex(ValueError, '父目录含链接'):
+                files.snapshot(self.payload())
+            read.assert_not_called()
+
+    def test_setup_install_rechecks_record_even_after_confirmation(self):
+        self.assertEqual(self.apply(), 0)
+        data = self.payload('new')
+        before = files.snapshot(data)
+        manifest = self.state / 'manifest.json'
+        changed = json.loads(manifest.read_text())
+        changed['installed_at'] = 'updated-after-preview'
+        manifest.write_text(json.dumps(changed))
+        with mock.patch.object(cvm, 'payload', return_value=data), mock.patch.object(cvm, 'require_clean'):
+            self.assertEqual(cvm.install('mac', False, False, config=('alias', 'addr', 'key'), snapshot=before), 3)
+        self.assertIn('预览后文件或安装记录已变化', self.output.getvalue())
+        self.assertEqual(self.entry.read_text(), 'old')
+        self.assertEqual(json.loads(manifest.read_text()), changed)
 
 
 class Detach(Temporary):
@@ -422,24 +537,54 @@ class Commands(Temporary):
     def test_status_on_healthy_hosts_and_cli_update(self):
         self.apply()
         report = files.status(self.payload())
-        checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000]}
+        checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
+                  'routing': 'Bash|Monitor'}
         with mock.patch.object(cvm, 'payload', return_value=self.payload()), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, \
-                mock.patch.object(cvm, 'query', side_effect=[report, checks]):
+                mock.patch.object(cvm, 'query', side_effect=[report, checks, ENV]) as query:
             launcher.return_value.route_status.return_value = ('OK', 'utun1')
             launcher.return_value.check_login.return_value = ('OK', 'daily')
             launcher.return_value.load_config.return_value = ('alias', '100.64.1.5', 'key', True, 'daily')
             self.assertEqual(cvm.main(['status']), 0)
+            self.assertEqual(query.call_args.args[2], {'action': 'environment', 'address': '100.64.1.5'})
+        self.assertIn('Asia/Tokyo', self.output.getvalue())
         self.assertIn('深度体检', self.output.getvalue())
         self.assertFalse((self.state / 'doctor.json').exists())
+
+    def test_status_rejects_environment_failure_before_showing_cached_success(self):
+        self.apply()
+        report = files.status(self.payload())
+        checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
+                  'routing': 'Bash|Monitor'}
+        config = ('alias', '100.64.1.5', 'key', True, 'daily')
+        record = self.state / 'doctor.json'
+        previous = dict(deep_at='previous', deep_cli=checks['cli'],
+                        deep_deployment=cvm.deployment_id(config, report, report, checks['peer'], ENV))
+        record.write_text(json.dumps(previous))
+        with mock.patch.object(cvm, 'payload', return_value=self.payload()), \
+                mock.patch.object(cvm, 'launcher_module') as launcher, contextlib.redirect_stderr(self.output), \
+                mock.patch.object(cvm, 'query', side_effect=[
+                    report, checks, ValueError('时钟尚未同步'),
+                    report, dict(checks, routing=None), report, dict(checks, routing='Bash'), ENV]):
+            launcher.return_value.route_status.return_value = ('OK', 'utun1')
+            launcher.return_value.check_login.return_value = ('OK', 'daily')
+            launcher.return_value.load_config.return_value = config
+            self.assertEqual(cvm.main(['status']), 1)
+            self.assertEqual(cvm.main(['status']), 1)
+            self.assertEqual(cvm.main(['status']), 0)
+        self.assertIn('时钟尚未同步', self.output.getvalue())
+        self.assertIn('旧 Bash Hook', self.output.getvalue())
+        self.assertNotIn('上次深度体检通过', self.output.getvalue())
+        self.assertEqual(json.loads(record.read_text()), previous)
 
     def test_deep_result_is_bound_to_installation_and_cleared_on_failure(self):
         config = ('alias', '100.64.1.5', 'key')
         manifest = {'commit': 'a', 'installed_at': '1'}
-        pair = cvm.deployment_id(config, {}, manifest, 'peer')
-        self.assertNotEqual(pair, cvm.deployment_id(config, {}, dict(manifest, installed_at='2'), 'peer'))
-        self.assertNotEqual(pair, cvm.deployment_id(('other',), {}, manifest, 'peer'))
-        self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'other'))
+        pair = cvm.deployment_id(config, {}, manifest, 'peer', ENV)
+        self.assertNotEqual(pair, cvm.deployment_id(config, {}, dict(manifest, installed_at='2'), 'peer', ENV))
+        self.assertNotEqual(pair, cvm.deployment_id(('other',), {}, manifest, 'peer', ENV))
+        self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'other', ENV))
+        self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'peer', dict(ENV, TZ='Asia/Seoul')))
         record = self.state / 'doctor.json'
         files.save(record, {'cli': 'old', 'deep_cli': 'old', 'deep_deployment': pair, 'deep_at': 'yesterday'})
         with mock.patch.object(cvm, 'MAC_STATE', str(self.state)), mock.patch.dict(os.environ, HOME=str(self.root)), \
@@ -504,7 +649,8 @@ class Commands(Temporary):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         with mock.patch.multiple(checks, HOME=self.root, verified=lambda *_: True), \
-                mock.patch.object(checks, 'invoke', side_effect=['c' * 64, 'a' * 64, 'new']), \
+                mock.patch.object(checks, 'invoke', side_effect=[
+                    'c' * 64, 'a' * 64, 'new', 'a' * 64, 'old', 'Bash onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise'), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
@@ -515,6 +661,9 @@ class Commands(Temporary):
                 checks.deep(request)
             mount.assert_called_once()
             cleanup.assert_called_once()
+            with self.assertRaisesRegex(ValueError, '路由 Hook 已变化'):
+                checks.deep(request)
+            self.assertEqual(cleanup.call_count, 2)
 
     @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
@@ -563,7 +712,29 @@ class Commands(Temporary):
                 (path / 'reply.txt').unlink()
             shared = True
             self.assertEqual(checks.exercise(str(project), mount, 'p', token), 42)
+            # Even valid Git/rg results from the mount must fail if a wrapper
+            # falls back to the VPS or PATH bypasses the installed programs.
+            subprocess.run(['git', 'init', '-q', '--template=', str(mount)], check=True)
+            env = dict(os.environ, MAC_PROJECT_DIR=str(project), MAC_PROJECT_MOUNT=str(mount),
+                       PATH=str(wrappers) + ':' + os.environ['PATH'])
+            for key, tool in [('GIT_CONFIG_GLOBAL', 'git'), ('RIPGREP_CONFIG_PATH', 'rg')]:
+                with self.subTest(key=key), self.assertRaisesRegex(ValueError, '深检要求 ' + tool):
+                    checks.check_project_tools(mount, token, dict(env, **{key: str(home / 'personal')}))
+            (wrappers / 'git').chmod(0o600)
+            with self.assertRaisesRegex(ValueError, 'PATH'):
+                checks.check_project_tools(mount, token, env)
+            self.assertNotIn('CVM_REQUIRE_MAC_ROUTE', env)
         self.assertEqual((mount / 'reply.txt').read_text(), token[::-1])
+
+    def test_rg_no_match_cannot_mask_a_bridge_error(self):
+        with mock.patch.object(checks.subprocess, 'run') as run:
+            for output, error in [('', 'connection failed'), ('unexpected', ''), ('', '')]:
+                run.return_value = subprocess.CompletedProcess([], 1, output, error)
+                if output or error:
+                    with self.assertRaisesRegex(ValueError, '无法确认'):
+                        checks.invoke(['rg'], expected=1)
+                else:
+                    self.assertEqual(checks.invoke(['rg'], expected=1), '')
 
     def test_deep_cleanup_refuses_foreign_mount(self):
         session = self.root / 'projects/abc'
@@ -574,6 +745,15 @@ class Commands(Temporary):
             checks.cleanup({'mounts': lambda: {session: ('fuse.sshfs', 'other')}}, self.root, session, ('x', 'y'))
         run.assert_not_called()
         self.assertTrue(lock.exists())
+
+    def test_status_only_checks_routing_with_verified_scripts(self):
+        with mock.patch.object(checks, 'session_report', return_value={'sessions': []}), \
+                mock.patch.object(checks, 'verified', side_effect=lambda path, _: path == checks.HOOK), \
+                mock.patch.object(checks, 'invoke', side_effect=[
+                    '2.1.320', 'Bash|Monitor 路由 Hook 已注册，onFailure=block', '2.1.320', ValueError()]) as invoke:
+            self.assertEqual(checks.connection({})['routing'], 'Bash|Monitor')
+            self.assertEqual(invoke.call_args.args[0], [checks.LAUNCHER, '--check-routing'])
+            self.assertIsNone(checks.connection({})['routing'])
 
     def test_non_matching_bridge_is_not_run(self):
         with mock.patch.object(checks, 'invoke', return_value='2.1.300') as invoke:

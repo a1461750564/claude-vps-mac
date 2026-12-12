@@ -52,6 +52,8 @@ class Decide(unittest.TestCase):
         self.assertEqual(updated['command'], 'cd "/home/claude/claude-vps-mac/projects/abc/docs"')
         env = {'MAC_PROJECT_DIR': '/Volumes/示例盘/proj', 'MAC_PROJECT_MOUNT': '/m/abc'}
         self.assertEqual(decide('cd /Volumes/示例盘/proj/src', env=env)['command'], 'cd /m/abc/src')
+        for path in ('/Volumes/示例盘/proj-other', '/tmp/Volumes/示例盘/proj'):
+            self.assertIsNone(decide('cd ' + path, env=env))
 
     def test_unquoted_path_with_spaces_is_not_a_bare_cd(self):
         # Two words after cd are a shell error; it runs on the Mac and reports it.
@@ -86,6 +88,11 @@ class Decide(unittest.TestCase):
                         "echo 'x' > mac-project.txt"):
             with self.subTest(command=command):
                 self.assertRouted(command)
+
+    def test_unparsed_mac_project_cannot_pull_another_command_onto_vps(self):
+        for command in ("mac-project check; pnpm test; echo '", 'env mac-project check && echo "'):
+            with self.subTest(command=command), self.assertRaisesRegex(hook.Refused, '无法解析'):
+                decide(command)
 
     def test_vps_only_programs_stay(self):
         env = dict(ENV, HOME='/home/claude')
@@ -126,6 +133,24 @@ class Decide(unittest.TestCase):
                     decide(command, env=env)
                 self.assertIn('#vps', str(caught.exception))
 
+    def test_transparent_wrappers_do_not_hide_the_real_program(self):
+        for command in ('env CI=1 pnpm test', 'command npm test', 'timeout 60 npm test',
+                        'nohup pnpm test', 'exec npm test', 'time -p pnpm test', 'nice -n 5 npm test',
+                        "sh -c 'npm test'", "bash -lc 'pnpm test'", "eval 'pnpm test'",
+                        '/usr/bin/env -u HOME CI=1 command -p npm run build',
+                        'timeout --kill-after=3 -s TERM 5s env -i -- CI=1 python3 scripts/test.py',
+                        'env -S "npm test"', 'env --unknown value npm test'):
+            with self.subTest(command=command):
+                self.assertRouted(command)
+                with self.assertRaises(hook.Refused):
+                    decide('mac-project check && ' + command)
+                self.assertIsNone(decide('mac-project check && ' + command + ' #vps'))
+        self.assertIsNone(decide('timeout 10s env A=1 mac-project check | head'))
+        self.assertIsNone(decide('command python3 ~/.claude/skills/check.py'))
+        with self.assertRaises(hook.Refused):
+            decide('pnpm test; env -u PATH mac-project check')
+
+
 class HookProcess(unittest.TestCase):
     def run_hook(self, payload, env=ENV):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/vps/route-bash-hook.py')],
@@ -153,6 +178,26 @@ class HookProcess(unittest.TestCase):
             with self.subTest(payload=payload):
                 specific = json.loads(self.run_hook(payload))['hookSpecificOutput']
                 self.assertEqual(specific['permissionDecision'], 'deny')
+
+    def test_monitor_shell_commands_and_wrapped_mixed_commands_in_both_modes(self):
+        for mode, expected in [('default', 'ask'), ('bypassPermissions', 'allow')]:
+            event = {'tool_name': 'Monitor', 'permission_mode': mode,
+                     'tool_input': {'command': 'tail -f app.log', 'timeout_ms': 30000}}
+            specific = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']
+            self.assertEqual(specific['permissionDecision'], expected)
+            self.assertEqual(specific['updatedInput']['timeout_ms'], 30000)
+            self.assertEqual(shlex.split(specific['updatedInput']['command']), [hook.MAC_RUN, 'tail -f app.log'])
+            for tool in ('Bash', 'Monitor'):
+                event.update(tool_name=tool, tool_input={'command': 'mac-project check && env CI=1 pnpm test'})
+                specific = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']
+                self.assertEqual(specific['permissionDecision'], 'deny')
+
+    def test_monitor_websocket_is_left_alone_and_invalid_mix_is_denied(self):
+        event = {'tool_name': 'Monitor', 'tool_input': {'ws': {'url': 'wss://example.org'}}}
+        self.assertEqual(self.run_hook(json.dumps(event)), '')
+        event['tool_input']['command'] = 'pwd'
+        self.assertEqual(json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']['permissionDecision'],
+                         'deny')
 
     def test_unchanged_calls_print_nothing(self):
         self.assertEqual(self.run_hook(json.dumps({'tool_input': {'command': 'uname #vps'}})), '')

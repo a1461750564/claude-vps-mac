@@ -6,6 +6,8 @@
 
 仓库提供两端桥接脚本、Mac 本地启动器、部署向导和体检命令，以及可按自己环境填写的配置模板。每套部署连接一台 Mac 和一台 VPS，使用者在 VPS 上登录自己的 Claude 账号。
 
+**v1.0.0** · [版本变更](CHANGELOG.md) · [升级已有部署](docs/operations.md#升级部署) · [测试及验收范围](docs/validation.md#稳定版验收清单)
+
 ## 一眼看懂怎么用
 
 ```text
@@ -24,7 +26,7 @@ Mac 上的项目目录 ── 读写文件、搜索、运行命令和测试
 
 ## 快速开始
 
-**已有部署升级** 请先看[升级步骤](docs/operations.md#升级部署)。VPS 上的 Claude Code 至少需要 2.1.295，已有 Bash 路由 Hook 要补 `"onFailure": "block"`。单独执行 `cvm install` 不会改写个人设置。更新前退出正在使用的项目会话。
+**已有部署升级** 请先看[升级步骤](docs/operations.md#升级部署)。VPS 上的 Claude Code 至少需要 2.1.295，更新前先退出项目会话。用 `cvm setup` 迁移本项目的 Hook，或按[手动配置](docs/setup-vps.md#5-cli-设置与全局规则)将它单独注册为 `Bash|Monitor` 并设置 `"onFailure": "block"`。`install` 和 `upgrade` 只处理桥接文件。
 
 先确认两端满足以下条件。用户名、项目路径、SSH 端口和工具安装位置按自己的机器填写。
 
@@ -35,31 +37,33 @@ Mac 上的项目目录 ── 读写文件、搜索、运行命令和测试
 | Claude 出口 | **安装和登录 Claude Code 前必须完成：** 确认实际公网出口 IP 及地区，将服务器时区、语言与之匹配，使用 UTF-8 并确认时钟同步。再固定 VPS 用户的 CLI 环境，防止 SSH/Mosh 传入的 Mac 语言覆盖它。[配置步骤](docs/setup-vps.md#配置-claude-出口的时区与语言) |
 | 连接与账号 | 两端加入同一 tailnet，核对并固定主机密钥。新装分开准备[日常 SSH](docs/setup-mac.md#日常-ssh-入口)、管理 SSH 和 VPS 回连 Mac 的授权。准备自己的 Claude 账号与可用订阅，Mosh 可选。 |
 
-在 Mac 上克隆仓库：
+在 Mac 上用 Git 克隆仓库。安装器需要 Git 历史来识别版本，直接解压 GitHub 的源码压缩包无法完成安装。
 
 ```bash
-git clone https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.0.0 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 
-**新装推荐使用部署向导。** 先按[部署准备](docs/deploy.md#向导开始前)配置两端系统、Tailscale、双向 SSH 和 VPS 普通账号。Mac 已装原生 Claude 时，先看[入口共存](docs/setup-mac.md#与本机原生-cli-共存)。在持有项目的 Mac 上运行下面两条命令，先预览，再交互安装。
+**先看本机入口有没有冲突。** 在仓库目录运行 `scripts/cvm install mac --dry-run`。这一步可离线执行，无需 `launcher.json`，也不会改动现有入口。看到 `unmanaged` 时先看[入口共存](docs/setup-mac.md#与本机原生-cli-共存)。
+
+**新装推荐使用部署向导。** 按[部署准备](docs/deploy.md#向导开始前)配置两端系统、Tailscale、双向 SSH 和 VPS 普通账号。在持有项目的 Mac 上运行下面两条命令，先联网预览，再交互安装。
 
 ```bash
 scripts/cvm setup --dry-run
 scripts/cvm setup
 ```
 
-向导检查两端环境和回连，展示待安装文件与可选偏好。实际出口地区由你核实，时区或语言不匹配、时钟未同步都会停止。输入 `setup` 确认后，向导才会按需安装官方 CLI、两端脚本和启动器，按键合并用户设置。已有配置冲突时保留原值并停下。
+向导通过 VPS 回连 Mac，实际读取本仓库的 `README.md`，再展示待安装文件与可选偏好。实际出口地区由你核实，时区或语言不匹配、时钟未同步都会停止。输入 `setup` 确认后，向导才会按需安装官方 CLI、两端脚本和启动器，按键合并用户设置。安装使用预览时的文件。等待 CLI 安装或登录时，如果仓库换了提交或启动器配置发生变化，向导会停止。先核对已完成的步骤，再重新预览。
 
 **日常使用普通账号。** 新装时 `claude` 和 `claude-ssh` 直接登录 VPS 的 `claude`，管理操作单独认证。希望限制回连 Mac 的权限，可在预览和安装时都加 `--mac-user 开发账号名`，先按[独立开发账号](docs/setup-mac.md#独立开发账号)准备好项目访问权限。
 
-中文状态栏和关闭可选遥测默认选中。272K 压缩窗口、1 小时缓存和跳过权限询问默认不选。普通模式下，Bash 路由 Hook 请求确认改写后的命令。只有 CLI 报告当前模式为 `bypassPermissions` 时才返回自动批准。旧设置会保留，请核对[权限模式](docs/setup-vps.md#5-cli-设置与全局规则)。
+中文状态栏和关闭可选遥测默认选中。272K 压缩窗口、1 小时缓存和跳过权限询问默认不选。普通模式下，Bash 和 Monitor 的 shell 命令改写后都请求确认。只有 CLI 报告当前模式为 `bypassPermissions` 时才返回自动批准。旧设置会保留，请核对[权限模式](docs/setup-vps.md#5-cli-设置与全局规则)。
 
 首次官方登录由你在 VPS 的 `claude` 账号下完成，随后向导执行 `scripts/cvm doctor`。需要手动安装或只更新桥接文件时，见[分步安装](docs/deploy.md#分步安装)。
 
 体检核对两端脚本、私网路由接口、官方 CLI、回连账号、Mac 的 Git/rg、当前 PATH 中的启动入口和 Hook。实际终端还应运行 `type -a claude` 与 `type -a claude-ssh`，确认优先使用本地启动器。首次使用在临时项目目录运行 `claude-ssh --version` 和 `claude-ssh`，按 [首次验收](docs/operations.md#首次验收) 完成读写、搜索、执行主机与进程清理检查。配置 Mosh 后再验交互会话。
 
-时区、语言与出口一致是本项目的部署要求，由部署者在安装前核实；`cvm` 不自动配置或判断 IP 地区，`doctor` 全部通过也不能替代 [SSH/Mosh 运行环境验收](docs/operations.md#运行环境验收)。后续升级、回退或卸载按 [维护步骤](docs/operations.md#升级部署) 操作，保留官方 CLI、账号数据与共享服务。
+部署前先核实 Claude 的实际出口，按出口地区设置 VPS 时区与语言。安装后，`status` 和 `doctor` 会复查时钟同步，以及系统和 Claude 用户设置中的时区、语言是否一致。实际 IP 归属和会话生效值仍需按 [SSH/Mosh 运行环境验收](docs/operations.md#运行环境验收) 核对。后续升级、回退或卸载按 [维护步骤](docs/operations.md#升级部署) 操作，保留官方 CLI、账号数据与共享服务。
 
 路由 Hook 的配置与模型、压缩窗口、缓存、隐私等个人偏好分别提供在 [claude-settings.json](examples/claude-settings.json) 和 [claude-preferences.json](examples/claude-preferences.json)。后者可按需合并，已有设置按键保留。
 
@@ -74,12 +78,14 @@ scripts/cvm setup
 | 查看活跃项目、会话 PID 和 VPS 可用内存 | `scripts/cvm sessions` |
 | 查看 Mac、VPS 的安装版本、双向连接、官方 CLI 和中断进度 | `scripts/cvm status` |
 | 检查脚本、挂载入口和路由配置 | `scripts/cvm doctor` |
-| 用临时项目实测读写、Git、搜索、Bash、并发回连和断连清理 | `scripts/cvm doctor --deep` |
+| 用临时项目检查读写、Git/rg 执行位置、Bash 和 Monitor 的 Hook、并发回连与断连清理 | `scripts/cvm doctor --deep` |
 | 预览从当前仓库升级两端桥接脚本 | `scripts/cvm upgrade --dry-run` |
 | 预览回到两端都有记录的版本 | `scripts/cvm rollback VERSION --dry-run` |
 | 预览卸载桥接，保留原生 Claude、订阅登录和个人数据 | `scripts/cvm uninstall --dry-run` |
 
-深度体检不发模型对话。把 `VERSION` 换成 `status` 列出的完整历史版本名。最后三项去掉 `--dry-run` 后仍需在终端确认。卸载前须先退出会话、解除项目挂载，之后单独撤销专用 SSH 授权。详见[维护流程和中断恢复](docs/operations.md#维护命令)。
+深度体检前后核对两端清单、链接、属主和权限。记录缺失、文件偏离或项目 Git/rg 测试留在 VPS 都会失败。体检不发模型对话，真实工具调用仍需[首次验收](docs/operations.md#首次验收)。
+
+把 `VERSION` 换成 `status` 列出的完整历史版本名。最后三项去掉 `--dry-run` 后仍需在终端确认。卸载前须先退出会话、解除项目挂载，之后单独撤销专用 SSH 授权。详见[维护流程和中断恢复](docs/operations.md#维护命令)。
 
 ## 架构
 
@@ -95,7 +101,7 @@ flowchart LR
         D["旧配置的 root 分发器<br/>runuser → claude"]
         L["claude-mac<br/>校验 · 挂载 · 会话环境"]
         CLI["Claude Code CLI"]
-        H["Bash hook → mac-run"]
+        H["路由 Hook → mac-run"]
         W["PATH 包装<br/>mac-git · mac-rg"]
         MP["mac-project"]
         M["SSHFS 挂载"]
@@ -104,7 +110,7 @@ flowchart LR
 
     T -->|"对话：Mosh / SSH 登录 claude"| L --> CLI
     T -.->|"旧入口"| D --> L
-    CLI -->|"Bash"| H --> MP
+    CLI -->|"Bash / Monitor 命令"| H --> MP
     CLI -->|"内部 git、Glob / Grep"| W --> MP
     CLI -->|"Read / Edit / Write"| M
     MP -->|"操作：SSH（Tailscale）"| G --> P
@@ -128,8 +134,8 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 
 | 调用 | 执行位置 | 机制 | 实测 |
 | --- | --- | --- | --- |
-| Bash（默认） | Mac 的 `/bin/bash`，独立进程组 | PreToolUse hook → mac-run → mac-project | 约 0.5 s/次 |
-| Bash 首行或末行末尾带 `#vps`、单独 `cd`，或运行只在 VPS 存在的程序（mac-project、`~/.claude` 下的技能脚本、scratchpad 脚本） | VPS | 显式 `#vps` 原样执行；自动识别的 VPS 程序与项目工具链或项目脚本混写时拒绝 | — |
+| Bash、Monitor 的 shell 命令（默认） | Mac 的 `/bin/bash`，独立进程组 | PreToolUse hook → mac-run → mac-project | Bash 约 0.5 s/次，Monitor 未单测 |
+| 命令首行或末行末尾带 `#vps`、单独 `cd`，或运行只在 VPS 存在的程序（mac-project、`~/.claude` 下的技能脚本、scratchpad 脚本） | VPS | 显式 `#vps` 原样执行；自动识别的 VPS 程序与项目工具链或项目脚本混写时拒绝 | — |
 | Read / Edit / Write / NotebookEdit | VPS 进程读写 Mac 文件 | SSHFS 实时挂载，不缓存内容，同步写入 | 读写链路：Read 约 3 s，Edit 约 3–4 s；Write / NotebookEdit 未单独测量 |
 | CLI 内部 git（会话上下文、diff、worktree） | Mac | PATH 上的 mac-git | 约 0.5 s/次 |
 | Glob / Grep | Mac 上的 rg | `USE_BUILTIN_RIPGREP=0` 加 PATH 上的 mac-rg | 本仓库 rg 阶段约 0.8 s；完整工具耗时另计 |
@@ -138,8 +144,10 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 
 路由靠两种机制，都不修改 CLI 本身：
 
-- **Bash** 通过官方 PreToolUse hook 改写命令；
+- **Bash 和 Monitor** 通过官方 PreToolUse Hook 改写 shell 命令。Monitor 的 WebSocket 监听仍由 VPS 上的 CLI 处理。
 - **CLI 自己调用的 git 和 rg** 都从 PATH 查找，所以只需在 Mac 项目会话的 PATH 最前放包装程序。
+
+项目目录名可以包含中文、空格和引号。命令里优先用相对路径。复杂 Shell 语法无法安全替换挂载路径时，改用 `"$MAC_PROJECT_DIR/文件名"`。`mac-project check` 与 `env CI=1 pnpm test` 这类需要在不同主机执行的命令要分开发。
 
 包装程序只接管挂载内的调用：先把文件路径换成 Mac 路径，经 mac-project 在 Mac 执行，再把结果中的文件路径映射回挂载路径。rg 的正则、glob 和命中文本保持原样。涉及 VPS 路径的调用、版本查询等，仍交给 VPS 上的原程序。
 
@@ -157,7 +165,7 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 | `scripts/mac/claude` | Mac `~/.local/bin/claude`，以及 `claude-ssh`、`claude-mosh` 链接 | Mac 用户 | 入口：选择通道、传入项目路径 |
 | `scripts/vps/claude-mac-root.sh` | `/root/.local/bin/claude-mac` | root | 只用 `runuser` 切换到 claude |
 | `scripts/vps/claude-mac.py` | `~claude/.local/bin/claude-mac` | claude | 校验、挂载、会话环境，启动 CLI |
-| `scripts/vps/route-bash-hook.py` | `~claude/.claude/hooks/route-bash-to-mac.py` | claude | Bash 路由；出错时拒绝执行，不落回 VPS |
+| `scripts/vps/route-bash-hook.py` | `~claude/.claude/hooks/route-bash-to-mac.py` | claude | Bash 与 Monitor 命令路由，出错时拒绝执行 |
 | `scripts/vps/mac-run.py` | `~claude/.local/bin/mac-run` | claude | 映射 cwd 与命令中的挂载路径 |
 | `scripts/vps/mac-project.py` | `/usr/local/bin/mac-project` | claude | 固定主机密钥的 SSH；Mac 端进程组守护，断连时清理整组进程 |
 | `scripts/vps/mac-git.py` | `~claude/.local/libexec/claude-mac/git` | claude | CLI 内部 git 路由 |
@@ -173,7 +181,7 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 - **文件走 SSHFS，不做同步副本。** 项目只有一份，不需要处理同步副本的冲突合并；代价是原部署 Read 约 3 s、Edit 约 3–4 s 的链路等待。为了不读到旧内容，只缓存元数据。
 - **命令在 Mac 执行。** 使用 Mac 现有的依赖和工具链，避免 Linux 产物（如原生模块、`.venv`）写进 Mac 项目。
 - **CLI 保持官方原版。** 路由只改变执行位置，更新后仍需 doctor 和真实工具验收。拦截 Read/Edit 的插件原型未纳入默认链路。
-- **路由异常时停止。** 已加载的 Bash Hook 遇到脚本异常、丢失或超时时阻止命令执行。启动检查不能证明所有策略下 Hook 都已生效，升级后要核对真实工具的执行主机。已转到 Mac 的 git/rg 调用失败时不在 VPS 重跑。
+- **路由异常时停止。** 已加载的路由 Hook 遇到脚本异常、丢失或超时时阻止命令执行。启动检查不能证明所有策略下 Hook 都已生效，升级后要核对真实工具的执行主机。已转到 Mac 的 git/rg 调用失败时不在 VPS 重跑。
 - **这不是安全沙箱。** Mac 端继承登录账号的全部权限，不限于项目目录。VPS 会保存会话记录和读过的代码，相关上下文也会发送给模型。
 
 详见 [链路与边界](docs/architecture.md)。
@@ -208,9 +216,10 @@ claude-ssh    # 强制使用 SSH
 | 输入 `claude` 仍打开本机版本，或提示输入服务器密码 | 运行 `type -a claude` 查入口。新装的日常入口用密钥登录，核对[日常 SSH 别名和授权](docs/setup-mac.md#日常-ssh-入口)。 |
 | 提示尝试公网 SSH，或能对话却打不开项目 | 先确认 Mac 醒着、项目盘在线。用 `scripts/cvm status` 分别检查两个方向。公网 SSH 只能替代对话入口，[VPS 回连 Mac](docs/operations.md#诊断顺序) 仍需 Tailscale。 |
 | 提示本次使用私网 SSH | 可以继续用。运行 `scripts/cvm doctor` 查 Mosh 服务端和端口。如果已进入 UDP 连接阶段才卡住，先查 `scripts/cvm sessions`，避免重复开会话。 |
-| 普通 Bash 的 `uname -s` 返回 Linux | 暂停项目命令，确认没有加 `#vps`，运行 `scripts/cvm doctor` 检查入口与 Bash Hook。正常应返回 Darwin。 |
+| Bash 或 Monitor 的 `uname -s` 返回 Linux | 暂停项目命令，确认没有加 `#vps`，运行 `scripts/cvm doctor` 检查入口与路由 Hook。正常应返回 Darwin。 |
 | 预览显示 `modified` 或 `unmanaged` | 先核对脚本改动或[原生入口](docs/setup-mac.md#与本机原生-cli-共存)，保留原文件，别直接加 `--adopt`。 |
-| CLI 更新后提示缺少深度体检记录 | 运行 `scripts/cvm doctor --deep`，再按[更新后复检](docs/operations.md#cli-更新后复检)验证真实工具。 |
+| `status` 或 `doctor` 报时钟、时区或语言异常 | 按 [VPS 环境检查](docs/setup-vps.md#配置-claude-出口的时区与语言) 核对时间同步、系统语言和用户设置，确认实际出口后再复检。 |
+| 升级检查工具、更新 CLI 或调整时区语言后提示缺少深度体检记录 | 运行 `scripts/cvm doctor --deep`，再按[更新后复检](docs/operations.md#cli-更新后复检)验证真实工具。 |
 
 ## 文档
 

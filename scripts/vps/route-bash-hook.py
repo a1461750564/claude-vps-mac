@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse(Bash) hook: in Mac project sessions, run Bash commands on the Mac.
+"""PreToolUse(Bash|Monitor) hook: run project shell commands on the Mac.
 
 Installed as ~/.claude/hooks/route-bash-to-mac.py for the claude user. Commands
 stay on the VPS when they carry `#vps` at the end of their first or last line, are
@@ -24,9 +24,10 @@ QUOTED_OR_ESCAPED = re.compile(r'''\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*"''', re.DOTA
 PUNCTUATION = '();&|<>'
 LITERAL_PUNCTUATION = str.maketrans({char: '\0%d' % index for index, char in enumerate(PUNCTUATION)})
 # After these words the next word is a command; after the closing ones it is not.
-OPENS = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', 'time', '{'}
+OPENS = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{'}
 CLOSES = {'done', 'fi', 'esac', '}', 'for', 'case', 'select', 'function'}
-INTERPRETERS = {'sh', 'bash', 'zsh', 'dash', 'python', 'python3', 'node', 'perl', 'ruby'}
+SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
+INTERPRETERS = SHELLS | {'python', 'python3', 'node', 'perl', 'ruby'}
 # Project toolchains must run on the Mac; next to a VPS-only program they are refused.
 TOOLCHAIN = {
     'npm', 'npx', 'pnpm', 'yarn', 'bun', 'deno', 'corepack', 'make', 'cmake', 'cargo', 'go', 'swift',
@@ -34,6 +35,17 @@ TOOLCHAIN = {
     'jest', 'playwright', 'electron-forge', 'envkit', 'brew', 'open', 'osascript', 'launchctl', 'sudo',
 }
 INLINE = {'-c', '-e', '-', '--eval'}
+ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
+# Options taking a separate value, and flags, for transparent command prefixes.
+WRAPPERS = {
+    'env': ({'-u', '--unset', '-C', '--chdir'}, {'-', '-i', '--ignore-environment', '-0', '--null'}),
+    'command': (set(), {'-p'}),
+    'exec': ({'-a'}, {'-c', '-l'}),
+    'nohup': (set(), set()),
+    'time': (set(), {'-p'}),
+    'nice': ({'-n', '--adjustment'}, set()),
+    'timeout': ({'-s', '--signal', '-k', '--kill-after'}, {'--foreground', '--preserve-status', '-v', '--verbose'}),
+}
 
 
 class Refused(Exception):
@@ -82,6 +94,36 @@ def tokens(command):
     return result
 
 
+def command_index(words, index):
+    """Look through chained wrappers, staying within this simple command."""
+    while index < len(words) and os.path.basename(words[index]) in WRAPPERS:
+        wrapper = os.path.basename(words[index])
+        valued, flags = WRAPPERS[wrapper]
+        index += 1
+        while index < len(words) and words[index].startswith('-'):
+            option = words[index]
+            index += 1
+            if option == '--':
+                break
+            if option in valued:
+                if index >= len(words) or set(words[index]) <= set(PUNCTUATION):
+                    return None
+                index += 1
+            elif (option not in flags and option.partition('=')[0] not in valued
+                  and not (len(option) > 2 and option[:2] in valued)):
+                return None  # e.g. env -S, whose argument is itself a command line
+        if wrapper == 'env':
+            while index < len(words) and ASSIGNMENT.match(words[index]):
+                index += 1
+        elif wrapper == 'timeout':
+            if index >= len(words) or set(words[index]) <= set(PUNCTUATION):
+                return None
+            index += 1  # duration
+    if index < len(words) and not set(words[index]) <= set(PUNCTUATION):
+        return index
+    return None
+
+
 def programs(command):
     """(command word, program file) for every simple command; the file differs for interpreters."""
     found, expecting, skip_target = [], True, False
@@ -100,9 +142,13 @@ def programs(command):
             pass
         elif word in CLOSES:
             expecting = False
-        elif re.match(r'[A-Za-z_][A-Za-z0-9_]*=', word):
+        elif ASSIGNMENT.match(word):
             pass  # Assignment prefix.
         else:
+            actual = command_index(words, index)
+            if actual is not None:
+                index = actual
+                word = words[index]
             program = word
             if os.path.basename(word) in INTERPRETERS:
                 program = '-'  # Inline code or stdin unless a script file follows.
@@ -137,7 +183,10 @@ def vps_only(program, environ):
 
 
 def project_program(word, program, environ):
-    if os.path.basename(word) in TOOLCHAIN:
+    # An unresolved wrapper is ambiguous. Never let a VPS sibling pull its
+    # entire opaque command line onto the VPS.
+    name = os.path.basename(word)
+    if name in TOOLCHAIN or name in WRAPPERS or name == 'eval' or (name in SHELLS and program == '-'):
         return True
     if vps_only(program, environ):
         return False
@@ -159,6 +208,10 @@ def decide(event, environ):
     if not project or not mount or not project.startswith('/') or not mount.startswith('/'):
         raise Refused('Mac 项目会话变量不完整，命令未执行。请重新打开项目。')
     tool_input = event['tool_input']
+    if event.get('tool_name') == 'Monitor' and 'ws' in tool_input:
+        if 'command' in tool_input:
+            raise Refused('Monitor 不可同时包含 ws 和 command。')
+        return None  # WebSocket watches have no shell command to route.
     command = tool_input['command']
     if not isinstance(command, str):
         raise TypeError('Bash command is not a string')
@@ -167,14 +220,24 @@ def decide(event, environ):
     # `#vps` ends the first line (e.g. after a heredoc opener) or the last line.
     if any(VPS_MARK.search(line) for line in (lines[0], lines[-1])):
         return None
-    if BARE_CD.fullmatch(stripped):
-        if project in stripped:  # A Mac path given to cd maps back to the mount.
-            return dict(tool_input, command=stripped.replace(project, mount))
+    cd = BARE_CD.fullmatch(stripped)
+    if cd:
+        # Only translate the actual project and its children, never a sibling
+        # or the same string inside another path.
+        arg = cd[2] or ''
+        quote = arg[:1] if arg[:1] in ('"', "'") else ''
+        path = arg[1:-1] if quote else arg
+        if path == project or path.startswith(project + '/'):
+            if not re.fullmatch(r'[\w./-]+', mount):
+                raise Refused('挂载路径包含特殊字符，请用相对路径切换目录。')
+            return dict(tool_input, command='cd ' + quote + mount + path[len(project):] + quote)
         return None
     try:
         found = programs(stripped)
-    except ValueError:  # Unparsable here; the Mac shell reports its own syntax errors.
-        found = [('mac-project', 'mac-project')] if stripped.startswith('mac-project ') else []
+    except ValueError as error:
+        if 'mac-project' in stripped:
+            raise Refused('无法解析含 mac-project 的命令，请核对引号并分开执行两端命令。') from error
+        found = []  # Let the Mac shell report syntax errors for ordinary commands.
     vps = [word for word, program in found if vps_only(program, environ)]
     if vps:
         mac = sorted({word for word, program in found if project_program(word, program, environ)})

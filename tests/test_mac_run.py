@@ -1,6 +1,8 @@
 import os
+from pathlib import Path
 import shlex
 import subprocess
+import tempfile
 import unittest
 from unittest import mock
 
@@ -27,9 +29,44 @@ class Plan(unittest.TestCase):
     def test_subdirectory_maps_to_the_same_mac_subdirectory(self):
         self.assertEqual(mac_run.plan(PROJECT, MOUNT, MOUNT + '/src/app', 'ls')[0], PROJECT + '/src/app')
 
-    def test_mount_paths_inside_the_command_become_mac_paths(self):
-        _, command = mac_run.plan(PROJECT, MOUNT, MOUNT, 'cat ' + MOUNT + '/a.txt')
-        self.assertTrue(command.endswith('cat ' + PROJECT + '/a.txt'))
+    def test_redirection_and_read_address_the_same_file_in_bash(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            for name in ('demo', 'demo app', "Sam's repo", '项目 (client)', 'demo "$USER" `id` \\'):
+                project = root / name
+                project.mkdir()
+                for quote in ('', '"', "'"):
+                    with self.subTest(name=name, quote=quote):
+                        path = quote + MOUNT + '/state.txt' + quote
+                        _, command = mac_run.plan(str(project), MOUNT, MOUNT,
+                                                  'printf ok > ' + path + '; cat ' + path)
+                        result = subprocess.run(['/bin/bash', '-c', command], cwd=project,
+                                                capture_output=True, text=True, check=True)
+                        self.assertEqual(result.stdout, 'ok')
+                        self.assertEqual((project / 'state.txt').read_text(), 'ok')
+                        (project / 'state.txt').unlink()
+                self.assertEqual(list(root.iterdir()), [project])
+                project.rmdir()
+
+    def test_only_literal_mount_prefixes_are_mapped(self):
+        other = 'cat ' + MOUNT + '-other/a ' + '/tmp' + MOUNT + '/nested ' + MOUNT + '+backup ' + MOUNT + '@old'
+        self.assertEqual(mac_run.map_paths(other, MOUNT, PROJECT), other)
+        raw = 'echo "hello" # a comment with an apostrophe\'\nprintf "%s" --dir=' + MOUNT + '/a'
+        _, command = mac_run.plan(PROJECT, MOUNT, MOUNT, raw)
+        self.assertEqual(subprocess.check_output(['/bin/bash', '-c', command], text=True),
+                         'hello\n--dir=' + PROJECT + '/a')
+
+    def test_ambiguous_shell_context_is_refused_before_writing(self):
+        for raw in ('echo "$(cat %s)"', 'cat <<EOF\n%s\nEOF', "echo $'%s'", 'cat "%s',
+                    "bash -c 'printf ok > %s/file'", "env A=1 /bin/sh -lc 'cat %s/file'",
+                    "bash -o pipefail -c 'printf ok > %s/file'", "eval 'cat %s/file'"):
+            with self.subTest(raw=raw), self.assertRaises(SystemExit):
+                mac_run.plan(PROJECT, MOUNT, MOUNT, raw % MOUNT)
+        plain = 'echo "$(pwd)" > "$MAC_PROJECT_DIR/state.txt"'
+        self.assertTrue(mac_run.plan(PROJECT, MOUNT, MOUNT, plain)[1].endswith(plain))
+        for raw in ('bash -x ' + MOUNT + '/test.sh', 'bash -c \'cat "$1"\' _ ' + MOUNT + '/test.sh'):
+            mapped = mac_run.map_paths(raw, MOUNT, PROJECT)
+            self.assertEqual(shlex.split(mapped)[-1], PROJECT + '/test.sh')
 
     def test_outside_the_mount_is_refused(self):
         for cwd in ('/tmp', MOUNT + '-sibling', '/home/claude'):

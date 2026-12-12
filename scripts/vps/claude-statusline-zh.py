@@ -46,7 +46,7 @@ def number(value):
     return None
 
 
-def compact_window():
+def compact_window(version=None):
     """Prefer the CLI's effective environment, then the adjacent user settings."""
     value = os.environ.get(COMPACT_WINDOW)
     if value is None:
@@ -60,12 +60,16 @@ def compact_window():
             return None
     if value is None:
         return None
-    try:
-        limit = float(value) if not isinstance(value, bool) else 0
-    except (ValueError, TypeError, OverflowError):
-        limit = 0
-    if math.isfinite(limit) and limit > 0:
-        return limit
+    match = re.fullmatch(r"([0-9]+(?:\.[0-9]+)?)([kKmM]?)", str(value).strip())
+    if match:
+        suffix = match[2].lower()
+        cli = re.match(r"^(\d+)\.(\d+)\.(\d+)\b", str(version))
+        if suffix and cli and tuple(map(int, cli.groups())) < (2, 1, 304):
+            print(f"statusline-zh: {COMPACT_WINDOW} suffix requires Claude Code 2.1.304", file=sys.stderr)
+            return None
+        limit = float(match[1]) * {"": 1, "k": 1000, "m": 1000000}[suffix]
+        if math.isfinite(limit) and limit > 0:
+            return max(100000, limit)
     print(f"statusline-zh: ignoring invalid {COMPACT_WINDOW}", file=sys.stderr)
     return None
 
@@ -262,8 +266,9 @@ def main():
             "input_tokens", "cache_creation_input_tokens", "cache_read_input_tokens")]
         if all(value is not None for value in counts):
             total = sum(counts)
-    compact = compact_window()
-    limit = compact or number(context.get("context_window_size"))
+    compact = compact_window(data.get("version"))
+    model_limit = number(context.get("context_window_size"))
+    limit = min(compact, model_limit) if compact and model_limit else compact or model_limit
     suffix = "窗" if compact else ""
     percent = 100 * total / limit if total is not None and limit else None
     context_color = "red" if percent is not None and percent >= 90 else "yellow" if percent is not None and percent >= 70 else "green"

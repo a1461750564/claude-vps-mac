@@ -16,6 +16,7 @@ from unittest import mock
 from helpers import ROOT, load
 
 cvm = load('scripts/cvm', 'cvm')
+ENV = dict(TZ='America/Los_Angeles', LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8', LANGUAGE='en_US:en')
 
 
 def entry(path, data=b'v1', mode=0o700):
@@ -142,11 +143,13 @@ def healthy(repository):
                          'updatedInput': {'command': "/home/claude/.local/bin/mac-run 'uname -s'"}}})
     return {
         'files': {path: {'sha': sha, 'owner': owner, 'mode': mode} for path, (sha, owner, mode) in repository.items()},
-        'manifest': {'commit': 'v0.3.0'}, 'cli': [0, '2.1.296 (Claude Code)', ''],
+        'manifest': {'commit': 'installed', 'installed_at': '20261212T090000Z',
+                     'files': {path: info[0] for path, info in repository.items()}},
+        'cli': [0, '2.1.296 (Claude Code)', ''],
         'mac': [0, 'host: m\nsystem: Darwin\nuser: example\npeer: ' + 'a' * 64, ''],
         'hook': [[0, routed, ''], [0, '', '']],
         'mac_tools': [0, 'git version 2.39.5\nripgrep 15.2.0', ''],
-        'routing': [0, 'onFailure=block', ''], 'git': [0, 'git version 2.39.5', ''],
+        'routing': [0, 'Bash|Monitor onFailure=block', ''], 'git': [0, 'git version 2.39.5', ''],
         'rg': [0, 'ripgrep 13.0.0', ''],
         'services': {'tailscaled': 'active', 'ssh': 'active'},
         'mosh_server': True, 'mosh': [0, 'UNCONN 0 0 100.101.1.2:60001 0.0.0.0:*', ''],
@@ -154,7 +157,7 @@ def healthy(repository):
 
 
 class Evaluate(unittest.TestCase):
-    repository = {dest: ('sha-' + dest, owner, mode) for _, dest, owner, mode in cvm.VPS_FILES}
+    repository = {dest: (cvm.digest(dest.encode()), owner, mode) for _, dest, owner, mode in cvm.VPS_FILES}
 
     def levels(self, report, last=None):
         return {name: level for level, name, _ in cvm.evaluate(report, self.repository, last)}
@@ -205,13 +208,137 @@ class Evaluate(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
+    def test_mac_preview_works_before_configuration_and_never_replaces_native_entry(self):
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory).resolve()
+            config = home / 'missing.json'
+            native = home / '.local/bin/claude'
+            env = dict(os.environ, HOME=str(home), CLAUDE_MAC_CONFIG=str(config))
+
+            def preview(*options):
+                return subprocess.run([sys.executable, '-B', str(ROOT / 'scripts/cvm'),
+                                       'install', 'mac', '--dry-run', *options],
+                                      capture_output=True, text=True, env=env, cwd=home, timeout=10)
+
+            first = preview()
+            self.assertEqual(first.returncode, 0, first.stderr)
+            self.assertIn('new', first.stdout)
+            self.assertFalse(native.parent.exists())
+            native.parent.mkdir(parents=True)
+            native.symlink_to('local-cli')
+            native.with_name('local-cli').write_text('native')
+            conflict = preview()
+            self.assertEqual(conflict.returncode, 3)
+            self.assertIn('unmanaged', conflict.stdout)
+            self.assertEqual(preview('--adopt').returncode, 0)
+            with mock.patch.dict(os.environ, env), self.assertRaisesRegex(SystemExit, 'missing.json'):
+                cvm.main(['install', 'mac', '--adopt'])
+            self.assertEqual(os.readlink(native), 'local-cli')
+            self.assertEqual(native.read_text(), 'native')
+            self.assertFalse((home / '.local/state').exists())
+            self.assertFalse(config.exists())
+
+    def test_environment_drift_blocks_entry_and_invalidates_deep_result(self):
+        repository = {dest: (cvm.digest((ROOT / src).read_bytes()), owner, mode)
+                      for src, dest, owner, mode in cvm.VPS_FILES}
+        report = healthy(repository)
+        config = ('alias', '100.64.1.2', 'host', True, 'daily')
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
+                mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
+                contextlib.redirect_stderr(out), mock.patch.object(cvm, 'vps') as remote, \
+                mock.patch.object(cvm, 'run', return_value=report['cli']) as run, \
+                mock.patch.object(cvm, 'deep_check') as deep:
+            module.return_value.load_config.return_value = config
+            module.return_value.check_login.return_value = ('OK', 'daily')
+            module.return_value.route_status.return_value = ('OK', 'utun1')
+            data = cvm.payload('mac', False, False)
+            self.assertEqual(cvm.apply(data), 0)
+            report['manifest']['commit'] = data['commit']
+            record = Path(data['state']) / 'doctor.json'
+            probe = subprocess.CompletedProcess([], 0, json.dumps(report), '')
+            ok = subprocess.CompletedProcess([], 0, json.dumps(ENV), '')
+            wrong = subprocess.CompletedProcess([], 1, '', 'settings.json 中缺少 TZ')
+            remote.side_effect = [probe, wrong]
+            self.assertEqual(cvm.main(['doctor']), 1)
+            self.assertIn('缺少 TZ', out.getvalue())
+            run.assert_not_called()
+            deep.assert_not_called()
+            self.assertFalse(record.exists())
+            manifest = report['manifest']
+            after = dict(manifest, pending=None, files=dict.fromkeys(manifest['files'], '正常'),
+                         manifest_digest=cvm.digest(json.dumps(manifest, sort_keys=True).encode()))
+            remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
+            self.assertEqual(cvm.main(['doctor', '--deep']), 0, out.getvalue())
+            self.assertIn('deep_at', cvm.load_json(record))
+            self.assertNotIn(ENV['TZ'], record.read_text())
+            changed = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, TZ='America/New_York')), '')
+            remote.side_effect = [probe, ok, changed]
+            self.assertEqual(cvm.main(['doctor', '--deep']), 1)
+            self.assertIn('体检期间 VPS', out.getvalue())
+            self.assertNotIn('deep_at', cvm.load_json(record))
+            after['pending'] = 'upgrade other'
+            remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
+            self.assertEqual(cvm.main(['doctor', '--deep']), 1)
+            self.assertIn('体检期间安装文件', out.getvalue())
+            self.assertNotIn('deep_at', cvm.load_json(record))
+
+    def test_deep_checks_both_complete_manifests_owners_modes_and_links_before_entry(self):
+        repository = {dest: (cvm.digest((ROOT / src).read_bytes()), owner, mode)
+                      for src, dest, owner, mode in cvm.VPS_FILES}
+        for case in ('missing', 'partial', 'stale', 'no timestamp', 'VPS mode', 'VPS owner',
+                     'Mac mode', 'missing link', 'wrong link', 'legacy matcher'):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory, \
+                    mock.patch.dict(os.environ, HOME=directory), mock.patch.object(cvm, 'launcher_module') as module, \
+                    contextlib.redirect_stdout(io.StringIO()) as out, mock.patch.object(cvm, 'vps') as remote, \
+                    mock.patch.object(cvm, 'run') as run, mock.patch.object(cvm, 'deep_check') as deep:
+                module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host', False, 'daily')
+                module.return_value.check_login.return_value = ('OK', 'daily')
+                module.return_value.route_status.return_value = ('OK', 'utun1')
+                data = cvm.payload('mac', False, False)
+                self.assertEqual(cvm.apply(data), 0)
+                report = healthy(repository)
+                report['manifest']['commit'] = data['commit']
+                state = Path(data['state'])
+                path = state / 'manifest.json'
+                mac = cvm.load_json(path)
+                link = Path(data['files'][1]['path'])
+                if case == 'missing':
+                    path.unlink()
+                    report['manifest'] = None
+                elif case == 'partial':
+                    report['manifest']['files'].popitem()
+                elif case == 'stale':
+                    mac['files'][data['files'][0]['path']] = '0' * 64
+                    path.write_text(json.dumps(mac))
+                elif case == 'no timestamp':
+                    del report['manifest']['installed_at']
+                elif case.startswith('VPS'):
+                    report['files']['/usr/local/bin/mac-project'][case.split()[1]] = 0 if case == 'VPS mode' else 'claude'
+                elif case == 'Mac mode':
+                    Path(data['files'][0]['path']).chmod(0o600)
+                elif case == 'legacy matcher':
+                    report['routing'][1] = 'Bash onFailure=block'
+                else:
+                    link.unlink()
+                    if case == 'wrong link':
+                        link.symlink_to('other')
+                remote.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(item), '')
+                                      for item in [report, ENV]]
+                record = state / 'doctor.json'
+                record.write_text('{"deep_at":"previous"}')
+                self.assertEqual(cvm.main(['doctor', '--deep']), 1, out.getvalue())
+                self.assertNotIn('deep_at', cvm.load_json(record))
+                run.assert_not_called()
+                deep.assert_not_called()
+
     def test_deep_check_stops_on_mixed_installations_even_if_files_match(self):
         repository = {dest: (cvm.digest((ROOT / src).read_bytes()), owner, mode)
                       for src, dest, owner, mode in cvm.VPS_FILES}
         report = healthy(repository)
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
                 mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
-                mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 0, json.dumps(report), '')), \
+                mock.patch.object(cvm, 'vps', side_effect=[subprocess.CompletedProcess([], 0, json.dumps(report), ''),
+                                                           subprocess.CompletedProcess([], 0, json.dumps(ENV), '')]), \
                 mock.patch.object(cvm, 'run') as run, mock.patch.object(cvm, 'deep_check') as check:
             module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host', True, 'daily')
             module.return_value.check_login.return_value = ('OK', 'daily')
@@ -254,6 +381,16 @@ class Main(unittest.TestCase):
         for argv in ([], ['install'], ['install', 'both'], ['install', 'vps', '--force'], ['doctor', 'x']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):
                 cvm.main(argv)
+
+    def test_install_does_not_apply_preview_to_another_clean_revision(self):
+        with mock.patch.object(cvm, 'require_clean', return_value='second'), \
+                mock.patch.object(cvm, 'vps') as remote, mock.patch.object(cvm, 'apply') as local:
+            for target in ('mac', 'vps'):
+                with self.subTest(target=target), self.assertRaisesRegex(ValueError, '仓库提交已变化'):
+                    cvm.install(target, False, False, config=('a', '100.64.0.1', 'h'),
+                                prepared={'commit': 'preview'}, revision='first')
+            remote.assert_not_called()
+            local.assert_not_called()
 
     def test_install_refuses_uncommitted_sources(self):
         status = mock.Mock(stdout=' M scripts/vps/mac-git.py\n')

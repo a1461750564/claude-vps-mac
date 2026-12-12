@@ -114,7 +114,7 @@ ssh -o BatchMode=yes -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PU
 
 按 [部署顺序](deploy.md) 安装 VPS 脚本后，用 cvm 安装启动器和 `claude-ssh`、`claude-mosh` 两个链接。替换的文件备份到 `~/.local/state/claude-vps-mac/backups/`：
 
-安装前运行 `type -a claude`；如果 `~/.local/bin/claude` 已是本机原生 CLI，先完成下方的共存步骤。
+先运行 `type -a claude` 查看终端实际入口。下面第一条可提前离线执行，不依赖 `launcher.json`，只检查本机的安装目标和记录。若 `~/.local/bin/claude` 已是本机原生 CLI，先看下方的共存步骤。第二条正式安装要求已配置好 `launcher.json`。
 
 ```bash
 scripts/cvm install mac --dry-run
@@ -135,7 +135,7 @@ test ! -e ~/.local/bin/claude-local && test ! -L ~/.local/bin/claude-local &&
     ~/.local/bin/claude-local --version
 ```
 
-如果 `claude-local` 已存在，第一条退出非零，先核对现有入口，不覆盖。确认两个入口的目标和版本一致后，在仓库中执行：
+如果 `claude-local` 已存在，第一条退出非零，先核对现有入口，不覆盖。确认两个入口的目标和版本一致，按[分步安装](deploy.md#分步安装)准备好 `launcher.json` 和 VPS 端脚本后，再在仓库中执行下面的命令。
 
 ```bash
 scripts/cvm install mac --dry-run --adopt

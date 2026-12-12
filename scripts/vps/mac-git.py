@@ -100,6 +100,8 @@ def main():
         except OSError as error:
             raise SystemExit('无法确认 Mac 项目当前目录，未执行 git：%s' % error)
     if routed is None:
+        if os.environ.get('CVM_REQUIRE_MAC_ROUTE') == '1':
+            sys.exit('深检要求 git 经 Mac 执行，当前参数或环境会使用 VPS git。')
         os.execv(REAL_GIT, [REAL_GIT, *args])
     target, line, maps_output = routed
     if os.isatty(0):

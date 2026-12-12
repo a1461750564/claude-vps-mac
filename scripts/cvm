@@ -148,7 +148,19 @@ def peer_id(report):
     return peers[0] if len(peers) == 1 else None
 
 
-def evaluate(report, repository, last_cli):
+def installation_row(name, manifest, expected, deep):
+    try:
+        if not manifest:
+            raise ValueError('缺少安装记录，请用 scripts/cvm status 核对。')
+        file_manager()['validate_manifest'](manifest, expected)
+        if manifest['files'] != expected:
+            raise ValueError('清单内容与仓库不同，请核对安装记录和实际文件。')
+    except ValueError as error:
+        return ('FAIL' if deep else 'WARN', name, str(error))
+    return ('OK', name, manifest['commit'])
+
+
+def evaluate(report, repository, last_cli, deep=False):
     """Turn a probe report into (level, check, detail) rows; repository maps path -> (sha, owner, mode)."""
     rows = []
     for path, (sha, owner, mode) in repository.items():
@@ -158,11 +170,12 @@ def evaluate(report, repository, last_cli):
         elif found['sha'] != sha:
             rows.append(('FAIL', path, '与仓库不同；运行 cvm install vps --dry-run 查看'))
         elif (found['owner'], found['mode']) != (owner, mode):
-            rows.append(('WARN', path, '内容一致，属主或权限为 %s %o' % (found['owner'], found['mode'])))
+            rows.append(('FAIL' if deep else 'WARN', path,
+                         '内容一致，属主或权限为 %s %o' % (found['owner'], found['mode'])))
         else:
             rows.append(('OK', path, '与仓库一致'))
-    manifest = report.get('manifest') or {}
-    rows.append(('OK' if manifest else 'WARN', 'VPS 安装记录', manifest.get('commit', '尚未用 cvm 安装')))
+    rows.append(installation_row('VPS 安装记录', report.get('manifest'),
+                                 {path: info[0] for path, info in repository.items()}, deep))
     code, version, error = report['cli']
     rows.append(('OK' if code == 0 else 'FAIL', 'VPS CLI', version or error))
     if code == 0 and last_cli and version != last_cli:
@@ -188,8 +201,12 @@ def evaluate(report, repository, last_cli):
                  else (routed[2] or routed[1] or '输出不符合预期')))
     code, output, error = report['routing']
     routing_ok = code == 0 and 'onFailure=block' in output
-    rows.append(('OK' if routing_ok else 'FAIL', 'hook 注册', output if routing_ok else
-                 (error or output or '请核对 CLI 版本及 Bash Hook 的 onFailure 配置')))
+    if routing_ok and 'Bash|Monitor' not in output:
+        rows.append(('FAIL' if deep else 'WARN', 'hook 注册',
+                     error or '旧 Bash Hook 未覆盖 Monitor，请按 docs/setup-vps.md 升级。'))
+    else:
+        rows.append(('OK' if routing_ok else 'FAIL', 'hook 注册', output if routing_ok else
+                     (error or output or '请核对 CLI 版本及 Bash|Monitor Hook 的 onFailure 配置')))
     code, output, error = report['git']
     rows.append(('OK' if code == 0 and output.startswith('git version') else 'FAIL', 'git 包装', output or error))
     code, output, error = report['rg']
@@ -275,11 +292,19 @@ def require_clean(sources):
                           text=True, check=True).stdout.strip()
 
 
-def install(target, dry_run, adopt, config=None):
-    config = config or launcher_config()
+def install(target, dry_run, adopt, config=None, snapshot=None, prepared=None, revision=None):
+    # Check for a native Mac entry before the first launcher.json exists.
+    if target == 'vps' or not dry_run:
+        config = config or launcher_config()
     if not dry_run:
-        require_clean(['scripts/cvm', 'scripts/cvm_files.py'] + [source for source, *_ in (VPS_FILES if target == 'vps' else MAC_FILES)])
-    data = payload(target, dry_run, adopt)
+        files = VPS_FILES if target == 'vps' else MAC_FILES
+        current = require_clean(['scripts/cvm', 'scripts/cvm_files.py'] + [source for source, *_ in files])
+        if revision is not None and current != revision:
+            raise ValueError('预览后仓库提交已变化，请核对已完成的步骤并重新预检。')
+    data = (payload(target, dry_run, adopt) if prepared is None
+            else dict(prepared, dry_run=dry_run, adopt=adopt))
+    if snapshot is not None:
+        data['snapshot'] = snapshot
     if target == 'mac':
         return apply(data)
     return vps(config, 'apply', data, capture=False).returncode
@@ -299,14 +324,23 @@ def show_host(name, info):
     for path, detail in info['files'].items():
         if detail != '正常':
             print('  %s  %s' % (detail, path))
-    return bool(info['commit'] and not info['pending'] and
+    return bool(info['commit'] and info['installed_at'] and info['files'] and not info['pending'] and
                 all(value == '正常' for value in info['files'].values()))
 
 
-def deployment_id(config, mac, vps_manifest, peer):
+def verified_environment(config):
+    env = query(config, 'setup', {'action': 'environment', 'address': config[1]})
+    keys = ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')
+    if not isinstance(env, dict) or not all(isinstance(env.get(key), str) and env[key] for key in keys):
+        raise ValueError('VPS 环境检查结果不完整，请重新检查。')
+    return {key: env[key] for key in keys}
+
+
+def deployment_id(config, mac, vps_manifest, peer, env):
     # A successful check against another target or an earlier installation is not transferable.
-    identities = [(item.get('commit'), item.get('installed_at')) for item in (mac, vps_manifest)]
-    return digest(json.dumps([config, identities, peer]).encode())
+    identities = [item['manifest_digest'] if 'manifest_digest' in item else digest(json.dumps(item, sort_keys=True).encode())
+                  for item in (mac, vps_manifest)]
+    return digest(json.dumps([config, identities, peer, env], sort_keys=True).encode())
 
 
 def show_memory(sample):
@@ -365,16 +399,22 @@ def status():
     print('OK  VPS → Mac 已核验 Darwin 和登记账号' if result['mac'] else
           'FAIL  VPS → Mac 未通过，或回连脚本与仓库不同，请运行 doctor。')
     print('官方 CLI', result['cli'] or '不可用')
+    print('路由 Hook', result['routing'] or '注册检查失败或组件与仓库不符，请运行 doctor。')
     known = show_sessions(result)
     previous = load_json(Path(local['state']) / 'doctor.json') or {}
     if previous.get('cli') and previous['cli'] != result['cli']:
         print('WARN  上次基础体检的 CLI 版本为', previous['cli'])
     healthy = (local_ok and remote_ok and mac['commit'] == remote['commit']
-               and login != 'FAIL' and known and result['mac'] and result['cli'])
+               and login != 'FAIL' and known and result['mac'] and result['cli'] and result['routing'])
     if not healthy:
         print('FAIL  请先排查以上异常，当前不能确认深度体检结果。')
         return 1
-    pair = deployment_id(settings, mac, remote, result['peer'])
+    env = verified_environment(config)
+    print('OK    VPS 时钟同步，系统与 Claude 用户配置一致', env['TZ'], env['LANG'])
+    if result['routing'] != 'Bash|Monitor':
+        print('WARN  旧 Bash Hook 未覆盖 Monitor，请按 docs/setup-vps.md 升级后重新深检。')
+        return 0
+    pair = deployment_id(settings, mac, remote, result['peer'], env)
     show_deep_result(previous, result['cli'], pair)
     return 0
 
@@ -383,7 +423,7 @@ def show_deep_result(record, cli, pair):
     if record.get('deep_cli') == cli and record.get('deep_deployment') == pair and record.get('deep_at'):
         print('OK    上次深度体检通过（UTC）', record['deep_at'])
     else:
-        print('WARN  此部署、回连账号和 CLI 组合尚无有效的深度体检记录，请运行 scripts/cvm doctor --deep。')
+        print('WARN  当前部署、回连账号、时区语言和 CLI 版本没有匹配的深度体检记录，请运行 scripts/cvm doctor --deep。')
 
 
 def deep_check(config, checksums, peer, cli, mac_user):
@@ -412,7 +452,7 @@ def deep_check(config, checksums, peer, cli, mac_user):
                                         'peer': peer, 'cli': cli})
         if (project / 'reply.txt').read_text() != token[::-1]:
             raise ValueError('Mac 读回的测试文件与等长改写后的内容不匹配。')
-        print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git、rg 文件与内容搜索、Bash 权限与 #vps')
+        print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
         print('OK    SSHFS 挂载期间两个 SSH 命令通道同时可用')
         show_memory(result['memory'])
         pid = result['pid']
@@ -431,17 +471,27 @@ def deep_check(config, checksums, peer, cli, mac_user):
         raise ValueError('测试通道已断开，Mac 子进程仍在，未尝试手动终止。')
 
 
+def installation_plans():
+    plans = {target: payload(target, True, False) for target in ('vps', 'mac')}
+    if plans['mac']['commit'] != plans['vps']['commit']:
+        raise ValueError('预览时仓库版本变化，请重新运行。')
+    return plans
+
+
+def deployment_snapshot(config, plans):
+    return {'mac': file_manager()['snapshot'](plans['mac']),
+            'vps': query(config, 'snapshot', plans['vps'])}
+
+
 def maintain(action, dry_run, version=None):
     if not dry_run:
         revision = require_clean(['scripts', 'examples'])
     config = launcher_config()
-    plans = {target: payload(target, True, False) for target in ('vps', 'mac')}
+    plans = installation_plans()
     for data in plans.values():
         data['action'] = action
         if version:
             data['commit'] = version
-    if plans['mac']['commit'] != plans['vps']['commit']:
-        raise ValueError('预览时仓库版本变化，请重新运行。')
     print('计划', action, '' if action == 'uninstall' else plans['mac']['commit'], flush=True)
 
     def both(preview):
@@ -452,10 +502,10 @@ def maintain(action, dry_run, version=None):
             if code:
                 raise ValueError('%s 未完成。用 scripts/cvm status 核对两端，再决定是否重试。' % target)
 
-    local_snapshot = file_manager()['snapshot']
     if not dry_run:
-        plans['mac']['snapshot'] = local_snapshot(plans['mac'])
-        plans['vps']['snapshot'] = query(config, 'snapshot', plans['vps'])
+        before = deployment_snapshot(config, plans)
+        for target, data in plans.items():
+            data['snapshot'] = before[target]
     both(True)
     if action == 'uninstall':
         examples = ROOT / 'examples'
@@ -474,8 +524,7 @@ def maintain(action, dry_run, version=None):
         raise ValueError('管理入口已变化，请重新预览。')
     if require_clean(['scripts', 'examples']) != revision:
         raise ValueError('预览后仓库提交已变化，请重新预览。')
-    if (local_snapshot(plans['mac']) != plans['mac']['snapshot']
-            or query(config, 'snapshot', plans['vps']) != plans['vps']['snapshot']):
+    if deployment_snapshot(config, plans) != before:
         raise ValueError('确认期间部署文件或安装记录已变化，请重新预览。')
     if action == 'uninstall':
         settings['dry_run'] = False
@@ -494,10 +543,10 @@ def doctor(deep=False):
     rows = []
     state = Path(os.path.expanduser(MAC_STATE))
     previous = load_json(state / 'doctor.json') or {}
-    if deep and 'deep_cli' in previous:
-        previous.pop('deep_cli')
-        previous.pop('deep_deployment', None)
-        previous.pop('deep_at', None)
+    markers = ('deep_cli', 'deep_deployment', 'deep_at')
+    if deep and any(key in previous for key in markers):
+        for key in markers:
+            previous.pop(key, None)
         file_manager()['save'](state / 'doctor.json', previous)
     try:
         launcher = launcher_module()
@@ -511,13 +560,22 @@ def doctor(deep=False):
     except SystemExit as error:
         print('FAIL  Mac 启动器配置  %s' % error)
         return 1
-    for source, dest, _, _ in MAC_FILES:
-        found = describe(os.path.expanduser(dest))
-        same = found is not None and found['sha'] == digest((ROOT / source).read_bytes())
-        rows.append(('OK' if same else 'FAIL', dest, '与仓库一致' if same else '与仓库不同；运行 cvm install mac'))
-    for path, link in MAC_LINKS:
-        target = os.readlink(os.path.expanduser(path)) if os.path.islink(os.path.expanduser(path)) else None
-        rows.append(('OK' if target == link else 'WARN', path, '→ ' + str(target)))
+    manager = file_manager()
+    local = payload('mac', True, False)
+    mac_manifest = load_json(state / 'manifest.json') or {}
+    expected = {}
+    for entry in local['files']:
+        path = Path(entry['path'])
+        found = manager['metadata'](path)
+        want = manager['desired'](entry)
+        expected[str(path)] = want['value']
+        if manager['matches'](found, want):
+            rows.append(('OK', str(path), '→ ' + entry['link'] if 'link' in entry else '与仓库一致'))
+        else:
+            level = 'WARN' if 'link' in entry and not deep else 'FAIL'
+            rows.append((level, str(path), '文件、链接、属主或权限不符，请运行 cvm install mac --dry-run 核对'))
+    rows.append(installation_row('Mac 安装记录', mac_manifest, expected, deep))
+    tracked = set(expected) | {'Mac 安装记录', 'VPS 安装记录', 'hook 注册'}
     for name in ('claude', 'claude-ssh'):
         expected = os.path.expanduser('~/.local/bin/' + name)
         found = shutil.which(name)
@@ -543,11 +601,19 @@ def doctor(deep=False):
     if (state / 'pending.json').exists() or (report and report.get('pending')):
         rows.append(('FAIL', '未完成的安装', '先用 scripts/cvm status 核对实际文件。'))
     if report is not None:
-        rows += evaluate(report, repository, last)
-        mac_manifest = load_json(state / 'manifest.json') or {}
+        rows += evaluate(report, repository, last, deep)
         vps_manifest = report.get('manifest') or {}
-        if mac_manifest.get('commit') != vps_manifest.get('commit'):
+        if not isinstance(mac_manifest, dict) or not isinstance(vps_manifest, dict):
+            rows.append(('FAIL', '安装记录', '清单格式错误，请核对两端 manifest.json。'))
+        elif mac_manifest.get('commit') != vps_manifest.get('commit'):
             rows.append(('FAIL' if deep else 'WARN', '两端安装版本不同', '请先用 scripts/cvm status 核对维护进度。'))
+        try:
+            env = verified_environment(config)
+            rows.append(('OK', 'VPS 时钟与语言', '时钟同步，系统与 Claude 用户配置一致 %s %s' %
+                         (env['TZ'], env['LANG'])))
+        except (OSError, ValueError, subprocess.TimeoutExpired) as error:
+            detail = str(error) if isinstance(error, ValueError) else type(error).__name__
+            rows.append(('FAIL', 'VPS 时钟与语言', detail + ' 请核对 docs/setup-vps.md 第 1、2 节。'))
     if any(level == 'FAIL' for level, _, _ in rows):
         rows.append(('WARN', 'Mac 入口 → VPS CLI', '前置检查未通过，跳过真实入口，避免混用不同版本'))
     else:
@@ -562,15 +628,26 @@ def doctor(deep=False):
     if not failed and report is not None:
         cli = report['cli'][1]
         peer = peer_id(report)
-        pair = deployment_id(settings, mac_manifest, vps_manifest, peer)
+        pair = deployment_id(settings, mac_manifest, vps_manifest, peer, env)
         if deep:
             mac_user = next((line[6:] for line in report['mac'][1].splitlines() if line.startswith('user: ')), None)
             if not mac_user:
                 raise ValueError('无法核对回连账号。')
             deep_check(config, checksums, peer, cli, mac_user)
+            if verified_environment(config) != env:
+                raise ValueError('体检期间 VPS 时区或语言已变化，核实实际出口后重新运行 doctor --deep。')
+            mac_after = manager['status'](local)
+            vps_after = query(config, 'status', payload('vps', True, False))
+            if (not show_host('Mac', mac_after) or not show_host('VPS', vps_after)
+                    or launcher.load_config(include_mosh=True) != settings
+                    or deployment_id(settings, mac_after, vps_after, peer, env) != pair):
+                raise ValueError('体检期间安装文件、记录或启动器配置已变化，请重新运行 doctor --deep。')
             previous.update(deep_cli=cli, deep_deployment=pair,
                             deep_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
-        show_deep_result(previous, cli, pair)
+        if all(level == 'OK' for level, name, _ in rows if name in tracked or name in repository):
+            show_deep_result(previous, cli, pair)
+        else:
+            print('WARN  安装文件、记录或 Hook 注册尚未通过核对，暂不显示上次深度体检结果。')
         previous.update(cli=cli, checked_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ'))
         file_manager()['save'](state / 'doctor.json', previous)
     return 1 if failed else 0
@@ -584,7 +661,8 @@ def main(argv):
         import runpy
         sys.dont_write_bytecode = True
         setup = runpy.run_path(str(ROOT / 'scripts/cvm_setup.py'))['setup']
-        return setup(argv[1:], ROOT, launcher_module, vps, install, require_clean, doctor)
+        return setup(argv[1:], ROOT, launcher_module, vps, install, require_clean, doctor,
+                     deployment_snapshot, installation_plans)
     if argv[:1] == ['probe']:
         return probe(json.load(sys.stdin))
     if argv[:1] in (['doctor'], ['status'], ['sessions'], ['upgrade'], ['rollback'], ['uninstall']) and ROOT is not None:

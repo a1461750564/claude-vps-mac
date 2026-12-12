@@ -83,21 +83,25 @@ class Preflight(unittest.TestCase):
 SSH.extend(['-F', %r])
 def fake_ssh(path, argv):
     assert argv[-2] == 'mac-project' and 'Darwin' in argv[-1]
-    if 'test -r README.md' in argv[-1]:
-        raise SystemExit(1)
+    if 'README.md' in argv[-1]:
+        project, command = shlex.split(shlex.split(argv[-1])[3])[-2:]
+        raise SystemExit(subprocess.run(['/bin/bash', '-c', command], cwd=project).returncode)
     print('system: Darwin\\nuser: example\\nhome: /Users/example\\ngit: git\\nrg: rg')
 os.execv = fake_ssh
 ''' % str(config)
             with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'):
-                self.assertTrue(server.verify_peer(source, PEER))
+                project = Path(tmp) / 'Example Project'
+                project.mkdir()
                 with self.assertRaisesRegex(ValueError, '读取部署仓库'):
-                    server.verify_peer(source, PEER, '/Volumes/Test/Example Project')
+                    server.verify_peer(source, PEER, str(project))
+                (project / 'README.md').write_text('local test')
+                self.assertTrue(server.verify_peer(source, PEER, str(project)))
                 self.assertFalse(server.REGISTRATION.exists())
                 with self.assertRaisesRegex(ValueError, 'ssh -G'):
-                    server.verify_peer(source, dict(PEER, user='other'))
+                    server.verify_peer(source, dict(PEER, user='other'), str(ROOT))
                 server.REGISTRATION.write_text(json.dumps(dict(PEER, home='/Users/other')))
                 with self.assertRaisesRegex(ValueError, '已有'):
-                    server.verify_peer(source, PEER)
+                    server.verify_peer(source, PEER, str(ROOT))
 
 
 class Settings(unittest.TestCase):
@@ -115,6 +119,40 @@ class Settings(unittest.TestCase):
 
     def step(self, action):
         return server.settings_step(action, self.request, self.facts)
+
+    def test_environment_recheck_reads_only_and_returns_no_personal_settings(self):
+        server.SETTINGS.parent.mkdir()
+        raw = json.dumps({'env': dict(ENV, OTHER='private'), 'model': 'personal'})
+        server.SETTINGS.write_text(raw)
+        request = {'action': 'environment', 'address': CONFIG['tailscale_host']}
+        with mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
+                mock.patch.object(server, 'system_environment', return_value=ENV), \
+                mock.patch.object(server, 'system_check') as inspect, mock.patch.object(server, 'save') as save:
+            self.assertEqual(server.remote(request), ENV)
+            inspect.assert_not_called()
+            save.assert_not_called()
+        self.assertEqual(server.SETTINGS.read_text(), raw)
+        self.assertEqual(list(server.SETTINGS.parent.iterdir()), [server.SETTINGS])
+
+    def test_environment_recheck_rejects_missing_conflicting_and_ambiguous_settings(self):
+        server.SETTINGS.parent.mkdir()
+        with mock.patch.object(server, 'system_environment', return_value=ENV):
+            with self.assertRaisesRegex(ValueError, 'settings.json'):
+                server.check_environment()
+            for key in ENV:
+                for value in (None, 'private'):
+                    env = ENV.copy()
+                    if value is None:
+                        del env[key]
+                    else:
+                        env[key] = value
+                    server.SETTINGS.write_text(json.dumps({'env': env}))
+                    with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key) as exc:
+                        server.check_environment()
+                    self.assertNotIn('private', str(exc.exception))
+            server.SETTINGS.write_text('{"env":{},"env":{}}')
+            with self.assertRaisesRegex(ValueError, '重复键'):
+                server.check_environment()
 
     def fake_install(self):
         self.assertEqual(json.loads(server.SETTINGS.read_text()), {'env': {**ENV, **self.choices['env']}})
@@ -165,6 +203,27 @@ class Settings(unittest.TestCase):
         for key in ('permissions', 'model', 'preferences'):
             self.assertEqual(merged[key], current[key])
         self.assertNotIn('onFailure', old['hooks'][0])
+
+    def test_migration_moves_only_our_legacy_bash_hook_and_is_idempotent(self):
+        personal = {'type': 'command', 'command': 'my-bash-only-hook'}
+        old = dict(GROUP['hooks'][0], timeout=15)
+        del old['onFailure']
+        original = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [personal, old]}]}}
+        result = server.merged_settings(original, ENV, self.choices, GROUP)
+        self.assertEqual(result['hooks']['PreToolUse'], [
+            {'matcher': 'Bash', 'hooks': [personal]},
+            {'matcher': 'Bash|Monitor', 'hooks': [dict(old, onFailure='block')]},
+        ])
+        self.assertEqual(server.merged_settings(result, ENV, self.choices, GROUP), result)
+        self.assertEqual(len(original['hooks']['PreToolUse'][0]['hooks']), 2)
+        # After taking out our hook, the remaining group may equal an earlier one.
+        original['hooks']['PreToolUse'].insert(0, {'matcher': 'Bash', 'hooks': [personal]})
+        migrated = server.merged_settings(original, ENV, self.choices, GROUP)
+        self.assertEqual([entry['matcher'] for entry in migrated['hooks']['PreToolUse']],
+                         ['Bash', 'Bash', 'Bash|Monitor'])
+        original['hooks']['PreToolUse'].append(GROUP)
+        with self.assertRaisesRegex(ValueError, '重复'):
+            server.merged_settings(original, ENV, self.choices, GROUP)
 
     def test_conflicts_never_return_contents_or_replace_files(self):
         cases = [{'env': {'TZ': 'sensitive'}}, {'statusLine': {'command': 'sensitive'}},
@@ -251,6 +310,7 @@ class Wizard(unittest.TestCase):
                         '', '', '', '', '', 'setup']
         self.install = mock.Mock(return_value=0)
         self.doctor = mock.Mock(return_value=0)
+        self.snapshot = mock.Mock(return_value={'mac': 'mac1', 'vps': 'vps1'})
         self.require_clean = mock.Mock(return_value='first')
 
     def transport(self, config, action, data, capture):
@@ -259,6 +319,7 @@ class Wizard(unittest.TestCase):
         self.actions.append(data['action'])
         if data['action'] == 'peer':
             self.peer = data['peer']
+            self.project = data.get('project')
         return subprocess.CompletedProcess([], 0, json.dumps(self.report[data['action']]), '')
 
     def run_setup(self, dry=False, tty=True, extra=()):
@@ -271,7 +332,8 @@ class Wizard(unittest.TestCase):
                 mock.patch('builtins.input', side_effect=self.answers), contextlib.redirect_stdout(output), \
                 contextlib.redirect_stderr(output):
             result = wizard.setup((['--dry-run'] if dry else []) + list(extra), ROOT, lambda: launcher,
-                                  self.transport, self.install, self.require_clean, self.doctor)
+                                  self.transport, self.install, self.require_clean, self.doctor, self.snapshot,
+                                  cvm.installation_plans)
         self.output = output.getvalue()
         return result
 
@@ -280,6 +342,8 @@ class Wizard(unittest.TestCase):
         for dry in (True, False):
             self.actions.clear()
             self.assertEqual(self.run_setup(dry), 0 if dry else 1, self.output)
+            if dry:
+                self.snapshot.assert_not_called()
             self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
             self.assertFalse(self.path.exists())
             self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
@@ -291,6 +355,10 @@ class Wizard(unittest.TestCase):
         self.assertEqual(self.actions, ['inspect'])
         self.install.assert_not_called()
         self.assertFalse(self.path.exists())
+
+    def test_default_account_checks_real_repository_before_install(self):
+        self.assertEqual(self.run_setup(dry=True), 0, self.output)
+        self.assertEqual(self.project, str(ROOT))
 
     def test_small_server_requires_confirmation_for_fresh_install(self):
         self.facts['memory'] = 3800
@@ -321,12 +389,63 @@ class Wizard(unittest.TestCase):
         self.assertEqual(self.path.read_text(), 'personal')
         self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
 
+    def test_changed_installation_during_confirmation_stops_before_prepare(self):
+        for target in ('mac', 'vps'):
+            with self.subTest(target=target):
+                self.actions.clear()
+                before = self.snapshot.return_value
+                self.snapshot.side_effect = [before, {**before, target: 'changed'}]
+                self.assertEqual(self.run_setup(), 1, self.output)
+                self.assertIn('部署文件或安装记录已变化', self.output)
+                self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
+                self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
+                self.assertFalse(self.path.exists())
+
     def test_clean_checkout_changed_during_confirmation_stops_setup(self):
         self.require_clean.side_effect = ['first', 'second']
         self.assertEqual(self.run_setup(), 1)
         self.assertIn('仓库提交已变化', self.output)
         self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
         self.assertFalse(self.path.exists())
+
+    def test_source_change_while_waiting_for_cli_or_configuration_stops_next_write(self):
+        transport = self.transport
+        for stage in ('prepare', 'configure'):
+            self.actions.clear()
+            self.install.reset_mock()
+            self.require_clean.return_value = 'first'
+
+            def change(config, action, data, capture):
+                if data['action'] == stage:
+                    self.require_clean.return_value = 'second'
+                return transport(config, action, data, capture)
+
+            with self.subTest(stage=stage), mock.patch.object(self, 'transport', side_effect=change):
+                self.assertEqual(self.run_setup(), 1, self.output)
+                self.assertIn('仓库提交已变化', self.output)
+                self.assertEqual(self.actions[-1], stage)
+                actual = [call.args[0] for call in self.install.call_args_list if not call.kwargs['dry_run']]
+                self.assertEqual(actual, [] if stage == 'prepare' else ['vps'])
+                self.assertFalse(self.path.exists())
+                self.doctor.assert_not_called()
+
+    def test_changed_launcher_during_login_cannot_redirect_doctor(self):
+        self.report['auth']['logged_in'] = False
+        answers = iter(self.answers + ['y'])
+
+        def answer(prompt):
+            if '已完成登录' in prompt:
+                config = json.loads(self.path.read_text())
+                config['tailscale_host'] = '100.64.93.27'
+                self.path.write_text(json.dumps(config))
+                self.report['auth']['logged_in'] = True
+            return next(answers)
+
+        self.answers = answer
+        self.assertEqual(self.run_setup(), 1, self.output)
+        self.assertIn('启动器配置已变化', self.output)
+        self.assertEqual(self.actions.count('auth'), 1)
+        self.doctor.assert_not_called()
 
     def test_noninteractive_never_writes(self):
         self.assertEqual(self.run_setup(tty=False), 1)
@@ -342,6 +461,12 @@ class Wizard(unittest.TestCase):
         self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
                          [('mac', True), ('vps', True), ('vps', False), ('mac', False)])
         self.assertTrue(all(not call.kwargs['adopt'] for call in self.install.call_args_list))
+        self.assertTrue(all(call.kwargs['revision'] == 'first' for call in self.install.call_args_list))
+        mac, vps, vps_write, mac_write = self.install.call_args_list
+        self.assertIs(mac.kwargs['prepared'], mac_write.kwargs['prepared'])
+        self.assertIs(vps.kwargs['prepared'], vps_write.kwargs['prepared'])
+        self.assertEqual([call.kwargs['snapshot'] for call in self.install.call_args_list],
+                         ['mac1', 'vps1', 'vps1', 'mac1'])
         self.assertEqual(json.loads(self.path.read_text()), dict(CONFIG, mosh=False, session_ssh_alias='CLAUDE-SESSION'))
         self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
         self.doctor.assert_called_once()
@@ -355,6 +480,7 @@ class Wizard(unittest.TestCase):
         account = mock.Mock(pw_name='developer', pw_uid=503, pw_dir='/Volumes/Home/dev')
         with mock.patch('pwd.getpwnam', return_value=account):
             self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 0, self.output)
+            self.assertEqual(self.project, str(ROOT))
             self.assertEqual(self.peer, dict(PEER, user='developer', home='/Volumes/Home/dev'))
             self.actions.clear()
             account.pw_uid = 0

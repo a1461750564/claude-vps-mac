@@ -20,9 +20,11 @@ def digest(data):
 
 def read(path):
     try:
-        return json.loads(path.read_bytes())
+        record = json.loads(path.read_bytes())
     except FileNotFoundError:
         return None
+    ensure(isinstance(record, dict) and record, '记录不是有效对象 ' + str(path))
+    return record
 
 
 def ensure(condition, detail):
@@ -111,18 +113,57 @@ def backup(state, when, path, before):
     ensure(matches(metadata(target), before), '备份内容不匹配 ' + str(target))
 
 
+def compatible(version, recorded, targets):
+    """Only the released v0.3.0 VPS layout predates the status line."""
+    if set(recorded) == set(targets):
+        return True
+    missing = set(targets) - set(recorded)
+    return (version == 'v0.3.0' and len(recorded) == 7 and set(recorded) < set(targets) and len(missing) == 1
+            and next(iter(missing)).endswith('/home/claude/.claude/statusline-zh.py'))
+
+
+def validate_manifest(manifest, targets):
+    ensure(isinstance(manifest, dict) and all(isinstance(manifest.get(k), str) and manifest[k].strip()
+                                             for k in ('commit', 'installed_at')), '安装记录缺少版本或安装时间。')
+    known = manifest.get('files')
+    ensure(isinstance(known, dict) and known and compatible(manifest['commit'], known, targets),
+           '安装清单不完整或含未知路径，请核对 manifest.json 和备份。')
+    if 'origins' in manifest:
+        ensure(isinstance(manifest['origins'], dict) and set(manifest['origins']) == set(known),
+               '安装前记录不完整，请核对 manifest.json 和备份。')
+    for name, value in known.items():
+        target = targets[name]
+        valid = value == target if target.startswith('link:') else (
+            isinstance(value, str) and re.fullmatch('[a-f0-9]{64}', value))
+        ensure(valid, '安装清单的链接或文件摘要异常 ' + name)
+
+
+def installed_manifest(state, expected):
+    manifest = read(state / 'manifest.json')
+    if manifest is None:
+        return {}
+    validate_manifest(manifest, expected)
+    # Older installers wrote no journal. When a matching completion record
+    # exists it also tells us whether a missing origin was really unknown.
+    when = manifest['installed_at']
+    if re.fullmatch(r'[0-9]+T[0-9]+Z', when):
+        record = read(state / 'records' / (when + '.json'))
+        if record is not None:
+            ensure(record.get('result') == manifest, '安装清单与完成记录不符，请核对 manifest.json 和 records。')
+    return manifest
+
+
 def archive(state, manifest, current):
     """Keep only verified, complete installed scripts in the rollback store."""
-    if not manifest or set(manifest['files']) != set(current):
+    if not manifest:
         return
-    if any(not info or info['value'] != manifest['files'][p] for p, info in current.items()):
+    if any(not current[p] or current[p]['value'] != value for p, value in manifest['files'].items()):
         return
     record = {'commit': manifest['commit'], 'files': manifest['files']}
     # Older installs may have reused one label for several different sets of files.
     key = digest(json.dumps(record, sort_keys=True).encode())
     path = state / 'versions' / (key + '.json')
-    for name, info in current.items():
-        value = info['value']
+    for name, value in manifest['files'].items():
         if not value.startswith('link:'):
             obj = state / 'objects' / value
             if not obj.exists():
@@ -145,15 +186,16 @@ def restore_version(state, version, desired_files):
     selected = [item for item in versions(state) if item['commit'] == version]
     ensure(len(selected) == 1, '没有唯一匹配的本机安装记录，请用 cvm status 查看可回退版本。')
     recorded = selected[0]['files']
-    ensure(set(recorded) == set(desired_files), '目标版本的文件清单不同，请按文档逐项回退。')
-    for path, info in desired_files.items():
-        old = recorded[path]
+    ensure(compatible(version, recorded, desired_files), '目标版本的文件清单不同，请按文档逐项回退。')
+    for path, old in recorded.items():
+        info = desired_files[path]
         if info['value'].startswith('link:'):
             ensure(old == info['value'], '历史链接目标异常 ' + path)
         else:
             ensure(re.fullmatch('[a-f0-9]{64}', old) and digest((state / 'objects' / old).read_bytes()) == old,
                    '历史文件校验失败 ' + path)
             info['value'] = old
+    return recorded
 
 
 def original(state, path, origin):
@@ -183,32 +225,36 @@ def progress(state, journal, name, current):
 
 def status(payload):
     state = Path(payload['state'])
-    manifest = read(state / 'manifest.json') or {}
     pending = read(state / 'pending.json')
+    targets = {entry['path']: desired(entry) for entry in payload['files']}
+    manifest = installed_manifest(state, {name: info['value'] for name, info in targets.items()})
     expected = manifest.get('files', {})
     files = {}
-    for entry in payload['files']:
-        name = entry['path']
+    for name, want in targets.items():
+        safe_parent(Path(name))
         current = metadata(Path(name))
         if pending and name in pending['steps']:
             files[name] = progress(state, pending, name, current)
         elif name in expected:
-            files[name] = '正常' if matches(current, dict(desired(entry), value=expected[name])) else '偏离清单'
-        elif current or expected:
-            files[name] = '未接管' if current else '缺少记录'
-    for path in set(expected) - files.keys():
-        files[path] = '不在本版清单'
+            files[name] = '正常' if matches(current, dict(want, value=expected[name])) else '偏离清单'
+        elif current and not expected:
+            files[name] = '未接管'
     labels = [item['commit'] for item in versions(state)]
     return {'commit': manifest.get('commit'), 'installed_at': manifest.get('installed_at'),
+            'manifest_digest': digest(json.dumps(manifest, sort_keys=True).encode()) if manifest else None,
             'files': files, 'versions': sorted(name for name in labels if labels.count(name) == 1),
             'pending': pending and pending['operation']}
 
 
 def snapshot(payload):
-    """Bind a confirmed maintenance plan to the files and records the user saw."""
+    """Bind setup and maintenance to the files and records the user saw."""
     state = Path(payload['state'])
-    observed = [metadata(Path(entry['path'])) for entry in payload['files']]
-    observed += [metadata(state / name) for name in ('manifest.json', 'pending.json')]
+    paths = [Path(entry['path']) for entry in payload['files']]
+    paths.extend(state / name for name in ('manifest.json', 'pending.json'))
+    observed = []
+    for path in paths:
+        safe_parent(path)
+        observed.append(metadata(path))
     return digest(json.dumps(observed, sort_keys=True).encode())
 
 
@@ -217,17 +263,16 @@ def plan(payload):
     action = payload.get('action', 'install')
     ensure(action in ('install', 'upgrade', 'rollback', 'uninstall'), '未知维护操作')
     ensure(action == 'install' or not payload['adopt'], '只有 install 支持 --adopt。')
-    manifest = read(state / 'manifest.json') or {}
-    known = manifest.get('files', {})
     targets = {entry['path']: desired(entry) for entry in payload['files']}
     for name in targets:
         safe_parent(Path(name))
     if 'snapshot' in payload:
         ensure(payload['snapshot'] == snapshot(payload), '预览后文件或安装记录已变化，请重新预览。')
-    ensure(set(known) <= set(targets), '清单含当前版本未管理的路径，请逐项核对。')
+    requested = {name: info['value'] for name, info in targets.items()}
+    manifest = installed_manifest(state, requested)
+    known = manifest.get('files', {})
     current = {name: metadata(Path(name)) for name in targets}
     version = payload['commit']
-    requested = {name: info['value'] for name, info in targets.items()}
     if action == 'upgrade' and known and manifest.get('commit') == version:
         ensure(known == requested, '同一安装版本对应的文件内容不同，未改动文件。')
     if action == 'upgrade':
@@ -262,11 +307,13 @@ def plan(payload):
         return None, current, manifest
     ensure(action not in ('upgrade', 'rollback') or known, '缺少安装记录，请先使用 cvm setup。')
     if action == 'rollback' and version != manifest.get('commit'):
-        restore_version(state, version, targets)
+        requested = restore_version(state, version, targets)
     elif action == 'rollback':
-        ensure(set(known) == set(targets), '安装清单不完整。')
+        requested = known
         for name, value in known.items():
             targets[name]['value'] = value
+    if known and len(known) < len(targets) and action in ('upgrade', 'install'):
+        print('v0.3.0 旧清单不含中文状态栏，回退时将恢复该路径的安装前状态。')
     when = stamp()
     steps, origins, blocked = {}, dict(manifest.get('origins', {})), []
     for name, want in targets.items():
@@ -274,13 +321,17 @@ def plan(payload):
         recorded = known.get(name)
         if recorded and name not in origins:
             origins[name] = 'legacy'
-        if action == 'uninstall' and not recorded:
+        retiring = action == 'uninstall' or name not in requested
+        if retiring and not recorded:
             continue
         if action != 'install' and recorded and not matches(have, dict(want, value=recorded)):
             blocked.append('modified   ' + name)
             continue
-        if action == 'uninstall':
-            origin = origins[name]
+        if retiring:
+            origin = origins.pop(name)
+            if action == 'rollback':
+                ensure(origin != 'legacy', '缺少状态栏安装前记录，无法自动回退 ' + name)
+                print('回退不修改用户设置，请先核对 statusLine 注册。')
             if origin == 'legacy':
                 print('旧清单缺少安装前记录，将备份并移出桥接文件，原生入口须人工核对 ' + name)
             want, _ = original(state, name, origin)
@@ -301,8 +352,7 @@ def plan(payload):
     if not steps and action != 'uninstall' and manifest.get('commit') == version and manifest.get('origins') == origins:
         return None, current, manifest
     result = None if action == 'uninstall' else {
-        'commit': version, 'installed_at': when, 'files': {k: v['value'] for k, v in targets.items()},
-        'origins': origins}
+        'commit': version, 'installed_at': when, 'files': requested, 'origins': origins}
     return dict(operation=operation, when=when, steps=steps, adopt=payload['adopt'], result=result,
                 unchanged={k: v for k, v in current.items() if k not in steps}), current, manifest
 

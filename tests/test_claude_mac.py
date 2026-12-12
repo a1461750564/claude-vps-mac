@@ -122,6 +122,25 @@ class Routing(unittest.TestCase):
         with self.assertRaises(subprocess.TimeoutExpired):
             claude_mac.check_hook_script(self.hook, 0.2)
 
+    def test_monitor_preflight_and_legacy_matcher(self):
+        cli = self.home / 'test-cli'
+        cli.touch(mode=0o700)
+        with mock.patch.dict(os.environ, HOME=str(self.home)):
+            cli.write_text('#!/bin/sh\necho "2.1.314 (Claude Code)"\n')
+            self.assertEqual(claude_mac.check_routing(str(cli)), 'Bash|Monitor')
+            self.settings.write_text(self.template.replace('Bash|Monitor', 'Bash'))
+            with self.assertRaisesRegex(RuntimeError, 'Monitor'):
+                claude_mac.check_routing(str(cli))
+            cli.write_text('#!/bin/sh\necho "2.1.296 (Claude Code)"\n')
+            with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+                self.assertEqual(claude_mac.check_routing(str(cli)), 'Bash')
+                self.assertIn('Monitor', err.getvalue())
+            self.settings.write_text(self.template)
+            self.hook.write_text(self.hook.read_text().replace('event = json.load(sys.stdin)',
+                                 "event = json.load(sys.stdin)\n        if event.get('tool_name') == 'Monitor': return"))
+            with self.assertRaisesRegex(RuntimeError, 'Monitor 路由脚本自检失败'):
+                claude_mac.check_routing(str(cli))
+
     def test_legacy_unconditional_approval_cannot_pass_preflight(self):
         self.hook.write_text(self.hook.read_text().replace("else 'ask'", "else 'allow'"))
         with mock.patch.dict(os.environ, HOME=str(self.home)), self.assertRaisesRegex(RuntimeError, '自检失败'):
@@ -135,6 +154,12 @@ class Routing(unittest.TestCase):
             self.settings.write_text(json.dumps(data))
             with self.subTest(changes=changes), self.assertRaisesRegex(RuntimeError, 'Hook'):
                 claude_mac.check_routing('cli')
+        data = json.loads(self.template)
+        data['hooks']['PreToolUse'].append({'matcher': 'Bash', 'hooks': [
+            {'type': 'command', 'command': 'python3 ~/.claude/hooks/route-bash-to-mac.py'}]})
+        self.settings.write_text(json.dumps(data))
+        with self.assertRaisesRegex(RuntimeError, '唯一'):
+            claude_mac.check_routing('cli')
         self.settings.write_text(self.template)
         self.hook.unlink()
         with self.assertRaisesRegex(RuntimeError, '缺失'):
@@ -251,7 +276,9 @@ class SessionEnv(unittest.TestCase):
     base = {'PATH': '/home/claude/.local/bin:/usr/bin', 'HOME': '/home/claude'}
 
     def test_mac_project_sessions_get_project_variables_and_the_git_wrapper(self):
-        env = claude_mac.session_env(self.base, self.wrappers, '/Volumes/ExampleDisk/p', '/m/abc')
+        env = claude_mac.session_env(dict(self.base, CVM_REQUIRE_MAC_ROUTE='1'), self.wrappers,
+                                     '/Volumes/ExampleDisk/p', '/m/abc')
+        self.assertNotIn('CVM_REQUIRE_MAC_ROUTE', env)
         self.assertEqual((env['MAC_PROJECT_DIR'], env['MAC_PROJECT_MOUNT']), ('/Volumes/ExampleDisk/p', '/m/abc'))
         self.assertEqual(env['PATH'], self.wrappers + ':/home/claude/.local/bin:/usr/bin')
         self.assertEqual(env['HOME'], '/home/claude')
