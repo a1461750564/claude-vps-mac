@@ -69,19 +69,52 @@ class LoadConfig(unittest.TestCase):
                 launcher.load_config()
 
 
+class Diagnosis(unittest.TestCase):
+    def test_route_reports_the_actual_interface_without_asserting_which_vpn(self):
+        for interface, level in (('utun5', 'OK'), ('en1', 'WARN'), ('bridge0', 'WARN')):
+            result = subprocess.CompletedProcess([], 0, '  gateway: 192.0.2.1\n  interface: ' + interface + '\n')
+            with self.subTest(interface=interface), mock.patch('subprocess.run', return_value=result) as run:
+                status, detail = launcher.route_status(CONFIG['tailscale_host'])
+                self.assertEqual(status, level)
+                self.assertIn(interface, detail)
+                self.assertEqual(run.call_args[0][0], ['/sbin/route', '-n', 'get', CONFIG['tailscale_host']])
+
+    def test_unavailable_route_diagnostic_is_only_a_warning(self):
+        with mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('route', 3)):
+            self.assertEqual(launcher.route_status(CONFIG['tailscale_host'])[0], 'WARN')
+
+    def test_only_known_direct_connect_errors_qualify(self):
+        prefix = 'ssh: connect to host 100.70.1.2 port 2222: '
+        for reason in ('Operation timed out', 'Connection timed out', 'Network is unreachable', 'No route to host'):
+            self.assertTrue(launcher.ssh_failure(255, prefix + reason, '100.70.1.2')[0])
+        for code, message in ((1, prefix + 'Operation timed out'), (255, prefix + 'Connection refused'),
+                              (255, prefix + 'Operation timed out\nPermission denied'),
+                              (255, 'Connection timed out during banner exchange'),
+                              (255, 'ssh: connect to host 100.70.1.3 port 22: Operation timed out')):
+            self.assertFalse(launcher.ssh_failure(code, message, '100.70.1.2')[0])
+
+
 class Main(unittest.TestCase):
-    def launch(self, args, tty=True, probe=(0, '1\n'), mosh='/opt/homebrew/bin/mosh', name='claude'):
-        ready = subprocess.CompletedProcess([], probe[0], stdout=probe[1], stderr='')
+    def launch(self, args, tty=True, probe=(0, '1\n'), mosh='/opt/homebrew/bin/mosh', name='claude', error=''):
+        ready = subprocess.CompletedProcess([], probe[0], stdout=probe[1], stderr=error)
         with mock.patch('sys.platform', 'darwin'), mock.patch('sys.argv', ['/x/' + name, *args]), \
                 mock.patch('sys.stdin', Tty(tty)), mock.patch('sys.stdout', Tty(tty)), \
                 mock.patch('sys.stderr'), mock.patch.object(launcher, 'load_config',
                                                            return_value=('CLAUDE-VPS', '100.70.1.2', 'vps')), \
                 mock.patch('shutil.which', return_value=mosh), mock.patch('os.getcwd', return_value=CWD), \
+                mock.patch.object(launcher, 'route_status', return_value=('WARN', 'en1')) as route, \
                 mock.patch('subprocess.run', return_value=ready) as run, \
                 mock.patch('os.execv', side_effect=Exec) as execv, \
                 mock.patch('os.execve', side_effect=Exec) as execve:
-            with self.assertRaises(Exec):
-                launcher.main()
+            try:
+                with self.assertRaises(Exec):
+                    launcher.main()
+            except SystemExit:
+                execv.assert_not_called()
+                execve.assert_not_called()
+                raise
+            finally:
+                self.assertEqual(route.call_count, int(probe[0] != 0))
         return run, execv, execve
 
     def remote(self, *args):
@@ -110,12 +143,21 @@ class Main(unittest.TestCase):
         execve.assert_not_called()
 
     def test_tailscale_failure_falls_back_to_the_public_alias(self):
-        run, execv, _ = self.launch([], probe=(255, ''))
+        run, execv, _ = self.launch([], probe=(255, ''), error='ssh: connect to host 100.70.1.2 port 22: Operation timed out\n')
         argv = execv.call_args[0][1]
         self.assertIn('BatchMode=no', run.call_args[0][0])
         self.assertIn('BatchMode=no', argv)
         self.assertNotIn('HostName=100.70.1.2', argv)
+        self.assertIn('HostKeyAlias=vps', argv)
+        self.assertIn('StrictHostKeyChecking=yes', argv)
         self.assertIn('-tt', argv)
+
+    def test_no_replay_after_key_authentication_or_ambiguous_failures(self):
+        for error in ('Host key verification failed.', 'REMOTE HOST IDENTIFICATION HAS CHANGED!',
+                      'Permission denied (publickey).', 'Connection reset by peer', '', 'unknown error'):
+            with self.subTest(error=error), self.assertRaises(SystemExit) as raised:
+                self.launch(['-p', 'write once'], probe=(255, ''), error=error)
+            self.assertEqual(raised.exception.code, 255)
 
     def test_full_port_pool_uses_ssh(self):
         _, execv, execve = self.launch([], probe=(0, '4\n'))

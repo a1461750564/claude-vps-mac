@@ -59,7 +59,9 @@ class Decide(unittest.TestCase):
 
     def test_outside_a_mac_project_session_nothing_changes(self):
         self.assertIsNone(decide('ls', env={}))
-        self.assertIsNone(decide('ls', env={'MAC_PROJECT_DIR': '/x'}))
+        for partial in ({'MAC_PROJECT_DIR': '/x'}, {'MAC_PROJECT_MOUNT': '/m'}, {'MAC_PROJECT_PEER': 'abc'}):
+            with self.assertRaises(hook.Refused):
+                decide('ls', env=partial)
 
     def test_non_string_commands_are_rejected(self):
         with self.assertRaises(TypeError):

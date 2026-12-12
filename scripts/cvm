@@ -197,27 +197,41 @@ def probe(request):
     """Read-only VPS facts for doctor; runs as root over SSH."""
     hook = '/home/claude/.claude/hooks/route-bash-to-mac.py'
     session = ['MAC_PROJECT_DIR=/doctor/project', 'MAC_PROJECT_MOUNT=/doctor/mount', '/usr/bin/python3', hook]
-    settings = load_json('/home/claude/.claude/settings.json') or {}
-    registered = any(hook in item.get('command', '')
-                     for group in settings.get('hooks', {}).get('PreToolUse', []) if group.get('matcher') == 'Bash'
-                     for item in group.get('hooks', []))
-    mac = run(AS_CLAUDE + ['/usr/local/bin/mac-project', 'check'])
+    files = {path: describe(path) for path in request['checksums']}
+    launcher = '/home/claude/.local/bin/claude-mac'
+    bridge = '/usr/local/bin/mac-project'
+    # Earlier launchers pass unknown flags through to Claude. Do not invoke
+    # --check-routing there, or trust an old bridge to verify the Mac account.
+    def matches(path):
+        return files.get(path) and files[path]['sha'] == request['checksums'][path]
+
+    def wrapper_version(name):
+        path = '/home/claude/.local/libexec/claude-mac/' + name
+        if not matches(path):
+            return [1, '', name + ' 包装与仓库不一致，跳过执行']
+        return run(AS_CLAUDE + [path, '--version'])
+
+    routing = (run(AS_CLAUDE + [launcher, '--check-routing']) if matches(launcher) and matches(hook)
+               else [1, '', 'VPS 启动器或 Hook 与仓库不一致，跳过注册检查'])
+    mac = (run(AS_CLAUDE + [bridge, 'check']) if matches(bridge)
+           else [1, '', 'mac-project 与仓库不一致，跳过回连检查'])
     mac_tools = None
     if mac[0] == 0 and 'system: Darwin' in mac[1]:
         # Use the same Mac login environment and Bash guard as routed tools.
         mac_tools = run(AS_CLAUDE + ['/usr/local/bin/mac-project', 'exec', request['project'],
                                     'git --version && rg --version'])
     print(json.dumps({
-        'files': {path: describe(path) for path in request['paths']},
+        'files': files,
         'manifest': load_json(os.path.join(VPS_STATE, 'manifest.json')),
         'cli': run(AS_CLAUDE + ['/home/claude/.local/bin/claude', '--version']),
         'mac': mac,
         'mac_tools': mac_tools,
         'hook': [run(AS_CLAUDE + session, json.dumps({'tool_input': {'command': command}}))
+                 if matches(hook) else [1, '', 'Hook 与仓库不一致，跳过执行']
                  for command in ('uname -s', 'uname -s #vps')],
-        'hook_registered': registered,
-        'git': run(AS_CLAUDE + ['/home/claude/.local/libexec/claude-mac/git', '--version']),
-        'rg': run(AS_CLAUDE + ['/home/claude/.local/libexec/claude-mac/rg', '--version']),
+        'routing': routing,
+        'git': wrapper_version('git'),
+        'rg': wrapper_version('rg'),
         'services': {name: run(['systemctl', 'is-active', name])[1] for name in ('tailscaled', 'ssh')},
         'mosh': run(['ss', '-Hlun', 'sport', 'ge', ':60001', 'and', 'sport', 'le', ':60004'])[1],
     }))
@@ -246,7 +260,7 @@ def evaluate(report, repository, last_cli):
     code, output, error = report['mac']
     mac_ok = code == 0 and 'system: Darwin' in output
     rows.append(('OK' if mac_ok else 'FAIL', 'VPS → Mac',
-                 'mac-project check 返回 Darwin' if mac_ok else error or output or '无 Darwin 响应'))
+                 'mac-project check 已核对 SSH 目标与 Mac 账号' if mac_ok else error or output or '无 Darwin 响应'))
     if mac_ok:
         code, output, error = report['mac_tools']
         detail = 'Mac 登录环境可运行 Git 和 rg' if code == 0 else (error.strip() or output.strip() or '退出码 %d' % code)
@@ -254,12 +268,16 @@ def evaluate(report, repository, last_cli):
     routed, kept = report['hook']
     try:
         command = json.loads(routed[1])['hookSpecificOutput']['updatedInput']['command']
-        hook_ok = shlex.split(command)[0] == '/home/claude/.local/bin/mac-run' and kept[:2] == [0, '']
-    except (ValueError, KeyError, IndexError):
+        hook_ok = (routed[0] == 0 and shlex.split(command) == ['/home/claude/.local/bin/mac-run', 'uname -s']
+                   and kept[:2] == [0, ''])
+    except (ValueError, KeyError, IndexError, TypeError, AttributeError):
         hook_ok = False
     rows.append(('OK' if hook_ok else 'FAIL', 'Bash 路由 hook', '默认到 mac-run，#vps 留在 VPS' if hook_ok
                  else (routed[2] or routed[1] or '输出不符合预期')))
-    rows.append(('OK' if report['hook_registered'] else 'FAIL', 'hook 注册', 'settings.json PreToolUse(Bash)'))
+    code, output, error = report['routing']
+    routing_ok = code == 0 and 'onFailure=block' in output
+    rows.append(('OK' if routing_ok else 'FAIL', 'hook 注册', output if routing_ok else
+                 (error or output or '请核对 CLI 版本及 Bash Hook 的 onFailure 配置')))
     code, output, error = report['git']
     rows.append(('OK' if code == 0 and output.startswith('git version') else 'FAIL', 'git 包装', output or error))
     code, output, error = report['rg']
@@ -280,13 +298,17 @@ def tailnet(address):
         return False
 
 
-def launcher_config():
+def launcher_module():
     path = ROOT / 'scripts/mac/claude'
     loader = importlib.machinery.SourceFileLoader('claude_launcher', str(path))
     spec = importlib.util.spec_from_loader('claude_launcher', loader)
     module = importlib.util.module_from_spec(spec)
     loader.exec_module(module)
-    return module.load_config()
+    return module
+
+
+def launcher_config():
+    return launcher_module().load_config()
 
 
 def payload(target, dry_run, adopt):
@@ -310,7 +332,8 @@ def remote_command(action):
 def vps(config, action, data, capture):
     alias, address, host_key = config
     return subprocess.run(['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                           '-o', 'HostName=' + address, '-o', 'HostKeyAlias=' + host_key, alias,
+                           '-o', 'HostName=' + address, '-o', 'HostKeyAlias=' + host_key,
+                           '-o', 'StrictHostKeyChecking=yes', alias,
                            remote_command(action)],
                           input=json.dumps(data), capture_output=capture, text=True, timeout=120)
 
@@ -331,8 +354,11 @@ def install(target, dry_run, adopt):
 def doctor():
     rows = []
     try:
-        config = launcher_config()
+        launcher = launcher_module()
+        config = launcher.load_config()
         rows.append(('OK', 'Mac 启动器配置', 'launcher.json 有效'))
+        level, detail = launcher.route_status(config[1])
+        rows.append((level, 'Mac → VPS 私网路由', detail))
     except SystemExit as error:
         print('FAIL  Mac 启动器配置  %s' % error)
         return 1
@@ -350,21 +376,31 @@ def doctor():
         rows.append(('OK' if matches else 'WARN', 'Mac PATH: ' + name, found if matches else
                      '%s；预期 %s，请在实际终端运行 type -a %s' % (found or '未找到', expected, name)))
     rows.append(('OK' if shutil.which('mosh') else 'WARN', 'Mosh', shutil.which('mosh') or '未安装，入口使用 SSH'))
-    # Through the real entry, from a project directory (a home folder would be refused).
-    entry = run([os.path.expanduser('~/.local/bin/claude'), '--version'], cwd=str(ROOT))
-    rows.append(('OK' if entry[0] == 0 and 'Claude Code' in entry[1] else 'FAIL', 'Mac 入口 → VPS CLI',
-                 entry[1] or entry[2]))
     repository = {dest: (digest((ROOT / source).read_bytes()), owner, mode) for source, dest, owner, mode in VPS_FILES}
-    result = vps(config, 'probe', {'paths': list(repository), 'project': str(ROOT)}, capture=True)
+    checksums = {path: info[0] for path, info in repository.items()}
     try:
+        result = vps(config, 'probe', {'checksums': checksums, 'project': str(ROOT)}, capture=True)
+        if result.returncode:
+            raise ValueError('SSH probe failed')
         report = json.loads(result.stdout)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        rows.append(('FAIL', 'VPS 管理入口', '无法完成管理 SSH 体检：%s' % type(error).__name__))
+        report = None
     except ValueError:
-        rows.append(('FAIL', 'VPS 管理入口', result.stderr.strip() or 'probe 无输出'))
+        _, reason = launcher.ssh_failure(result.returncode, result.stderr, config[1])
+        rows.append(('FAIL', 'VPS 管理入口', reason + '。' + (result.stderr.strip() or 'probe 无有效输出')))
         report = None
     state = Path(os.path.expanduser(MAC_STATE))
     last = (load_json(state / 'doctor.json') or {}).get('cli')
     if report is not None:
         rows += evaluate(report, repository, last)
+    if any(level == 'FAIL' for level, _, _ in rows):
+        rows.append(('WARN', 'Mac 入口 → VPS CLI', '前置检查未通过，跳过真实入口，避免混用不同版本'))
+    else:
+        # Only exercise the real entry after both ends and the registration match.
+        entry = run([os.path.expanduser('~/.local/bin/claude'), '--version'], cwd=str(ROOT))
+        rows.append(('OK' if entry[0] == 0 and 'Claude Code' in entry[1] else 'FAIL', 'Mac 入口 → VPS CLI',
+                     entry[1] or entry[2]))
     for level, name, detail in rows:
         print('%-5s %s  %s' % (level, name, detail))
     failed = any(level == 'FAIL' for level, _, _ in rows)

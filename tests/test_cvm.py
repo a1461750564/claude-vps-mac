@@ -144,7 +144,7 @@ def healthy(repository):
         'manifest': {'commit': 'v0.3.0'}, 'cli': [0, '2.1.296 (Claude Code)', ''],
         'mac': [0, 'host: m\nsystem: Darwin', ''], 'hook': [[0, routed, ''], [0, '', '']],
         'mac_tools': [0, 'git version 2.39.5\nripgrep 15.2.0', ''],
-        'hook_registered': True, 'git': [0, 'git version 2.39.5', ''],
+        'routing': [0, 'onFailure=block', ''], 'git': [0, 'git version 2.39.5', ''],
         'rg': [0, 'ripgrep 13.0.0', ''],
         'services': {'tailscaled': 'active', 'ssh': 'active'},
         'mosh': 'UNCONN 0 0 100.101.1.2:60001 0.0.0.0:*',
@@ -168,6 +168,14 @@ class Evaluate(unittest.TestCase):
         self.assertEqual(rows['rg 包装'][0], 'OK')
         self.assertEqual(rows['Mac 回连 Git/rg'], ('FAIL', '/bin/bash: rg: command not found'))
 
+    def test_unprotected_hook_or_invalid_rewrite_fails_doctor(self):
+        report = healthy(self.repository)
+        report['routing'] = [1, '', 'onFailure must block']
+        report['hook'][0][1] = report['hook'][0][1].replace('uname -s', 'true')
+        levels = self.levels(report)
+        self.assertEqual(levels['hook 注册'], 'FAIL')
+        self.assertEqual(levels['Bash 路由 hook'], 'FAIL')
+
     def test_problems_are_reported(self):
         report = healthy(self.repository)
         report['files']['/usr/local/bin/mac-project']['sha'] = 'old'
@@ -186,6 +194,33 @@ class Evaluate(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
+    def test_mixed_versions_skip_new_probes_and_the_real_launcher(self):
+        response = io.StringIO()
+        paths = ['/home/claude/.local/bin/claude-mac', '/usr/local/bin/mac-project']
+        with mock.patch.object(cvm, 'describe', return_value={'sha': 'old'}), \
+                mock.patch.object(cvm, 'load_json', return_value=None), \
+                mock.patch.object(cvm, 'run', return_value=[0, '', '']) as run, contextlib.redirect_stdout(response):
+            cvm.probe({'checksums': dict.fromkeys(paths, 'new'), 'project': '/demo'})
+        report = json.loads(response.getvalue())
+        self.assertNotEqual(report['routing'][0], 0)
+        self.assertNotEqual(report['mac'][0], 0)
+        for call in run.call_args_list:
+            self.assertNotIn('--check-routing', call.args[0])
+            self.assertNotIn('/usr/local/bin/mac-project', call.args[0])
+
+    def test_management_failure_does_not_invoke_public_fallback(self):
+        with tempfile.TemporaryDirectory() as home, mock.patch.dict(os.environ, HOME=home), \
+                mock.patch.object(cvm, 'launcher_module') as module, \
+                mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 255, '', 'auth')), \
+                mock.patch.object(cvm, 'run') as run, contextlib.redirect_stdout(io.StringIO()) as output:
+            module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host')
+            module.return_value.route_status.return_value = ('WARN', 'en1')
+            module.return_value.ssh_failure.return_value = (False, '认证失败')
+            self.assertEqual(cvm.doctor(), 1)
+            self.assertIn('认证失败', output.getvalue())
+            self.assertIn('en1', output.getvalue())
+            run.assert_not_called()
+
     def test_unknown_usage_is_refused(self):
         for argv in ([], ['install'], ['install', 'both'], ['install', 'vps', '--force'], ['doctor', 'x']):
             with self.subTest(argv=argv), self.assertRaises(SystemExit):

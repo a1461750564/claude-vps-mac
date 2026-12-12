@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import pwd
 import shlex
 import signal
 import subprocess
@@ -10,7 +11,7 @@ import time
 import unittest
 from unittest import mock
 
-from helpers import Exec, load
+from helpers import Exec, ROOT, load
 
 mac_project = load('scripts/vps/mac-project.py', 'mac_project')
 PROJECT = '/Volumes/示例盘/示例项目/demo app'
@@ -20,7 +21,15 @@ class Command(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.state = Path(self.directory.name, 'mac-connection.json')
-        self.state.write_text(json.dumps({'transport': 'tailscale'}))
+        self.data = {'transport': 'tailscale', 'user': 'example', 'home': '/Users/example',
+                     'tailscale_ip': '100.64.1.2'}
+        self.state.write_text(json.dumps(self.data))
+        config = Path(self.directory.name, 'ssh.config')
+        config.write_text((ROOT / 'examples/vps-ssh.config').read_text().replace(
+            '__MAC_TAILSCALE_IPV4__', self.data['tailscale_ip']).replace('__MAC_USERNAME__', self.data['user']))
+        ssh = mock.patch.object(mac_project, 'SSH', [*mac_project.SSH, '-F', str(config)])
+        ssh.start()
+        self.addCleanup(ssh.stop)
         patcher = mock.patch.object(mac_project, 'STATE', self.state)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -39,10 +48,37 @@ class Command(unittest.TestCase):
         self.assertEqual(argv[-2], 'mac-project')
         outer = shlex.split(argv[-1])
         self.assertEqual(outer[:3], ['exec', '/bin/zsh', '-lc'])
-        self.assertEqual(shlex.split(outer[3]), ['exec', '/usr/bin/python3', '-c', mac_project.GUARD, PROJECT, script])
+        self.assertEqual(shlex.split(outer[3]), ['exec', '/usr/bin/python3', '-c',
+                         mac_project.VERIFY + mac_project.GUARD, 'example', '/Users/example', PROJECT, script])
 
     def test_check_reports_the_host(self):
-        self.assertIn('uname -s', self.run_main('check')[-1])
+        command = shlex.split(shlex.split(self.run_main('check')[-1])[3])
+        self.assertEqual(command[3], mac_project.VERIFY + mac_project.CHECK)
+        self.assertEqual(command[4:], ['example', '/Users/example'])
+
+    def test_registration_must_match_real_ssh_g_without_contacting_a_host(self):
+        user, home, peer = mac_project.registration()
+        self.assertEqual((user, home), ('example', '/Users/example'))
+        self.assertRegex(peer, '^[0-9a-f]{64}$')
+        for changes in ({'user': 'other'}, {'tailscale_ip': '100.64.1.3'}, {'transport': 'public'},
+                        {'tailscale_ip': '192.0.2.1'}, {'home': 'relative'}):
+            with self.subTest(changes=changes), self.assertRaises(SystemExit):
+                self.state.write_text(json.dumps(dict(self.data, **changes)))
+                mac_project.registration()
+
+    def test_changed_peer_fails_before_ssh_exec(self):
+        with mock.patch.dict(os.environ, MAC_PROJECT_PEER='0' * 64), mock.patch('os.execv') as execute, \
+                mock.patch('sys.argv', ['mac-project', 'exec', PROJECT, 'true']), self.assertRaises(SystemExit):
+            mac_project.main()
+        execute.assert_not_called()
+
+    def test_wrong_remote_identity_never_runs_bash(self):
+        result = subprocess.run([sys.executable, '-c', mac_project.VERIFY + mac_project.GUARD,
+                                 'wrong-user', '/Users/other', self.directory.name, 'echo should-not-run'],
+                                capture_output=True, text=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('未执行命令', result.stderr)
+        self.assertEqual(result.stdout, '')
 
     def test_rejects_bad_usage(self):
         for args in (['exec', 'relative/path', 'ls'], ['exec', '/ok'], ['nope'], ['exec', '/a\nb', 'ls']):
@@ -72,6 +108,23 @@ class Guard(unittest.TestCase):
 
     def guard(self, script, prefix=''):
         return [sys.executable, '-c', prefix + mac_project.GUARD, self.directory.name, script]
+
+    def test_verified_account_can_execute_and_check_project_settings(self):
+        account = pwd.getpwuid(os.getuid())
+        def invoke(body, argument):
+            return subprocess.run([sys.executable, '-c', mac_project.VERIFY + body, account.pw_name,
+                                   account.pw_dir, self.directory.name, argument], text=True, capture_output=True,
+                                  env=dict(os.environ, HOME=account.pw_dir), timeout=10)
+        result = invoke(mac_project.GUARD, 'echo verified')
+        self.assertEqual((result.returncode, result.stdout), (0, 'verified\n'), result.stderr)
+        self.assertEqual(invoke(mac_project.CHECK, 'peer').stdout, 'peer\n')
+        settings = Path(self.directory.name, '.claude/settings.local.json')
+        settings.parent.mkdir()
+        for value in ('{"disableAllHooks":true}', '{"env":{"CLAUDE_CODE_SIMPLE":"1"}}'):
+            settings.write_text(value)
+            blocked = invoke(mac_project.CHECK, 'peer')
+            self.assertNotEqual(blocked.returncode, 0)
+            self.assertIn('禁用', blocked.stderr)
 
     def wait_gone(self, pid):
         deadline = time.monotonic() + 6

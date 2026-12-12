@@ -122,7 +122,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 ~/.local/bin/claude
 ```
 
-按 CLI 提示完成官方登录；用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
+按 CLI 提示完成官方登录；用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，v0.4.0 的桥接要求至少 2.1.295。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
 
 **已有环境**：复用 claude 用户及其原生 CLI、订阅登录。不要执行 useradd，不调用 logout，不把凭据复制到 Mac 或仓库。不使用原部署的 root→普通用户迁移脚本作为新安装器；需要迁移时另行核对会话、路径和凭据归属。
 
@@ -204,15 +204,24 @@ cat ~/.ssh/claude_mac_ed25519.pub
 先验证只读连接：
 
 ```bash
+ssh -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
 mac-project check
 mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short'
 ```
 
-应返回 Darwin 与真实 Mac 路径。未完成连接时不要启动业务会话。
+登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
 
 ## 5. CLI 设置与全局规则
 
 将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 Bash PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+
+**旧版升级** 时直接在原有 `matcher: Bash` 下找到路由脚本的命令对象，在与 `timeout` 同一层加入 `"onFailure": "block"`。保持模板中的命令路径和同步、无条件执行方式，其他 Hook 无需改动。以 VPS 的 `claude` 用户运行：
+
+```bash
+~/.local/bin/claude-mac --check-routing
+```
+
+返回 `onFailure=block` 表示用户注册、脚本改写自检和 CLI 版本检查通过。自检会向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
 
 路由 Hook 对转发的 Bash 命令返回 `allow`；安装前要理解其执行权限。它与 CLI 的 `permissions.defaultMode` 分开生效，仅改后者不会改变路由 Hook 的放行行为。
 

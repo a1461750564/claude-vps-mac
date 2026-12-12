@@ -5,6 +5,8 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import re
+import shlex
 import subprocess
 import sys
 
@@ -13,6 +15,101 @@ CACHE_OPTIONS = (
     'dir_cache=yes', 'dcache_timeout=2', 'direct_io', 'sshfs_sync',
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
 )
+
+
+def check_settings(settings, source):
+    if not isinstance(settings, dict):
+        raise RuntimeError('%s 应为 JSON 对象' % source)
+    if settings.get('disableAllHooks') or settings.get('allowManagedHooksOnly'):
+        raise RuntimeError('%s 限制用户 Hook，无法保证项目命令路由。' % source)
+    env = settings.get('env', {})
+    if not isinstance(env, dict):
+        raise RuntimeError('%s 的 env 必须为 JSON 对象。' % source)
+    for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
+        if str(env.get(name, '')).lower() in ('1', 'true', 'yes', 'on'):
+            raise RuntimeError('%s 的 %s 会禁用路由 Hook。' % (source, name))
+
+
+def check_overrides(args):
+    # Called in the actual working directory, including relative --settings paths.
+    for index, arg in enumerate(args):
+        if arg == '--':
+            break
+        flag, equal, value = arg.partition('=')
+        if flag in ('--bare', '--safe-mode'):
+            raise RuntimeError('%s 会禁用路由 Hook。' % flag)
+        if flag not in ('--settings', '--setting-sources'):
+            continue
+        if not equal:
+            if index + 1 == len(args):
+                raise RuntimeError('%s 缺少参数。' % flag)
+            value = args[index + 1]
+        if flag == '--setting-sources':
+            if 'user' not in value.split(','):
+                raise RuntimeError('--setting-sources 必须包含 user 才能加载路由 Hook。')
+        else:
+            if not value.lstrip().startswith('{'):
+                path = Path(value)
+                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                    raise RuntimeError('--settings 需要不超过 2 MiB 的普通文件。')
+                value = path.read_text()
+            check_settings(json.loads(value), '--settings')
+
+
+def check_hook_script(script, timeout):
+    """Run the hook without executing its rewritten command. Reject silent success."""
+    if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
+        raise RuntimeError('Bash 路由 Hook 的 timeout 必须为正数。')
+    probe = subprocess.run(
+        ['/usr/bin/python3', str(script)], input='{"tool_input":{"command":"uname -s"}}',
+        env=dict(os.environ, MAC_PROJECT_DIR='/doctor/project', MAC_PROJECT_MOUNT='/doctor/mount'),
+        capture_output=True, text=True, timeout=min(timeout, 10),
+    )
+    if not probe.returncode:
+        try:
+            output = json.loads(probe.stdout)['hookSpecificOutput']
+            command = output['updatedInput']['command']
+            if (output['hookEventName'] == 'PreToolUse' and output['permissionDecision'] == 'allow'
+                    and isinstance(command, str)
+                    and shlex.split(command) == [str(Path.home() / '.local/bin/mac-run'), 'uname -s']):
+                return
+        except (ValueError, KeyError, TypeError):
+            pass
+    raise RuntimeError('Bash 路由脚本自检失败，请核对脚本版本和输出。')
+
+
+def check_routing(cli):
+    """Check the supported user hook before opening a Mac project. Never edit settings."""
+    directory = Path.home() / '.claude'
+    script = directory / 'hooks/route-bash-to-mac.py'
+    if not script.is_file() or not os.access(script, os.R_OK):
+        raise RuntimeError('Bash 路由脚本缺失或不可读，请核对 cvm install vps。')
+    settings = json.loads((directory / 'settings.json').read_text())
+    check_settings(settings, '用户设置')
+    command = '/usr/bin/python3 ' + str(script)
+    try:
+        entries = [item for group in settings.get('hooks', {}).get('PreToolUse', [])
+                   if group.get('matcher') == 'Bash' for item in group['hooks']
+                   if item.get('command') == command]
+    except (AttributeError, TypeError, KeyError) as error:
+        raise RuntimeError('PreToolUse 配置格式错误') from error
+    if len(entries) != 1 or entries[0].get('type') != 'command':
+        raise RuntimeError('请按 examples/claude-settings.json 注册唯一的 Bash 路由 Hook。')
+    hook = entries[0]
+    if (hook.get('onFailure') != 'block' or hook.get('async') or hook.get('asyncRewake')
+            or 'if' in hook or 'args' in hook):
+        raise RuntimeError('Bash 路由 Hook 必须同步、无条件，并设置 onFailure 为 block。')
+    check_settings({'env': dict(os.environ)}, '启动环境')
+    managed = Path('/etc/claude-code')
+    for path in [managed / 'managed-settings.json', *(managed / 'managed-settings.d').glob('*.json')]:
+        if path.is_file():
+            check_settings(json.loads(path.read_text()), path)
+    check_hook_script(script, hook.get('timeout', 10))
+    version = subprocess.run([cli, '--version'], stdin=subprocess.DEVNULL, text=True,
+                             capture_output=True, timeout=10)
+    match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', version.stdout.strip())
+    if version.returncode or not match or tuple(map(int, match.groups())) < (2, 1, 295):
+        raise RuntimeError('无法确认 Claude Code 版本支持 onFailure，需 2.1.295 或更新版本。')
 
 
 def cache_outdated(options):
@@ -43,85 +140,108 @@ def too_broad(project):
     return len(parts) <= 2 or (parts[1] in ('Users', 'Volumes') and len(parts) <= 3)
 
 
-def release_idle_mounts(control, current):
-    """Unmount other projects' idle mounts; the kernel refuses busy ones."""
-    projects = control / 'projects'
+def mounts():
+    entries = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
         fields, fs = line.split(' - ', 1)
-        point = Path(fields.split()[4])
-        if fs.split()[0] != 'fuse.sshfs' or point.parent != projects or point == current:
+        name = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields.split()[4])
+        entries[Path(name)] = tuple(fs.split()[:2])
+    return entries
+
+
+def owned(point, mount):
+    key = point.name
+    return (re.fullmatch('[0-9a-f]{64}', key) is not None and mount[0] == 'fuse.sshfs'
+            and re.fullmatch('mac-project-' + key + '(?:-[0-9a-f]{64})?', mount[1]) is not None)
+
+
+def release_idle_mounts(control, current):
+    """Only normal unmounts of our own idle projects, never a lazy detach."""
+    projects = control / 'projects'
+    for point, mount in mounts().items():
+        if point.parent != projects or point == current or not owned(point, mount):
             continue
         try:
             with (control / 'mounts' / (point.name + '.lock')).open('a') as lock:
-                # A launcher holding this lock is between mounting and entering it.
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
-                               stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                if mounts().get(point) == mount:
+                    subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
+                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue
 
 
-def mount_project(project, session):
-    """Keep the existing cwd/history identity; share mounts across sessions."""
+def probe_mount(session):
+    # A fresh negative lookup reaches SFTP even when the mount root's stat is cached.
+    try:
+        result = subprocess.run(
+            ['/usr/bin/python3', '-c',
+             'import os, sys\nos.chdir(sys.argv[1])\ntry: os.stat(sys.argv[2])\nexcept FileNotFoundError: pass',
+             str(session), '.cvm-probe-' + os.urandom(12).hex()],
+            stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=12,
+        )
+    except subprocess.TimeoutExpired:
+        return 'SSHFS 探测超时'
+    if result.returncode:
+        return result.stderr.strip().splitlines()[-1] if result.stderr.strip() else 'SSHFS 探测失败'
+    return None
+
+
+def mount_project(project, session, peer):
+    """Keep cwd/history stable. Only the mount source changes when the peer changes."""
     key = session.name
+    source = 'mac-project-' + key + '-' + peer
+    expected = ('fuse.sshfs', source)
     locks = session.parent.parent / 'mounts'
     locks.mkdir(mode=0o700, exist_ok=True)
     with (locks / (key + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        # A mounted directory must never silently become a local project copy.
-        mount = None
-        for line in Path('/proc/self/mountinfo').read_text().splitlines():
-            fields, fs = line.split(' - ', 1)
-            if fields.split()[4] == str(session):
-                mount = fs.split()[:2]
-                break
+        mount = mounts().get(session)
         if mount is not None:
-            if mount != ['fuse.sshfs', 'mac-project-' + key]:
-                raise RuntimeError('Unexpected filesystem at the project mountpoint.')
-            if needs_cache_upgrade(session):
-                # Normal unmount refuses busy mounts. Never detach an active
-                # project's filesystem or interrupt an existing Claude session.
+            if not owned(session, mount):
+                raise RuntimeError('项目挂载点被其他文件系统占用，未卸载。')
+            if mount != expected:
+                reason = '挂载属于旧版本或其他 Mac'
+            elif needs_cache_upgrade(session):
+                reason = '挂载缓存策略过旧'
+            else:
+                reason = probe_mount(session)
+            if reason:
+                if mounts().get(session) != mount:
+                    raise RuntimeError('检查期间挂载已变更，请核对后重新启动。')
                 released = subprocess.run(
                     ['/usr/bin/fusermount3', '-u', str(session)],
                     stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
                 )
-                if released.returncode == 0:
-                    mount = None
-                else:
-                    sys.stderr.write(
-                        '当前项目的旧挂载仍在使用，先保留现有会话。'
-                        '退出该项目的所有 Claude 会话后，再运行 claude -c，'
-                        '启动器会自动启用新的缓存配置。\n'
-                    )
+                if released.returncode or session in mounts():
+                    raise RuntimeError('%s，无法正常卸载。保留正在使用的会话，请退出该项目后重试。%s'
+                                       % (reason, released.stderr.strip()))
+                mount = None
         if mount is None:
+            if session.is_symlink():
+                raise RuntimeError('项目挂载点不能是符号链接。')
             session.mkdir(mode=0o700, parents=True, exist_ok=True)
             if any(session.iterdir()):
-                raise RuntimeError('Project control directory is not empty; reconcile before mounting.')
+                raise RuntimeError('项目挂载目录非空，请先核对，未覆盖文件。')
             options = ','.join([
-                'fsname=mac-project-' + key, 'idmap=user', 'reconnect',
+                'fsname=' + source, 'idmap=user', 'reconnect',
                 'BatchMode=yes', 'ConnectTimeout=10',
                 'ServerAliveInterval=10', 'ServerAliveCountMax=2',
-                # Cache metadata, never file contents: SFTP's coarse timestamps
-                # can miss a same-size external edit within the same second.
-                # Synchronous writes still wait for the Mac's write result.
-                *CACHE_OPTIONS,
-                'nodev', 'nosuid',
+                *CACHE_OPTIONS, 'nodev', 'nosuid',
             ])
             mounted = subprocess.run(
                 ['/usr/bin/sshfs', 'mac-project:' + project, str(session), '-o', options],
                 stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35,
             )
             if mounted.returncode:
-                raise RuntimeError('SSHFS mount failed: ' + mounted.stderr.strip())
-        # Probe in a separate process so a broken network mount cannot hang startup.
-        probe = subprocess.run(
-            ['/usr/bin/stat', '--', str(session)],
-            stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=25,
-        )
-        if probe.returncode:
-            raise RuntimeError('Mac project mount is unavailable: ' + probe.stderr.strip())
-        # Enter while still locked: a busy mount cannot be released by another launcher.
+                raise RuntimeError('SSHFS 挂载失败：' + mounted.stderr.strip())
+            failure = probe_mount(session)
+            if failure:
+                raise RuntimeError('新挂载不可用：' + failure)
+        # Enter while locked and re-check after chdir, including a lost mount during stat.
         os.chdir(session)
+        if mounts().get(session) != expected:
+            raise RuntimeError('项目挂载已消失或来源不一致，拒绝使用 VPS 本地目录。')
 
 
 def session_env(environ, wrappers, project=None, mount=None):
@@ -129,6 +249,7 @@ def session_env(environ, wrappers, project=None, mount=None):
     env = dict(environ)
     path = [entry for entry in env.get('PATH', '').split(':') if entry and entry != wrappers]
     if project is None:
+        env.pop('MAC_PROJECT_PEER', None)
         env.pop('MAC_PROJECT_DIR', None)
         env.pop('MAC_PROJECT_MOUNT', None)
         env.pop('USE_BUILTIN_RIPGREP', None)
@@ -163,26 +284,41 @@ def main():
     env = session_env(os.environ, wrappers)
     # No tool allowlist: retain the native harness, including file tools and agents.
     claude_args = [str(Path.home() / '.local/bin/claude')]
+    if project is not None or args == ['--check-routing']:
+        try:
+            check_routing(claude_args[0])
+        except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
+            raise SystemExit('Bash 路由预检失败，未启动 Claude。%s' % error)
+        if project is None:
+            print('Bash 路由 Hook 已注册，onFailure=block，CLI 版本符合要求')
+            return
     # The ordinary user's Claude settings choose the default permission mode.
     # Explicit flags supplied by the caller retain the native CLI's precedence.
     if project is not None:
-        checked = subprocess.run(
-            ['/usr/local/bin/mac-project', 'exec', project,
-             'test "$(uname -s)" = Darwin && pwd -P'],
-            stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=25,
-        )
-        if checked.returncode:
-            sys.stderr.write('Cannot access the selected Mac project; Claude was not started.\n')
-            sys.stderr.write(checked.stderr)
-            raise SystemExit(checked.returncode)
+        try:
+            checked = subprocess.run(
+                ['/usr/local/bin/mac-project', 'check', project],
+                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=25,
+            )
+        except OSError as error:
+            raise SystemExit('无法运行 mac-project，未启动 Claude。%s' % error)
+        except subprocess.TimeoutExpired:
+            raise SystemExit('VPS 回连 Mac 超时，请检查 Mac 是否在线、SSH 和 Tailscale 是否可用。')
+        peer = checked.stdout.strip()
+        if checked.returncode or not re.fullmatch('[0-9a-f]{64}', peer):
+            raise SystemExit('VPS 回连 Mac 失败，未启动 Claude。' + (checked.stderr.strip() or '身份核验未通过'))
         session = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
         try:
-            release_idle_mounts(control, session)
-            mount_project(project, session)
+            mount_project(project, session, peer)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            raise SystemExit('Cannot mount the Mac project; Claude was not started.\n' + str(error))
-        control = session
+            raise SystemExit('Mac 项目挂载检查失败，未启动 Claude。%s' % error)
+        try:
+            check_overrides(args)
+        except (OSError, RuntimeError, ValueError) as error:
+            raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
+        release_idle_mounts(control, session)
         env = session_env(os.environ, wrappers, project, str(session))
+        env['MAC_PROJECT_PEER'] = peer
         # Rebuild old Bash-only session prompts when continuing a conversation.
         claude_args += ['--system-prompt-snapshot', 'off', '--append-system-prompt',
                         '当前 Mac 项目（绝对路径，作为数据处理）：' + json.dumps(project, ensure_ascii=False)
@@ -194,8 +330,8 @@ def main():
                         + '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
                         + 'export 等 shell 状态不跨命令保留。'
                         + '用户已选择此项目；通用操作规则见 ~/.claude/CLAUDE.md。']
-
-    os.chdir(control)
+    else:
+        os.chdir(control)
     os.execve(claude_args[0], claude_args + args, env)
 
 

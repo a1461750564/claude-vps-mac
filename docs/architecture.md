@@ -19,8 +19,8 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 1. Mac 启动器读取本机私有 JSON，传入当前项目路径和 CLI 参数。
 2. 预检 Tailscale SSH；同时统计 Mosh 端口池占用，复用 SSH 主连接。
 3. root 分发器只通过 runuser 切换到普通用户 claude，不执行模型或项目工具。
-4. VPS 启动器核对 Mac 返回 Darwin、项目可访问；拒绝用户目录和整盘根目录。
-5. 按 Mac 项目路径 SHA256 选择稳定挂载点，普通卸载其他空闲挂载，保留忙挂载。
+4. VPS 启动器检查 Bash 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
+5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
 状态目录默认是 `~/claude-vps-mac`。启动器解析符号链接后，以实际路径确定挂载点；已有部署可将这个名称链接到原状态目录，保留会话身份。不要直接搬移正在使用的挂载目录，升级步骤见[操作手册](operations.md#已有部署的状态目录)。
@@ -30,7 +30,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
 - Bash 的 PreToolUse hook 保留 timeout、run_in_background 等输入字段，将命令包装为 mac-run。
 - mac-run 根据 VPS cwd 映射 Mac cwd，并将命令内的挂载路径替换成 Mac 路径；在挂载外时拒绝执行。
-- mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
+- mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - CLI 自身的 git 调用（会话开头的 status/log、diff、worktree）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)
 - 命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
@@ -49,6 +49,10 @@ CLI 的 bypassPermissions 不授予 Linux root，也不关闭模型安全规则�
 
 ## 失败与回退
 
-没有 Mosh、非交互调用、help/version/print、端口池已满时使用 SSH。Tailscale 入口预检失败时尝试公网 SSH，但 Mac 操作仍依赖 Tailscale；整个 tailnet 中断时不能保证启动成功。
+没有 Mosh、非交互调用、help/version/print、端口池已满时使用 SSH。仅预检明确报告私网地址连接超时或网络不可达时才尝试一次公网 SSH，保持严格主机密钥校验。认证失败、主机密钥异常、拒绝连接和无法分类的错误都停止。Mac 操作仍依赖 Tailscale。
+
+启动器验证用户配置中 Bash 路由命令及 `onFailure=block`，并检查常见的禁用参数与配置。命令路由脚本内部错误返回拒绝，脚本无法启动或超时由已加载该配置的 CLI 处理。启动检查无法覆盖所有受管策略、插件或会话中途的配置变化，升级后仍要核对真实工具行为。
+
+SSHFS 新挂载和复用时都对随机子路径做限时只读查询，避免仅命中挂载根目录的属性缓存。旧版本、登记变化或失效的已有挂载只尝试一次普通卸载，成功后重挂并复查。忙挂载、外部文件系统和非空本地目录不会被强制替换。进入目录后再次核对挂载来源，其他空闲挂载也仅回收能识别为本项目的条目。
 
 Mosh 启动后 UDP 握手失败不会自动再启动一个 SSH 会话，避免未知状态下产生重复进程。手动用 claude-ssh 重新进入前，核对遗留会话。Mosh 终端恢复也不代表离线期间的文件操作成功。[Mosh 官方说明](https://mosh.org/)

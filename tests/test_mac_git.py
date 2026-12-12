@@ -168,6 +168,12 @@ class Main(unittest.TestCase):
         (path, argv), _ = self.run_main(['status'], {})
         self.assertEqual((path, argv), ('/usr/bin/git', ['/usr/bin/git', 'status']))
 
+    def test_unreadable_mounted_cwd_cannot_fall_back_to_vps_git(self):
+        with mock.patch.dict(os.environ, self.session), mock.patch('os.getcwd', side_effect=OSError('disconnected')), \
+                mock.patch('os.execv') as execute, self.assertRaisesRegex(SystemExit, '未执行 git'):
+            mac_git.main()
+        execute.assert_not_called()
+
     def test_repository_calls_are_handed_to_mac_project(self):
         (path, argv), dup2 = self.run_main(['status', '--short'], self.session, cwd=MOUNT + '/src')
         self.assertEqual(path, '/usr/local/bin/mac-project')

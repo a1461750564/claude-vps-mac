@@ -45,6 +45,40 @@ def mosh_ports_full(probe_output):
         return True
 
 
+def route_status(address):
+    """Inspect the kernel's choice, without attributing a utun to a particular VPN."""
+    try:
+        result = subprocess.run(['/sbin/route', '-n', 'get', address], stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=3)
+    except (OSError, subprocess.TimeoutExpired):
+        return 'WARN', '无法读取 Mac 路由，请检查 Tailscale 是否在线'
+    match = re.search(r'^\s*interface:\s*(\S+)', result.stdout, re.MULTILINE)
+    if result.returncode or not match:
+        return 'WARN', '未确认路由接口，请检查 Tailscale 是否在线'
+    interface = match[1]
+    if re.fullmatch(r'utun\d+', interface):
+        return 'OK', '经隧道接口 %s，仍需验证 SSH' % interface
+    return 'WARN', '经 %s，未走 utun。请检查 Tailscale 和其他 TUN 对 100.64.0.0/10 的旁路规则' % interface
+
+
+def ssh_failure(code, stderr, address):
+    """Only a direct, pre-authentication transport failure permits public SSH."""
+    message = stderr.lower()
+    if any(hint in message for hint in ('host key', 'host identification', 'known_hosts', 'fingerprint')):
+        return False, 'SSH 主机密钥校验异常，请通过可信渠道核对指纹'
+    if any(hint in message for hint in ('permission denied', 'authentication', 'identity file', 'load key',
+                                       'signing failed', 'passphrase', 'bad permissions')):
+        return False, 'SSH 认证失败，请检查登录账号、密钥或密码及复用连接'
+    if code == 255 and re.fullmatch(
+            r'ssh: connect to host ' + re.escape(address) + r' port \d+: '
+            r'(?:operation timed out|connection timed out|no route to host|network is unreachable|host is down|host is unreachable)',
+            message.strip()):
+        return True, 'Tailscale 地址连接超时或网络不可达'
+    if 'connection refused' in message:
+        return False, 'SSH 连接被拒绝，请检查 SSH 端口和服务'
+    return False, 'SSH 预检失败，无法确认是网络故障'
+
+
 def main():
     if sys.platform != 'darwin':
         raise SystemExit('Run this launcher in the Mac project terminal.')
@@ -55,14 +89,23 @@ def main():
     batch_mode = 'BatchMode=no' if interactive else 'BatchMode=yes'
     mosh = shutil.which('mosh')
     use_mosh = wants_mosh(name, args, interactive, mosh)
-    tailnet = ['-o', 'HostName=' + address, '-o', 'HostKeyAlias=' + host_key]
+    pinned = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes']
+    tailnet = ['-o', 'HostName=' + address, *pinned]
     probe = 'ss -Hlun sport ge :60001 and sport le :60004 | wc -l' if use_mosh else 'true'
     ready = subprocess.run(['/usr/bin/ssh', '-o', batch_mode, '-o', 'ConnectTimeout=6',
                             '-o', 'ControlPersist=1h', *tailnet, alias, probe],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
     if ready.returncode:
-        sys.stderr.write('Tailscale 对话入口不可达，尝试公网 SSH；Mac 操作仍需要 Tailscale。\n')
-        tailnet, use_mosh = [], False
+        fallback, reason = ssh_failure(ready.returncode, ready.stderr, address)
+        _, route = route_status(address)
+        sys.stderr.write('%s。%s。\n' % (reason, route))
+        if ready.stderr.strip():
+            sys.stderr.write(ready.stderr.strip() + '\n')
+        if not fallback:
+            sys.stderr.write('未尝试公网 SSH，Claude 未启动。\n')
+            raise SystemExit(ready.returncode)
+        sys.stderr.write('尝试公网 SSH，Mac 操作仍需要 Tailscale。\n')
+        tailnet, use_mosh = pinned, False
     elif use_mosh and mosh_ports_full(ready.stdout):
         sys.stderr.write('Mosh 端口池已满，本次使用 SSH。\n')
         use_mosh = False

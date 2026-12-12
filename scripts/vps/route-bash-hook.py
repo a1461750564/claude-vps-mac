@@ -154,8 +154,10 @@ def project_program(word, program, environ):
 def decide(event, environ):
     project = environ.get('MAC_PROJECT_DIR')
     mount = environ.get('MAC_PROJECT_MOUNT')
-    if not project or not mount:
+    if not project and not mount and not environ.get('MAC_PROJECT_PEER'):
         return None  # Not a Mac project session.
+    if not project or not mount or not project.startswith('/') or not mount.startswith('/'):
+        raise Refused('Mac 项目会话变量不完整，命令未执行。请重新打开项目。')
     tool_input = event['tool_input']
     command = tool_input['command']
     if not isinstance(command, str):

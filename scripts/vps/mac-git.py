@@ -97,8 +97,8 @@ def main():
     if project.startswith('/') and mount.startswith('/'):
         try:
             routed = plan(project, mount, os.getcwd(), args, os.environ)
-        except OSError:
-            routed = None
+        except OSError as error:
+            raise SystemExit('无法确认 Mac 项目当前目录，未执行 git：%s' % error)
     if routed is None:
         os.execv(REAL_GIT, [REAL_GIT, *args])
     target, line, maps_output = routed

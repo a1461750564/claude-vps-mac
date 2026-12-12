@@ -8,6 +8,8 @@
 
 ## 快速开始
 
+**从旧版升级到 v0.4.0** 请先看[升级步骤](docs/operations.md#升级部署)。VPS 上的 Claude Code 至少需要 2.1.295，已有 Bash 路由 Hook 要补 `"onFailure": "block"`。安装器不会改写个人设置。更新前退出正在使用的项目会话。
+
 先确认两端满足以下条件。用户名、项目路径、SSH 端口和工具安装位置按自己的机器填写。
 
 | 对象 | 准备条件 |
@@ -35,13 +37,13 @@ scripts/cvm install mac
 
 dry run 会列出将要安装的文件。出现 `modified` 或 `unmanaged` 时，先核对旧文件的用途，确认接管后再使用 `--adopt`。替换前自动备份，并记录安装提交。
 
-接着按部署指南完成 VPS → Mac 的专用 SSH 授权与 Bash Hook 注册，再运行体检：
+接着核对 [VPS → Mac 的登记和 SSH 目标](docs/setup-vps.md#4-vps-到-mac-的-ssh)，按[模板](examples/claude-settings.json)注册同步的 Bash Hook，确认其失败时阻止执行，再运行体检：
 
 ```bash
 scripts/cvm doctor
 ```
 
-体检核对两端脚本、官方 CLI、回连 Mac 的 Git/rg、当前 PATH 中的启动入口和 Hook。实际终端还应运行 `type -a claude` 与 `type -a claude-ssh`，确认优先使用本地启动器。首次使用在临时项目目录运行 `claude-ssh --version` 和 `claude-ssh`，按 [首次验收](docs/operations.md#首次验收) 完成读写、搜索、执行主机与进程清理检查。配置 Mosh 后再验交互会话。
+体检核对两端脚本、私网路由接口、官方 CLI、回连账号、Mac 的 Git/rg、当前 PATH 中的启动入口和 Hook。实际终端还应运行 `type -a claude` 与 `type -a claude-ssh`，确认优先使用本地启动器。首次使用在临时项目目录运行 `claude-ssh --version` 和 `claude-ssh`，按 [首次验收](docs/operations.md#首次验收) 完成读写、搜索、执行主机与进程清理检查。配置 Mosh 后再验交互会话。
 
 时区、语言与出口一致是本项目的部署要求，由部署者在安装前核实；`cvm` 不自动配置或判断 IP 地区，`doctor` 全部通过也不能替代 [SSH/Mosh 运行环境验收](docs/operations.md#运行环境验收)。后续升级、回退或卸载按 [维护步骤](docs/operations.md#升级部署) 操作，保留官方 CLI、账号数据与共享服务。
 
@@ -112,9 +114,9 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 
 ### 一次启动
 
-1. Mac 启动器读取 `~/.config/claude-mac/launcher.json`，预检 Tailscale 入口，选择 Mosh 或 SSH，并把当前目录作为参数（而不是 shell 代码）传给 VPS。
+1. Mac 启动器预检 Tailscale 入口，选择 Mosh 或 SSH。只有明确的私网连接超时或网络不可达才尝试公网 SSH。认证、主机密钥校验失败或原因不明时停止，显示原始错误和路由接口。
 2. root 分发器只执行 `runuser`，切换到普通用户 `claude`。
-3. `claude-mac` 确认 Mac 返回 Darwin，拒绝 `/`、用户目录、整块磁盘这类过宽目录；按项目路径的 SHA256 挂载或复用 SSHFS，并回收其他项目的空闲挂载。
+3. `claude-mac` 检查 CLI 版本、Hook、Mac 身份和项目路径，拒绝整盘或用户主目录。按项目路径保留会话目录，只复用来源匹配且可访问的 SSHFS 挂载。旧挂载或失效挂载只尝试一次普通卸载和重挂，忙时保留原会话并停止本次启动。
 4. 设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT` 和 `USE_BUILTIN_RIPGREP=0`，把包装目录放在 PATH 最前，追加工作流提示后启动官方 CLI。
 
 ### 组件
@@ -137,7 +139,7 @@ Tailscale 只连通两端私网，不设出口节点、不接管 DNS。Mosh 只�
 - **文件走 SSHFS，不做同步副本。** 项目只有一份，不需要处理同步副本的冲突合并；代价是原部署 Read 约 3 s、Edit 约 3–4 s 的链路等待。为了不读到旧内容，只缓存元数据。
 - **命令在 Mac 执行。** 使用 Mac 现有的依赖和工具链，避免 Linux 产物（如原生模块、`.venv`）写进 Mac 项目。
 - **CLI 保持官方原版。** 路由只改变执行位置，更新后仍需 doctor 和真实工具验收。拦截 Read/Edit 的插件原型未纳入默认链路。
-- **失败即停。** hook 出错时拒绝执行，mac-run 在挂载外拒绝执行，已转到 Mac 的 git/rg 调用失败时也不在 VPS 重跑。
+- **路由异常时停止。** 已加载的 Bash Hook 遇到脚本异常、丢失或超时时阻止命令执行。启动检查不能证明所有策略下 Hook 都已生效，升级后要核对真实工具的执行主机。已转到 Mac 的 git/rg 调用失败时不在 VPS 重跑。
 - **这不是安全沙箱。** Mac 端继承登录账号的全部权限，不限于项目目录。VPS 会保存会话记录和读过的代码，相关上下文也会发送给模型。
 
 详见 [链路与边界](docs/architecture.md)。
@@ -164,6 +166,8 @@ claude-ssh    # 强制使用 SSH
 ```
 
 在对话里执行 `uname -s; pwd`，应返回 `Darwin` 和 Mac 项目路径。确实需要在 VPS 执行的命令，在首行或末行末尾加 `#vps`。正常退出用 `/exit`。
+
+遇到连接问题先看提示来自 Mac 入口、VPS 回连还是项目挂载。公网 SSH 只能替代对话入口，操作项目仍需要 Tailscale。详见[诊断顺序](docs/operations.md#诊断顺序)。
 
 ## 文档
 

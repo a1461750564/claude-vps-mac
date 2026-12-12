@@ -13,6 +13,8 @@
 
 每套部署配对一台 Mac 和一台 VPS。用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
+v0.4.0 要求官方 Claude Code 2.1.295 或更新版本，以支持 Bash Hook 的 [`onFailure` 故障阻断](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)。已有部署先按[升级步骤](operations.md#升级部署)检查回连登记、Hook 和旧挂载，避免新旧脚本混用。
+
 ## 安装与验收
 
 在 Mac 上克隆本仓库：
@@ -35,8 +37,8 @@ cd claude-vps-mac
    scripts/cvm install mac
    ```
 
-4. **验证 VPS 到 Mac 的回连。** 按 [回连配置](setup-vps.md#4-vps-到-mac-的-ssh) 建立专用密钥、固定 Mac 主机密钥，创建登记目录后填写并校验 `mac-connection.json`。在 VPS 以 `claude` 用户运行 `mac-project check`，应返回 `Darwin` 和预期的 Mac 用户。管理 VPS 的认证与这个回连密钥相互独立。
-5. **合并 CLI 配置。** 按 [CLI 设置](setup-vps.md#5-cli-设置与全局规则) 注册 Bash 路由 Hook。保留第 1 步固定的时区和语言；可按需合并 `examples/claude-preferences.json` 的模型、压缩窗口、缓存和隐私偏好，也可 [启用中文状态栏](setup-vps.md#7-可选中文状态栏)。已有的用户配置按键保留。
+4. **验证 VPS 到 Mac 的回连。** 按 [回连配置](setup-vps.md#4-vps-到-mac-的-ssh) 建立专用密钥、固定 Mac 主机密钥，核对 `mac-connection.json` 与 `ssh -G mac-project` 的用户名和地址。在 VPS 以 `claude` 用户运行 `mac-project check`，应返回 `Darwin`、预期的 Mac 用户和主目录。管理 VPS 的认证与这个回连密钥相互独立。
+5. **合并 CLI 配置。** 按 [CLI 设置](setup-vps.md#5-cli-设置与全局规则) 注册 Bash 路由 Hook，确认同一条命令上有 `"onFailure": "block"`，再用 VPS 普通用户运行 `~/.local/bin/claude-mac --check-routing`。保留第 1 步固定的时区和语言。可按需合并 `examples/claude-preferences.json` 的模型、压缩窗口、缓存和隐私偏好，也可 [启用中文状态栏](setup-vps.md#7-可选中文状态栏)。已有的用户配置按键保留。
 6. **在临时项目完成验收。** 按 [首次验收](operations.md#首次验收) 核对实际终端入口、Mac 回连读写和 `cvm doctor`。先用 `claude-ssh` 验证挂载、实际运行环境和真实工具调用；配置 Mosh 后，再用 `claude` 复验。`doctor` 不检查出口地理位置、时区或语言，不能代替这些人工验收。
 
 `cvm` 管理桥接脚本、启动器、链接和安装记录。官方 CLI 的安装与登录、SSH 授权、连接放行和用户设置由上面的步骤完成。已有部署先核对现状，保留原文件；替换时按安装清单与备份逐项回退。

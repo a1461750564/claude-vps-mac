@@ -17,7 +17,7 @@
 
 ## 首次验收
 
-先在 Mac 仓库目录运行 `scripts/cvm doctor`。它核对两端脚本、VPS CLI、双向连接、Hook、git/rg 包装和 Mosh 端口，检查当前 PATH 中的启动入口，并经 `mac-project exec` 验证 Mac 登录环境的 Git/rg。它会通过安装路径执行 `claude --version`，但不运行模型，也不写测试文件。CLI 版本变化时会提示重做验收。
+先在 Mac 仓库目录运行 `scripts/cvm doctor`。它核对两端脚本、VPS CLI、Mac 路由接口、双向连接与账号、Hook 注册和改写、git/rg 包装及 Mosh 端口。脚本与仓库不一致时跳过对应的执行检查。前置检查通过后，它会通过安装路径执行 `claude --version`，走实际挂载流程，包括回收空闲挂载。体检还会经 `mac-project exec` 验证 Mac 登录环境的 Git/rg。不会运行模型或写项目测试文件。CLI 版本变化时会提示重做验收。
 
 `doctor` 不判断出口 IP 的地理位置，也不检查时区、语言与时钟同步；全部 OK 不能代替下方的 [运行环境验收](#运行环境验收)。安装前的环境准备按 [VPS 配置](setup-vps.md#配置-claude-出口的时区与语言) 完成，不等到 doctor 才处理。
 
@@ -37,6 +37,8 @@
 5. 如需图像、子 agent、Notebook、MCP、项目 hooks，逐项验证真实工具调用和执行主机。基本文本验收不能代表这些能力全部可用。
    搜索路由需在独立目录实际调用 Glob 与 Grep，核对文件列表、命中文本、中文空格路径及无匹配结果；直接运行 rg 不能替代模型工具调用的验收。
 6. 在无业务影响的 sleep 测试中验证超时和停止后 Mac 子进程结束；对真实编辑中断先读回状态，再决定重试。
+
+验证 v0.4.0 的故障保护时，只在独立测试环境操作。先确认正常 Bash 返回 Darwin，再分别模拟路由脚本缺失、异常退出和超过 Hook 超时。启动前缺失应在预检停止。已加载 Hook 后出现故障，使用无副作用的 `uname -s` 确认调用被阻止，不能返回 Linux。检查旧挂载被占用时新会话停止、原会话仍能工作，全部退出后重开能恢复。不要为了故障测试改动日常会话配置。
 
 全新 VPS、其他 CLI 版本和新增能力都按上列步骤独立验收；历史结果见 [验证记录](validation.md)。
 
@@ -73,15 +75,16 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
-3. 查 VPS claude 用户的 mac-project check；若失败，核对 Mac 远程登录、公钥来源限制、固定主机密钥、tailnet ACL。
+3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
 4. 新会话首条回复前等待很久时，先核对 `command -v git #vps`：CLI 要等 git status 返回才发第一个请求。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
 ## 故障处理
 
-- Tailscale 整体不可达：公网 SSH 只可能救回对话入口，不能替代 VPS 到 Mac 的操作通道。
+- **连接失败** 时先看启动器保留的 SSH 原始错误与路由接口。只有明确的私网连接超时或网络不可达会尝试公网 SSH，公网只能替代对话入口。认证、主机密钥、拒绝连接和不明错误均停止，见 [Mac 入口检查](setup-mac.md#4-准备启动器配置)。
+- **Bash 路由预检失败** 时用 VPS 普通用户运行 `~/.local/bin/claude-mac --check-routing`，检查脚本、CLI 版本和 [Hook 配置](setup-vps.md#5-cli-设置与全局规则)。项目禁用 Hook 时先核实设置来源，不强行覆盖。
 - Mosh UDP 失败：手动用 claude-ssh，先确认原会话是否仍在，不重复提交不确定是否执行过的修改。
-- SSHFS 停滞：退出使用该项目的全部会话后，以 claude 用户普通 fusermount3 -u 卸载对应挂载，再重启入口。不用懒卸载或强制拆除忙挂载。
+- SSHFS 失效或属于旧版本时，启动器只尝试一次正常卸载并重挂。如提示忙，先正常退出使用该项目的会话再启动。仍失败时核对实际挂载点和来源，以 claude 用户用 `fusermount3 -u` 普通卸载已确认的本项目挂载。不用懒卸载或强制拆除忙挂载。
 - 写入后断连：读取实际 Mac 文件、核对 diff 与测试，不能因报错就假设未执行，也不能无条件重放命令。
 - 多会话改同一文件：指定一个写入者，或在 Mac 使用明确分工的工作树；SSHFS 不提供冲突合并。
 - 主机密钥改变：停止，核对重装或换机事实后更新；不关闭固定校验。
@@ -106,7 +109,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 - cvm 安装：每次替换前的文件按原路径存放在 VPS `/var/lib/claude-vps-mac/backups/<时间>/`、Mac `~/.local/state/claude-vps-mac/backups/<时间>/`。先退出受影响的会话，核对当前文件仍为本次安装内容，再从选定的备份恢复单个文件，保留链接、属主与权限；VPS 恢复由 root 执行。目标当前是符号链接时先核对并移开该链接，不让复制穿过链接改写其目标。撤回后 doctor 报告与仓库不同，这是预期。
 - 首次新增的文件没有旧备份：依据部署前保存的 dry run 中 `new` 项和安装清单，核对当前指纹后仅移除这些新增文件或链接。不能把“备份中没有”直接认定为本次新增；后续安装会重写 manifest，它不保存完整安装历史。
-- Bash 路由：仅删除 hooks.PreToolUse 中 command 为 route-bash-to-mac.py 的条目，保留其他 hook；同步更新工作流提示，随后新开会话。此时 Bash 回到 VPS，不能继续把构建命令当作在 Mac 执行。
+- Bash 路由撤销后，v0.4.0 项目入口会阻止启动。需要回退时一起恢复匹配的启动器、Hook 脚本及该条设置，保留其他 Hook。不要在失去路由后直接执行项目构建。
 - Git 路由：删除 `~/.local/libexec/claude-mac/git`，新会话的 CLI 回到 VPS git（经挂载，较慢）；不需要改 settings 或启动器。
 - 搜索路由：恢复备份中的 claude-mac（撤回 `USE_BUILTIN_RIPGREP=0`），新开会话恢复内置搜索；只删除 rg 包装会在 PATH 上缺少 rg 时导致工具报错。
 - Mosh：先使用 `claude-ssh`；需要撤除时仅回退本项目加的 Mosh 端口规则。
@@ -115,6 +118,8 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 - 状态路径：保留原目录和实际挂载路径，按上节建立名称链接；不要直接改名或搬移 projects，改变 cwd 身份会影响会话恢复。
 
 ## 升级部署
+
+**从 v0.3.x 或旧版 main 升到 v0.4.0** 时，先确认 VPS 普通用户的官方 CLI 至少为 2.1.295，保留原登记、SSH 别名和会话路径。退出会话后，按 [VPS 配置](setup-vps.md#5-cli-设置与全局规则) 在原路由 Hook 补 `"onFailure": "block"`，核对 [Mac 登记](setup-vps.md#4-vps-到-mac-的-ssh)。安装器不会代改设置。更新后先运行 `~/.local/bin/claude-mac --check-routing` 和 `mac-project check`，再从 Mac 体检。首次启动会更换旧版空闲挂载的来源标识，原会话目录不变。回退到旧代码前也要普通卸载新格式的挂载。
 
 1. 在 Mac 仓库确认工作区、当前提交与目标版本，阅读变更说明；有本地修改时先处理，不覆盖。保留两端当前 `manifest.json`、本轮 dry run 输出和待修改配置的备份，记录实际 CLI 版本。备份留在自己的机器上，不提交仓库。
 2. 使用干净、已验证的目标仓库提交。分别运行 `scripts/cvm install vps --dry-run` 和 `scripts/cvm install mac --dry-run`，核对所有 `new/update/modified/unmanaged` 项；后两者需明确接管，不能无差别加 `--adopt`。已有状态目录名称按前文处理。

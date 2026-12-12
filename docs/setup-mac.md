@@ -76,6 +76,10 @@ ssh -o BatchMode=yes -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PU
 
 第一条可交互认证；第二条应无需再次输入密码并输出 `0`，确认非交互连接使用 root。密码方式依赖 `ControlMaster` 复用；只登录过公网地址不能代替这项检查。`HostKeyAlias` 用于查找已固定的主机公钥，实际连接地址由 `HostName` 决定。
 
+启动器在私网和公网入口都使用同一 `HostKeyAlias` 并强制严格校验。仅在预检明确报告目标私网地址连接超时或网络不可达时，才会尝试一次管理别名的公网 SSH。认证失败、主机密钥异常、连接被拒绝、错误原因不明都会停止。请确保两个入口指向同一台 VPS。
+
+预检失败时启动器会读取 `/sbin/route -n get <VPS 的 Tailscale IPv4>`。若显示 `en0`、`en1` 等物理接口，请检查 Tailscale 是否在线，其他 TUN 是否将 `100.64.0.0/10` 送往本地网关。`utun` 只能说明选中了隧道接口，仍需验证实际 SSH。启动器和体检都不会改动本机网络配置。
+
 可用 `CLAUDE_MAC_CONFIG` 指向另一份私有 JSON。字段缺失或仍是占位符时，启动器先报错，不发起连接。
 
 ## 5. 安装本地启动器
