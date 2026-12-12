@@ -4,6 +4,8 @@
 
 ## [Unreleased]
 
+- 重写项目首页，新增[文档导航](docs/README.md)和[配置模板说明](examples/README.md)。[验证记录](docs/validation.md)补充 v1.0.0 双端升级与深度体检结果。
+
 ## [1.0.0] — 2026-12-12
 
 本版汇总 v0.3.0 标签以来的开发迭代。升级前先读[部署说明](docs/operations.md#升级部署)，尤其要核对 VPS 的路由 Hook 与 Mac 的启动入口。

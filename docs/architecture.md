@@ -1,15 +1,35 @@
 # 链路与边界
 
-## 不变目标
+[项目首页](../README.md) · [部署准备](deploy.md) · [工具如何运行](#工具如何运行) · [组件与安装位置](#组件) · [失败与回退](#失败与回退)
 
-CLI、官方订阅登录和模型请求在 VPS；源码、依赖、构建、测试在 Mac。Mac 终端只负责显示对话、输入任务和选择项目。住宅出口是原部署的网络条件，并不是本项目生成或验证的能力。
+在 Mac 项目目录启动会话后，VPS 运行官方 Claude Code，Mac 负责项目文件、依赖、构建和测试。终端对话由 Mac 发起，项目操作由 VPS 回连 Mac。VPS 使用已有的出站网络访问 Anthropic。
+
+## 架构
+
+```mermaid
+flowchart TB
+    T["Mac 终端 · claude"] -->|"SSH / Mosh"| L["VPS · claude-mac"]
+    C["Mac 仓库 · scripts/cvm"] -.->|"管理 SSH"| L
+    L -->|"校验账号、挂载项目"| CLI["官方 Claude Code"]
+    CLI -->|"HTTPS"| A["Anthropic"]
+    CLI -->|"Bash / Monitor"| H["路由 Hook → mac-run"]
+    CLI -->|"项目 Git / Glob / Grep"| W["mac-git / mac-rg"]
+    CLI -->|"读写文件"| M["SSHFS"]
+    H --> MP["mac-project"]
+    W --> MP
+    MP -->|"SSH 回连"| G["Mac 进程组 · Bash"]
+    M -->|"SFTP"| P["Mac 项目目录"]
+    G --> P
+```
+
+新装通过日常 SSH 直接登录普通账号 `claude`。旧版管理入口会先由 root 分发器切换到这个账号。图中的虚线表示安装和维护，命令执行与文件读写共用 Tailscale 私网。
 
 ## 四条通道
 
 | 通道 | 路径 | 作用 |
 | --- | --- | --- |
 | 对话 | Mac → Mosh 或 SSH → VPS CLI | 按键和终端画面 |
-| 操作 | VPS → SSH/Tailscale → Mac | Bash 命令与 SSHFS 文件操作 |
+| 操作 | VPS → SSH/Tailscale → Mac | 项目命令、Git、搜索和 SSHFS 文件读写 |
 | 模型 | VPS CLI → 官方服务 | 使用 VPS 原有出站网络 |
 | 部署 | Mac 仓库 → 独立管理 SSH → VPS | 安装、升级、回退、体检和卸载 |
 
@@ -18,7 +38,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 一次启动
 
 1. Mac 启动器读取本机私有 JSON，传入当前项目路径和 CLI 参数。
-2. 预检 Tailscale SSH。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
+2. 通过 Tailscale 私网预检 OpenSSH 连接。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
 3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
 4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
 5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
@@ -39,6 +59,38 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - hook 按 shell 词法找出各简单命令的程序（解释器取其脚本，heredoc 正文视为数据）。可识别 `env`、`command`、`timeout` 及它们的组合。无法确定这些包装实际执行的程序，又混有 VPS 专属程序时，拒绝并提示拆分。程序只在 VPS 存在时整条留在 VPS：mac-project、`~/.claude` 下的技能脚本、VPS 家目录或 Claude 临时目录中挂载外的文件。这类程序在 Mac 上必然找不到，路由到 Mac 只会失败。同一条命令若还含项目工具链（包管理、构建、测试或项目脚本）则拒绝并提示拆分，不在 VPS 执行项目工作；其余命令（文本处理、`python3 -c` 等）随之在 VPS 执行。无法解析且含 `mac-project` 的命令会被拒绝，其他解析失败的命令交给 Mac 的 shell 报错。
 
 路由不提供安全隔离。挂载路径的转换只处理传给 Bash 的这一层命令，数据文本中的完整挂载路径也可能被换掉。嵌套脚本请传位置参数或环境变量，避免把绝对路径写进另一层代码字符串。rg 的命中文本保持原样。项目 hooks、MCP、插件、语言服务器仍按它们自己的执行主机运行，不能从“工具全保留”推导为“全部在 Mac 执行”。
+
+## 组件
+
+安装路径以 [`scripts/cvm`](../scripts/cvm) 的文件清单为准。`~claude` 表示 VPS 上普通账号 `claude` 的主目录。仓库中的维护工具直接从 Mac 发起，日常会话无需手动运行这些工具。
+
+### 日常运行的文件
+
+| 源文件 | 安装位置 | 用途 |
+| --- | --- | --- |
+| [Mac 启动器](../scripts/mac/claude) | Mac 的 `~/.local/bin/claude` | 传入项目路径，选择对话通道。`claude-ssh` 和 `claude-mosh` 是同目录的链接 |
+| [claude-mac-root.sh](../scripts/vps/claude-mac-root.sh) | `/root/.local/bin/claude-mac` | 兼容旧版管理入口。root 通过 `runuser` 切换到 `claude` |
+| [claude-mac.py](../scripts/vps/claude-mac.py) | `~claude/.local/bin/claude-mac` | 预检、挂载项目、启动 CLI |
+| [route-bash-hook.py](../scripts/vps/route-bash-hook.py) | `~claude/.claude/hooks/route-bash-to-mac.py` | 判断 Bash 和 Monitor 的命令在哪一端执行 |
+| [mac-run.py](../scripts/vps/mac-run.py) | `~claude/.local/bin/mac-run` | 转换当前工作目录与命令中的挂载路径 |
+| [mac-project.py](../scripts/vps/mac-project.py) | `/usr/local/bin/mac-project` | 通过 SSH 在 Mac 启动进程组，断连时清理子进程 |
+| [mac-git.py](../scripts/vps/mac-git.py) | `~claude/.local/libexec/claude-mac/git` | 在 Mac 执行 CLI 的项目 Git 操作 |
+| [mac-rg.py](../scripts/vps/mac-rg.py) | `~claude/.local/libexec/claude-mac/rg` | 在 Mac 搜索，转换返回路径 |
+| [claude-statusline-zh.py](../scripts/vps/claude-statusline-zh.py) | `~claude/.claude/statusline-zh.py` | 可选的 Python 中文状态栏 |
+
+Mac 启动器由当前用户运行。除了兼容旧入口的 root 分发器，其余 VPS 组件都以普通账号 `claude` 运行。回连后使用已登记的 Mac 账号。
+
+### 从仓库运行的维护工具
+
+这些文件无需单独安装。管理 SSH 使用 root，日常会话与项目测试使用普通账号。
+
+| 源文件 | 职责 |
+| --- | --- |
+| [cvm](../scripts/cvm) | Mac 端命令入口，协调安装、体检、升级、回退和卸载 |
+| [cvm_setup.py](../scripts/cvm_setup.py) | 在 Mac 上引导用户预览、选择偏好、确认安装 |
+| [setup_vps.py](../scripts/setup_vps.py) | 经管理 SSH 在 VPS 检查环境，为普通账号安装 CLI、合并设置 |
+| [cvm_files.py](../scripts/cvm_files.py) | 在两端核对清单、备份原文件、记录安装进度和恢复文件 |
+| [cvm_checks.py](../scripts/cvm_checks.py) | 在 VPS 查询会话和内存，检查回连并执行临时项目测试 |
 
 ## 一致性和权限
 

@@ -1,17 +1,22 @@
 # 使用、验收与回退
 
+[项目首页](../README.md) · [首次验收](#首次验收) · [日常使用](#日常使用) · [维护命令](#维护命令) · [故障处理](#故障处理) · [升级部署](#升级部署) · [完整撤除](#完整撤除桥接部署)
+
 ## 日常使用
 
-| 操作 | 命令 |
-| --- | --- |
-| 在 Mac 项目目录启动 | claude |
-| 继续最近会话 | claude -c |
-| 强制 SSH 对话 | claude-ssh |
-| 正常退出 | /exit |
-| 确认 Bash 执行主机 | 让 Claude 执行 uname -s; pwd |
-| 在 VPS 执行某条 Bash | 命令首行或末行末尾加 #vps |
+在 Mac 终端进入要修改的项目目录。首次使用先在临时项目完成[验收](#首次验收)。下表中的 `claude` 系列命令都从 Mac 发起，`scripts/cvm` 系列命令则在工具仓库根目录运行。
 
-`uname -s` 正常为 Darwin；`uname -s #vps` 为 Linux。macOS 使用 bash 3.2 与 BSD 工具；export 不跨调用持久保存。持续开发服务应以前台进程配合 run_in_background，`command &` 后立即退出会被 Mac 进程守护清理。
+| 操作 | 在哪里输入 | 命令 |
+| --- | --- | --- |
+| 开始会话 | Mac 终端 | `claude` |
+| 继续当前项目最近的会话 | Mac 终端 | `claude -c` |
+| 强制使用 SSH | Mac 终端 | `claude-ssh` |
+| 临时尝试 Mosh | Mac 终端 | `claude-mosh` |
+| 查看命令在哪台机器运行 | 让 Claude 用 Bash 执行 | `uname -s && pwd` |
+| 指定在 VPS 执行 | 让 Claude 用 Bash 执行 | `uname -s #vps` |
+| 正常退出 | Claude 对话框 | `/exit` |
+
+`uname -s` 正常返回 `Darwin`。需要在 VPS 执行时，把 `#vps` 加在命令首行或末行的末尾，例如 `uname -s #vps` 会返回 `Linux`。macOS 使用 bash 3.2 与 BSD 工具；export 不跨调用持久保存。持续开发服务应以前台进程配合 run_in_background，`command &` 后立即退出会被 Mac 进程守护清理。
 
 项目路径带空格、引号或括号时，优先用相对路径，或写成 `cat "$MAC_PROJECT_DIR/README.md"`。需要命令替换、heredoc 或嵌套脚本时，不要把挂载绝对路径直接拼进代码。`mac-project check` 与 `env CI=1 pnpm test` 分成两条调用，后者才能按项目命令路由到 Mac。
 
@@ -205,6 +210,6 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 1. **留好恢复依据并停止会话。** 保存两端安装清单、配置备份、专用 SSH 公钥指纹和原生入口信息。用 `/exit` 退出相关会话，停止这些会话的后台任务。关闭窗口不能证明 Mosh 已退出；按进程用户和命令核对本项目会话，不按进程名批量终止。
 2. **解除挂载。** 在 VPS 核对本项目状态目录下的实际 SSHFS 挂载，以 `claude` 用户逐一执行 `fusermount3 -u '<已核对的具体挂载点>'`。忙挂载先查使用者并正常退出，不强制或懒卸载。尚有挂载时不得删除状态目录。
 3. **撤除用户设置。** 仅撤销本项目的 Bash Hook、中文状态栏和工作流提示，保留其他设置。专门为此部署加入的环境变量、模型偏好按修改前的值逐键恢复；如果 VPS 官方 CLI 仍按本方案使用出口，保留对应的时区和语言配置。系统时区、locale、时钟同步影响整台服务器，不随桥接卸载自动恢复。
-4. **撤回安装文件。** 按 [README 安装位置表](../README.md#组件) 与 manifest 核对脚本和链接。被替换的文件恢复已核实备份，本次新建且指纹未变的文件才移除；有后续修改的先保留处理。Mac 先移除确认属于本项目的 `claude-ssh`、`claude-mosh` 链接，再恢复原 `claude` 入口。使用过 `claude-local` 时核对其原生版本目标，不删除 `~/.local/share/claude` 或 `~/.claude`。新终端用 `type -a claude` 和原生入口的 `--version` 核验。
+4. **撤回安装文件。** 按 [组件与安装位置](architecture.md#组件) 与 manifest 核对脚本和链接。被替换的文件恢复已核实备份，本次新建且指纹未变的文件才移除；有后续修改的先保留处理。Mac 先移除确认属于本项目的 `claude-ssh`、`claude-mosh` 链接，再恢复原 `claude` 入口。使用过 `claude-local` 时核对其原生版本目标，不删除 `~/.local/share/claude` 或 `~/.claude`。新终端用 `type -a claude` 和原生入口的 `--version` 核验。
 5. **撤销专用回连授权。** 确认任务已停止，在 VPS 的 `claude` 用户下执行 `ssh -O exit mac-project` 关闭这条专用复用连接（没有主连接时的报错不代表仍有连接）。在 Mac 的 `authorized_keys` 中按已记录的公钥内容/指纹，仅移除本项目那一行；删除公钥行不会终止已经建立的 SSH 会话，应另行核对本项目连接已结束。再逐项移除专用 `Host mac-project` 块、专用私钥/公钥、known_hosts 文件及登记 JSON。共享密钥或文件只撤销本项目条目，不整份删除。
 6. **撤销 Mac 管理配置并收尾。** 移除专用 launcher JSON 与 SSH Host 块；管理公钥只有在确认本项目独占、且仍有独立可用的 VPS 管理入口时才撤销。关闭对应的专用复用连接，保留共享连接。只撤销本项目添加的 Mosh 端口规则，不关闭 SSH/Tailscale 服务。挂载全部解除后，空挂载目录可以移除；安装备份、清单、会话数据先保留。确认其他 SSH 和项目使用正常，再按自己的保留策略清理备份。
