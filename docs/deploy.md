@@ -13,7 +13,7 @@
 
 每套部署配对一台 Mac 和一台 VPS。用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
-v0.4.0 要求官方 Claude Code 2.1.295 或更新版本，以支持 Bash Hook 的 [`onFailure` 故障阻断](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)。已有部署先按[升级步骤](operations.md#升级部署)检查回连登记、Hook 和旧挂载，避免新旧脚本混用。
+从 v0.4.0 起要求官方 Claude Code 2.1.295 或更新版本，以支持 Bash Hook 的 [`onFailure` 故障阻断](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)。已有部署先按[升级步骤](operations.md#升级部署)检查回连登记、Hook 和旧挂载，避免新旧脚本混用。
 
 ## 安装与验收
 
@@ -25,6 +25,42 @@ cd claude-vps-mac
 ```
 
 下文的 `scripts/cvm` 命令都在这个仓库目录运行。配置模板中的 `__...__` 换成自己的值；填写后的配置、SSH 私钥和登录凭据留在各自的机器上。
+
+### 向导开始前
+
+新装有两种走法。用向导时先完成下面三项，**不必提前安装 CLI、手填两份连接 JSON 或安装桥接脚本**。需要自己控制每一步时可直接看[分步安装](#分步安装)。
+
+1. **准备 Mac。** 开启[远程登录](setup-mac.md#1-私网与远程登录)，确认登录环境能找到 Git 和 rg。若 `~/.local/bin/claude` 已是本机 CLI，先按[共存步骤](setup-mac.md#与本机原生-cli-共存)保存原入口。若出现 `unmanaged`，向导会停止。可按分步安装流程保留本机入口，在完成私有 `launcher.json` 配置后单独核对接管。
+2. **准备 VPS。** 按 [VPS 第 1 节](setup-vps.md#1-系统与网络前提)补齐依赖和 Tailscale，按 Anthropic 实际出口设置系统时区、UTF-8 语言和时钟同步。按[第 2 节](setup-vps.md#2-普通账号与官方订阅登录)准备 `claude` 账号，确认该用户的实际出口路径，暂不安装或登录 CLI。代理仅在交互 shell 生效时，先按分步流程确认安装和日常运行使用的出口。
+3. **准备密钥和 SSH。** 配好 [Mac → VPS 管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口)并用[私网地址验证非交互认证](setup-mac.md#4-准备启动器配置)。按 [VPS 第 4 节](setup-vps.md#4-vps-到-mac-的-ssh)生成或复用专用回连密钥，完成[授权公钥](setup-mac.md#2-授权-vps-公钥)、`mac-project` 别名、固定主机公钥和 SSH 文件权限。先不用执行依赖登记文件和桥接脚本的命令。向导只支持通过 Tailscale IPv4 直接管理 VPS，既不生成私钥，也不替你信任主机或修改 SSH、系统语言、网络和防火墙。
+
+### 使用向导
+
+在 Mac 日常账号的终端、仓库根目录运行。先看预览，确认准备完成后再运行第二条。
+
+```bash
+scripts/cvm setup --dry-run
+scripts/cvm setup
+```
+
+| 步骤 | 做什么 |
+| --- | --- |
+| 1. Mac | 检查登录环境、路由接口，读取已有 `launcher.json`。首次使用提示输入管理别名、VPS 私网地址和已核对的 HostKeyAlias。 |
+| 2. VPS | 检查 Debian 12、架构、工具、内存、磁盘余量、服务、TUN/FUSE、时钟同步、系统时区和 locale，验证普通账号能使用 UTF-8。正式安装要求输入根据实际出口核实的时区和 locale，与系统逐项比对。 |
+| 3. 回连 | 从管理 SSH 来源地址和当前 Mac 账号推导登记值，核对 `ssh -G mac-project`，再实际回连检查 Darwin、用户名、主目录和 Git/rg。已有登记必须匹配。 |
+| 4. 安装预览 | 显示是否需要安装官方 CLI 和两端文件清单。出现 `modified` 或 `unmanaged` 就停止，向导不使用 `--adopt`。 |
+| 5. 偏好与执行 | 选偏好，核对设置冲突和磁盘余量。正式执行前退出相关会话，输入 `setup` 才会写入。正式安装要求 `scripts/` 和 `examples/` 没有未提交的改动。 |
+| 6. 登录和验收 | 使用 [`claude auth status`](https://code.claude.com/docs/en/cli-reference) 的退出状态检查登录。需要登录时，另开 VPS 终端切到 `claude` 账号，由本人完成[官方登录](setup-vps.md#安装和登录)，退出后回到向导复查。通过后运行 `doctor`，再按[首次验收](operations.md#首次验收)验证实际项目工具。 |
+
+**预览会联网检查双向 SSH**，不写部署文件，不下载或调用 CLI，不运行 `doctor`，也不检查真实出口归属。非交互预览要求已有 `launcher.json`，按默认选项检查。预览不会保存选择。VPS 显示的是扣除内核保留量后的可见内存。低于 4096 MiB 且需要新装 CLI 时，须另行确认标称规格至少 4 GB。剩余磁盘空间会列出供人工核对。FUSE 设备权限通过后仍需实际挂载验证。
+
+**偏好范围**　Git 和搜索路由随桥接启用。新建启动器时，两端装有 Mosh 才会询问是否优先使用它，未配齐时新配置默认使用 SSH。中文状态栏和关闭可选遥测默认选中。示例的 `272000` 压缩窗口、`1h` 缓存、`bypassPermissions` 默认不选，不改模型、全局规则和已有未选偏好。用户级权限放宽会影响该账号的其他项目，且 Bash 路由 Hook 独立放行发往 Mac 的命令。[权限和遥测说明](setup-vps.md#5-cli-设置与全局规则)
+
+**确认后的顺序**　若缺少 `~/.local/bin/claude`，先为 VPS 普通账号写入时区、语言和已选环境变量，再以该账号运行[官方安装脚本](https://code.claude.com/docs/en/setup)。已有 CLI 只核对版本，不重装。然后安装 VPS 桥接脚本、合并 Bash Hook 与所选偏好、补建缺失的回连登记与 Mac 启动器配置，最后安装 Mac 启动器。已存在的连接 JSON 保留原样。设置仅补缺失的键，包括旧路由 Hook 缺少的 `onFailure`。发现值冲突、重复键或预览后设置变化时停止。
+
+安装按阶段进行，失败时前面已完成的步骤会保留。先看输出、安装清单和[备份](operations.md#定点回退)，排除问题后重新预览。只有登录尚未完成时，可在登录后自行核对 `claude auth status`，再从 Mac 运行 `scripts/cvm doctor`。体检会实际挂载仓库并可能回收空闲挂载，不发送模型对话。
+
+### 分步安装
 
 1. **先准备 VPS 环境，再安装官方 CLI。** 补齐依赖并加入 Tailscale，核实实际公网出口 IP 及地区，配置匹配的系统时区、语言和时钟同步。切换到普通用户 `claude`，核对安装 shell 的环境，并在用户 settings 中固定同一组时区和语言；通过后才安装并登录官方 CLI。Mac 开启远程登录，确认非交互环境能找到工具、能读写项目。Mosh 可稍后配置。[VPS 准备](setup-vps.md#1-系统与网络前提) · [CLI 准备与安装](setup-vps.md#2-普通账号与官方订阅登录) · [Mac 准备](setup-mac.md#1-私网与远程登录) · [连接要求](setup-vps.md#6-本项目所需的端口)
 2. **准备 Mac 到 VPS 的入口。** 按 [管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口) 配置 SSH 别名与已核对的主机密钥，再填写 [启动器配置](setup-mac.md#4-准备启动器配置)。用相同 Tailscale 地址和主机密钥别名验证非交互 SSH。使用原密码时，先建立可复用的已认证连接。
@@ -41,7 +77,7 @@ cd claude-vps-mac
 5. **合并 CLI 配置。** 按 [CLI 设置](setup-vps.md#5-cli-设置与全局规则) 注册 Bash 路由 Hook，确认同一条命令上有 `"onFailure": "block"`，再用 VPS 普通用户运行 `~/.local/bin/claude-mac --check-routing`。保留第 1 步固定的时区和语言。可按需合并 `examples/claude-preferences.json` 的模型、压缩窗口、缓存和隐私偏好，也可 [启用中文状态栏](setup-vps.md#7-可选中文状态栏)。已有的用户配置按键保留。
 6. **在临时项目完成验收。** 按 [首次验收](operations.md#首次验收) 核对实际终端入口、Mac 回连读写和 `cvm doctor`。先用 `claude-ssh` 验证挂载、实际运行环境和真实工具调用；配置 Mosh 后，再用 `claude` 复验。`doctor` 不检查出口地理位置、时区或语言，不能代替这些人工验收。
 
-`cvm` 管理桥接脚本、启动器、链接和安装记录。官方 CLI 的安装与登录、SSH 授权、连接放行和用户设置由上面的步骤完成。已有部署先核对现状，保留原文件；替换时按安装清单与备份逐项回退。
+分步流程中的 `cvm install` 管理桥接脚本、启动器、链接和安装记录。官方 CLI 的安装与登录、SSH 授权、连接放行和用户设置由上面的步骤完成。已有部署先核对现状，保留原文件；替换时按安装清单与备份逐项回退。
 
 ## 后续维护
 

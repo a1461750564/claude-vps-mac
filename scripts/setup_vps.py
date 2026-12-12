@@ -1,0 +1,269 @@
+"""VPS half of cvm setup. Run in memory over management SSH; never return user settings."""
+import copy
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import platform
+import pwd
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+HOME = Path('/home/claude')
+SETTINGS = HOME / '.claude/settings.json'
+REGISTRATION = HOME / 'claude-vps-mac/mac-connection.json'
+CLI = HOME / '.local/bin/claude'
+
+
+def require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def as_claude(address):
+    require(os.geteuid() == 0, '需要已认证的 root 管理 SSH，见 docs/setup-mac.md 第 3、4 节。')
+    peer = os.environ.get('SSH_CONNECTION', '').split()
+    require(len(peer) == 4 and peer[2] == address and
+            ipaddress.IPv4Address(peer[0]) in ipaddress.ip_network('100.64.0.0/10'),
+            '需要 Mac 直接通过 Tailscale 连接 VPS，请核对管理 SSH 入口和复用连接。')
+    try:
+        account = pwd.getpwnam('claude')
+    except KeyError:
+        raise ValueError('请先按 docs/setup-vps.md 第 2 节创建普通账号 claude。') from None
+    require(account.pw_uid != 0 and account.pw_dir == str(HOME), 'claude 必须为普通账号，主目录为 /home/claude。')
+    os.initgroups(account.pw_name, account.pw_gid)
+    os.setgid(account.pw_gid)
+    os.setuid(account.pw_uid)
+    os.chdir(HOME)
+    for key in ('CLAUDE_CONFIG_DIR', 'SSH_AUTH_SOCK', 'SUDO_USER', 'SUDO_UID', 'SUDO_GID'):
+        os.environ.pop(key, None)
+    os.environ.update(HOME=str(HOME), USER='claude', LOGNAME='claude',
+                      PATH=str(HOME / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin')
+    return peer[0]
+
+
+def environment(clock, defaults):
+    zone = clock.get('Timezone', '')
+    require(clock.get('NTPSynchronized') == 'yes', 'VPS 时钟尚未同步，请检查 timedatectl。')
+    require(zone and (Path('/usr/share/zoneinfo') / zone).is_file(), '无法核对 VPS 时区。')
+    lang = defaults.get('LANG', '')
+    require(re.fullmatch(r'[a-z]{2,3}_[A-Z]{2}\.UTF-8', lang), '请按出口地区配置系统 LANG，例如 en_US.UTF-8。')
+    language = lang.split('.')[0] + ':' + lang.split('_')[0]
+    for key, value in defaults.items():
+        if key.startswith('LC_') and value and value != lang:
+            raise ValueError('系统 %s 与 LANG 冲突。' % key)
+    require(defaults.get('LANGUAGE', language) == language, '系统 LANGUAGE 应与 LANG 一致，预期 ' + language)
+    return {'TZ': zone, 'LANG': lang, 'LC_ALL': lang, 'LANGUAGE': language}
+
+
+def system_check():
+    require(sys.version_info >= (3, 10), '需要 Debian 12 的系统 Python 3。')
+    distro = platform.freedesktop_os_release()
+    require((distro.get('ID'), distro.get('VERSION_ID')) == ('debian', '12') and
+            platform.machine() in ('x86_64', 'aarch64'), '当前支持 Debian 12 x86_64 或 ARM64。')
+    tools = ['ssh', 'git', 'rg', 'sshfs', 'fusermount3', 'ss', 'timedatectl', 'locale']
+    installed = os.path.lexists(CLI)
+    if not installed:
+        tools += ['curl', 'bash']
+    missing = [name for name in tools if not os.access('/usr/bin/' + name, os.X_OK)]
+    require(not missing, '请按 docs/setup-vps.md 第 1 节补齐 ' + ', '.join(missing))
+    require(Path('/dev/net/tun').is_char_device(), '缺少 /dev/net/tun。')
+    require(Path('/dev/fuse').is_char_device() and os.access('/dev/fuse', os.R_OK | os.W_OK),
+            '请确认 claude 用户有权使用 /dev/fuse。')
+    for name in ('ssh', 'tailscaled'):
+        require(subprocess.run(['/usr/bin/systemctl', 'is-active', '--quiet', name], timeout=6).returncode == 0,
+                name + ' 服务未运行。')
+    clock = subprocess.check_output(['/usr/bin/timedatectl', 'show', '-p', 'Timezone', '-p', 'NTPSynchronized'],
+                                    timeout=6, text=True)
+    defaults = shlex.split(Path('/etc/default/locale').read_text(), comments=True)
+    env = environment(dict(line.split('=', 1) for line in clock.splitlines()),
+                      dict(pair.split('=', 1) for pair in defaults if '=' in pair))
+    os.environ.update(env)
+    locale = subprocess.run(['/usr/bin/locale', 'charmap'], text=True, capture_output=True, timeout=5)
+    require(not locale.returncode and not locale.stderr and locale.stdout.strip() == 'UTF-8',
+            'claude 用户无法使用所选 UTF-8 locale，请检查 locale-gen。')
+    memory = int(next(line for line in Path('/proc/meminfo').read_text().splitlines()
+                      if line.startswith('MemTotal:')).split()[1]) // 1024
+    if installed:
+        require(CLI.is_file() and os.access(CLI, os.X_OK), '已有 CLI 入口不可执行，请先核对，未替换。')
+    return {'env': env, 'installed': installed, 'mosh': bool(shutil.which('mosh-server')),
+            'memory': memory, 'arch': platform.machine(),
+            'free': [shutil.disk_usage(path).free // 1048576 for path in ('/', HOME)]}
+
+
+def read_file(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid(), '请核对文件类型与属主 ' + str(path))
+    return path.read_bytes()
+
+
+def unique_keys(pairs):
+    result = dict(pairs)
+    require(len(result) == len(pairs), 'JSON 含重复键，请先核对，未自动合并。')
+    return result
+
+
+def save(path, original, value):
+    """Create without clobbering, or back up the exact bytes before atomic replacement."""
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        handle.write((json.dumps(value, ensure_ascii=False, indent=2) + '\n').encode())
+    try:
+        if original is None:
+            os.link(temporary, path)
+        else:
+            with tempfile.NamedTemporaryFile(prefix=path.name + '.cvm-backup-', dir=path.parent,
+                                             delete=False) as backup:
+                backup.write(original)
+            require(read_file(path) == original, '设置已变化，停止替换，请重新预检。')
+            os.replace(temporary, path)
+            return backup.name
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def verify_peer(source, proposed):
+    existing = read_file(REGISTRATION)
+    if existing is not None:
+        actual = json.loads(existing, object_pairs_hook=unique_keys)
+        require(isinstance(actual, dict) and all(actual.get(k) == v for k, v in proposed.items()),
+                '已有 mac-connection.json 与本次 Mac 不符，未替换。')
+    # Run the repository's check with a proposed registration before writing it to disk.
+    check = "__name__ = 'mac_project'\n" + source + '\nmain(json.load(sys.stdin))'
+    result = subprocess.run(['/usr/bin/python3', '-I', '-c', check, 'check'], input=json.dumps(proposed),
+                            text=True, capture_output=True, timeout=30)
+    require(not result.returncode, '回连失败，请按 docs/setup-vps.md 第 4 节核对 mac-project。' +
+            result.stderr.strip())
+    fields = dict(line.split(': ', 1) for line in result.stdout.splitlines() if ': ' in line)
+    require(fields.get('system') == 'Darwin' and fields.get('user') == proposed['user'] and
+            fields.get('home') == proposed['home'] and fields.get('git') and fields.get('rg'),
+            '请核对 Mac 远程登录账号、主目录和 Git/rg 的 PATH。')
+    return existing is None
+
+
+def merged_settings(current, env, choices, group):
+    require(isinstance(current, dict), 'settings.json 顶层必须是对象。')
+    result = copy.deepcopy(current)
+    require(not (result.get('disableAllHooks') or result.get('allowManagedHooksOnly')), '用户设置限制了 Hook。')
+    values = result.setdefault('env', {})
+    require(isinstance(values, dict), 'env 格式错误。')
+    require(isinstance(result.get('permissions', {}), dict), 'permissions 格式错误。')
+    for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
+        require(str(values.get(name, '')).lower() not in ('1', 'true', 'on', 'yes'), name + ' 会禁用 Hook。')
+    for section, items in [('env', env), ('env', choices['env']), ('permissions', choices.get('permissions', {}))]:
+        if items:
+            target = result.setdefault(section, {})
+            require(isinstance(target, dict), section + ' 格式错误。')
+            for key, value in items.items():
+                require(target.setdefault(key, value) == value, section + '.' + key + ' 已有不同值，请先核对。')
+    if 'statusLine' in choices:
+        require(result.setdefault('statusLine', choices['statusLine']) == choices['statusLine'],
+                '已有不同的 statusLine，请取消该选项或先手动合并。')
+    hooks = result.setdefault('hooks', {})
+    require(isinstance(hooks, dict), 'hooks 格式错误。')
+    groups = hooks.setdefault('PreToolUse', [])
+    require(isinstance(groups, list), 'PreToolUse 应为数组。')
+    command = group['hooks'][0]['command']
+    found = False
+    for entry in groups:
+        require(isinstance(entry, dict) and isinstance(entry.get('hooks'), list), 'PreToolUse 格式错误。')
+        for hook in entry['hooks']:
+            require(isinstance(hook, dict), 'PreToolUse Hook 格式错误。')
+            if hook.get('command') != command:
+                continue
+            require(not found and entry.get('matcher') == 'Bash' and hook.get('type') == 'command'
+                    and not hook.get('async') and not hook.get('asyncRewake') and 'if' not in hook
+                    and 'args' not in hook and hook.setdefault('onFailure', 'block') == 'block'
+                    and type(hook.get('timeout', 10)) in (int, float) and 0 < hook.get('timeout', 10) < float('inf'),
+                    '已有 Bash 路由 Hook 重复或配置冲突，请按 docs/setup-vps.md 第 5 节核对。')
+            found = True
+    if not found:
+        groups.append(group)
+    return result
+
+
+def version():
+    result = subprocess.run([str(CLI), '--version'], text=True, capture_output=True, timeout=10)
+    match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', result.stdout.strip())
+    require(not result.returncode and match and tuple(map(int, match.groups())) >= (2, 1, 295),
+            '请以 claude 账号核对官方 CLI，要求 2.1.295 或更新版本。')
+    return match[0]
+
+
+def install_cli():
+    installer = subprocess.run(['/usr/bin/curl', '-fsSL', 'https://claude.ai/install.sh'],
+                               capture_output=True, timeout=25)
+    require(not installer.returncode and installer.stdout, '官方安装脚本下载失败，请检查 VPS 出口。')
+    require(not os.path.lexists(CLI), '安装过程中出现新的 CLI 入口，停止安装，请重新核对。')
+    result = subprocess.run(['/bin/bash'], input=installer.stdout, capture_output=True, timeout=150)
+    require(not result.returncode, '官方安装失败，请按 docs/setup-vps.md 第 2 节手动核查。')
+
+
+def fingerprint(raw):
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def settings_step(action, request, facts):
+    original = read_file(SETTINGS)
+    current = {} if original is None else json.loads(original, object_pairs_hook=unique_keys)
+    env = facts['env']
+    updated = merged_settings(current, env, request['choices'], request['group'])
+    if action in ('plan', 'prepare'):
+        require(facts['installed'] == request['installed'], 'CLI 安装状态已变化，请重新预检。')
+    if action == 'plan':
+        return {'digest': fingerprint(original), 'changed': current != updated,
+                'bypass': updated.get('permissions', {}).get('defaultMode') == 'bypassPermissions'}
+    require(fingerprint(original) == request['digest'], '预检后 settings.json 已变化，请重新预检。')
+    if action == 'prepare':
+        backup = None
+        if not facts['installed']:
+            initial = dict(current, env=updated['env'])
+            if current != initial:
+                backup = save(SETTINGS, original, initial)
+                original = read_file(SETTINGS)
+            install_cli()
+        return {'digest': fingerprint(original), 'version': version(), 'backup': backup}
+    require(action == 'configure' and facts['installed'], '请确认安装步骤和 CLI 入口。')
+    version()
+    backup = save(SETTINGS, original, updated) if current != updated else None
+    if request['new_peer']:
+        save(REGISTRATION, None, request['peer'])
+    return {'backup': backup}
+
+
+def remote(request):
+    source_ip = as_claude(request['address'])
+    action = request['action']
+    facts = system_check()
+    if action == 'inspect':
+        return dict(facts, source_ip=source_ip)
+    require(facts['env'] == request['env'] and source_ip == request['peer']['tailscale_ip'],
+            'VPS 环境或 Mac 来源已变化，请重新核对出口和连接。')
+    if action == 'auth':
+        status = subprocess.run([str(CLI), 'auth', 'status'], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, timeout=15)
+        return {'logged_in': status.returncode == 0}
+    if action in ('peer', 'prepare', 'configure'):
+        new_peer = verify_peer(request['bridge'], request['peer'])
+        if action == 'peer':
+            return {'new_peer': new_peer}
+        require(new_peer == request['new_peer'], '回连登记已变化，请重新预检。')
+    return settings_step(action, request, facts)
+
+
+if __name__ == '__main__':
+    try:
+        print(json.dumps(remote(json.load(sys.stdin))))
+    except (OSError, ValueError, subprocess.SubprocessError) as error:
+        sys.exit(str(error) if not isinstance(error, subprocess.SubprocessError) else
+                 'VPS 子命令失败或超时，请核对当前步骤。')

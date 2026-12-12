@@ -1,6 +1,7 @@
 #!/usr/bin/python3
 """Install this repository's scripts and check the deployment. Run on the Mac, in the repository.
 
+  scripts/cvm setup [--dry-run]
   scripts/cvm install vps|mac [--dry-run] [--adopt]
   scripts/cvm doctor
 
@@ -325,7 +326,9 @@ def payload(target, dry_run, adopt):
 
 
 def remote_command(action):
-    """Run this file's own code on the VPS: it has no copy of the repository."""
+    """Send repository code over the pinned SSH channel. No checkout is needed on the VPS."""
+    if action == 'setup':
+        return '/usr/bin/python3 -I -c ' + shlex.quote((ROOT / 'scripts/setup_vps.py').read_text())
     return '/usr/bin/python3 -c ' + shlex.quote((ROOT / 'scripts/cvm').read_text()) + ' ' + action
 
 
@@ -335,16 +338,21 @@ def vps(config, action, data, capture):
                            '-o', 'HostName=' + address, '-o', 'HostKeyAlias=' + host_key,
                            '-o', 'StrictHostKeyChecking=yes', alias,
                            remote_command(action)],
-                          input=json.dumps(data), capture_output=capture, text=True, timeout=120)
+                          input=json.dumps(data), capture_output=capture, text=True,
+                          timeout=240 if action == 'setup' and data['action'] == 'prepare' else 120)
 
 
-def install(target, dry_run, adopt):
-    config = launcher_config()  # The Mac launcher cannot run without it; the VPS entry uses it.
-    sources = ['scripts/cvm'] + [source for source, *_ in (VPS_FILES if target == 'vps' else MAC_FILES)]
+def require_clean(sources):
     dirty = subprocess.run(['git', '-C', str(ROOT), 'status', '--porcelain', '--', *sources],
-                           capture_output=True, text=True).stdout.strip()
-    if dirty and not dry_run:
+                           capture_output=True, text=True, check=True).stdout.strip()
+    if dirty:
         raise SystemExit('以下文件有未提交的修改；先提交，线上才能对应到具体提交：\n' + dirty)
+
+
+def install(target, dry_run, adopt, config=None):
+    config = config or launcher_config()
+    if not dry_run:
+        require_clean(['scripts/cvm'] + [source for source, *_ in (VPS_FILES if target == 'vps' else MAC_FILES)])
     data = payload(target, dry_run, adopt)
     if target == 'mac':
         return apply(data)
@@ -412,6 +420,11 @@ def doctor():
 
 
 def main(argv):
+    if argv[:1] == ['setup'] and ROOT is not None:
+        import runpy
+        sys.dont_write_bytecode = True
+        setup = runpy.run_path(str(ROOT / 'scripts/cvm_setup.py'))['setup']
+        return setup(argv[1:], ROOT, launcher_module, vps, install, require_clean, doctor)
     if argv[:1] == ['apply']:
         return apply(json.load(sys.stdin))
     if argv[:1] == ['probe']:

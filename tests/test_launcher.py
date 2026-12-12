@@ -54,11 +54,14 @@ class LoadConfig(unittest.TestCase):
 
     def test_valid_configuration(self):
         self.assertEqual(self.load_with(CONFIG), ('CLAUDE-VPS', '100.70.1.2', 'vps.example.net'))
+        self.assertTrue(launcher.load_config(CONFIG, include_mosh=True)[3])
+        self.assertFalse(launcher.load_config(dict(CONFIG, mosh=False), include_mosh=True)[3])
 
     def test_invalid_configurations_stop_before_connecting(self):
         bad = [dict(CONFIG, tailscale_host='__VPS_TAILSCALE_IPV4__'), dict(CONFIG, tailscale_host='8.8.8.8'),
                dict(CONFIG, ssh_alias='bad alias'), dict(CONFIG, ssh_alias='-oProxyCommand=x'),
-               dict(CONFIG, host_key_alias='a b'), {'ssh_alias': 'x'}, 'not json']
+               dict(CONFIG, host_key_alias='a b'), dict(CONFIG, host_key_alias='__VPS_PUBLIC_HOSTNAME_OR_IP__'),
+               dict(CONFIG, mosh='false'), {'ssh_alias': 'x'}, 'not json']
         for data in bad:
             with self.subTest(data=data), self.assertRaises(SystemExit):
                 self.load_with(data)
@@ -95,12 +98,13 @@ class Diagnosis(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
-    def launch(self, args, tty=True, probe=(0, '1\n'), mosh='/opt/homebrew/bin/mosh', name='claude', error=''):
+    def launch(self, args, tty=True, probe=(0, '1\n'), mosh='/opt/homebrew/bin/mosh', name='claude', error='',
+               prefer_mosh=True):
         ready = subprocess.CompletedProcess([], probe[0], stdout=probe[1], stderr=error)
         with mock.patch('sys.platform', 'darwin'), mock.patch('sys.argv', ['/x/' + name, *args]), \
                 mock.patch('sys.stdin', Tty(tty)), mock.patch('sys.stdout', Tty(tty)), \
                 mock.patch('sys.stderr'), mock.patch.object(launcher, 'load_config',
-                                                           return_value=('CLAUDE-VPS', '100.70.1.2', 'vps')), \
+                                                           return_value=('CLAUDE-VPS', '100.70.1.2', 'vps', prefer_mosh)), \
                 mock.patch('shutil.which', return_value=mosh), mock.patch('os.getcwd', return_value=CWD), \
                 mock.patch.object(launcher, 'route_status', return_value=('WARN', 'en1')) as route, \
                 mock.patch('subprocess.run', return_value=ready) as run, \
@@ -119,6 +123,14 @@ class Main(unittest.TestCase):
 
     def remote(self, *args):
         return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--', *args]
+
+    def test_mosh_can_be_disabled_without_losing_the_explicit_entry(self):
+        _, ssh, mosh = self.launch([], prefer_mosh=False)
+        ssh.assert_called_once()
+        mosh.assert_not_called()
+        _, ssh, mosh = self.launch([], prefer_mosh=False, name='claude-mosh')
+        ssh.assert_not_called()
+        mosh.assert_called_once()
 
     def test_interactive_session_starts_mosh_on_the_tailnet(self):
         run, execv, execve = self.launch(['-c'])

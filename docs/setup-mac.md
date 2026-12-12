@@ -36,7 +36,7 @@ restrict 禁止转发和 PTY，但仍允许普通命令和 SFTP。来源地址�
 
 沿用现有已验证的管理入口。根据 `examples/mac-ssh.config` 合并 `~/.ssh/config`，填写固定公网主机名/IP、SSH端口及认证方式。
 
-若使用服务商原密码，去掉模板的 `IdentityFile`，设置 `PubkeyAuthentication no` 和 `PreferredAuthentications password`；保留 `ControlMaster auto`、`ControlPersist` 和 `ControlPath`。交互运行 `claude` 时，OpenSSH会提示密码并建立复用连接，密码不写入启动器配置。非交互入口、`cvm install vps` 和 `cvm doctor`不主动询问密码，需要先通过同一别名、Tailscale地址和HostKeyAlias建立已认证连接。VPS自动回连Mac仍使用前文登记的专用公钥，与管理登录分开。
+若使用服务商原密码，去掉模板的 `IdentityFile`，设置 `PubkeyAuthentication no` 和 `PreferredAuthentications password`；保留 `ControlMaster auto`、`ControlPersist` 和 `ControlPath`。交互运行 `claude` 时，OpenSSH会提示密码并建立复用连接，密码不写入启动器配置。非交互入口、`cvm setup`、`cvm install vps` 和 `cvm doctor` 不主动询问密码，需要先通过同一别名、Tailscale地址和HostKeyAlias建立已认证连接。VPS自动回连Mac仍使用前文登记的专用公钥，与管理登录分开。
 
 若使用管理密钥，沿用已有密钥；新环境才生成独立密钥并通过供应商控制台等可信路径安装公钥。
 
@@ -50,7 +50,9 @@ __VPS_PUBLIC_HOSTNAME_OR_IP__ ssh-ed25519 __VERIFIED_VPS_PUBLIC_HOST_KEY__
 
 ## 4. 准备启动器配置
 
-首次配置时，在本仓库目录中执行。已有 `launcher.json` 时先核对并按键更新，不整份覆盖。
+首次使用[部署向导](deploy.md#使用向导)可跳过手动建文件，仍需用下方 SSH 命令验证管理入口。向导仅在文件缺失且确认安装时创建它。
+
+手动配置时，在本仓库目录中执行。已有 `launcher.json` 时先核对并按键更新，不整份覆盖。
 
 ```bash
 mkdir -p ~/.config/claude-mac ~/.local/bin
@@ -66,6 +68,7 @@ chmod 600 ~/.config/claude-mac/launcher.json
 | ssh_alias | 对应 ~/.ssh/config 的管理别名，默认 CLAUDE-VPS |
 | tailscale_host | VPS 的 Tailscale IPv4，不是公网 IP |
 | host_key_alias | 与已验证 VPS 主机密钥条目一致的主机名/IP |
+| mosh（可选） | 布尔值。设为 `false` 时 `claude` 交互会话也走 SSH，未填时保留原来的 Mosh 优先行为 |
 
 在 Mac 终端用与 `cvm` 相同的连接参数验证。下列地址、主机密钥别名和 SSH 别名按实际配置替换：
 
@@ -124,7 +127,7 @@ scripts/cvm install mac --adopt
 
 Mosh 本身也要求两端有可用的 UTF-8 locale。若在 CLI 启动前就提示 locale 不可用，先核对两端 `locale` 和 `locale -a`；可只给这一次启动指定两端均支持的 locale，例如 `LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 LANGUAGE=en_US:en claude`，不用改变整台 Mac 的语言。CLI 启动后仍须按 VPS 用户设置与实际出口检查环境。[Mosh locale 说明](https://mosh.org/#faq)
 
-交互终端默认用 Mosh；`claude-ssh` 强制 SSH。非终端、help/version/print 和子命令走 SSH。Mosh 端口占满时回退 SSH；UDP 建立阶段失败时需手动选择 claude-ssh，不自动启动第二个会话。
+交互终端按 `launcher.json` 的 `mosh` 选项决定是否优先使用 Mosh。`claude-ssh` 强制 SSH，`claude-mosh` 可临时尝试 Mosh。非终端、help/version/print 和子命令走 SSH。Mosh 端口占满时回退 SSH；UDP 建立阶段失败时需手动选择 claude-ssh，不自动启动第二个会话。
 
 ## 7. 首次使用
 

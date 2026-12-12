@@ -13,10 +13,11 @@ STATE = pathlib.Path.home() / 'claude-vps-mac/mac-connection.json'
 SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
 
 
-def registration():
+def registration(data=None):
     """Validate the alias used by both the command bridge and SSHFS before connecting."""
     try:
-        data = json.loads(STATE.read_text())
+        if data is None:
+            data = json.loads(STATE.read_text())
         user, home, address = data['user'], data['home'], data['tailscale_ip']
         if not (data['transport'] == 'tailscale' and isinstance(user, str) and user
                 and isinstance(home, str) and home.startswith('/') and isinstance(address, str)
@@ -80,7 +81,7 @@ else:
     print('user:', account.pw_name)
     print('system:', os.uname().sysname)
     print('home:', account.pw_dir)
-    for tool in ('git', 'node', 'python3'):
+    for tool in ('git', 'rg', 'node', 'python3'):
         print(tool + ':', shutil.which(tool) or '')
 '''
 
@@ -142,7 +143,7 @@ finish(code if code >= 0 else 128 - code)
 '''
 
 
-def main():
+def main(proposed=None):
     action = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]
     if not (action == 'check' and len(args) <= 1 or action == 'exec' and len(args) == 2):
@@ -151,7 +152,7 @@ def main():
         project = args[0]
         if not project.startswith('/') or '\x00' in project or '\n' in project:
             raise SystemExit('Give the full absolute Mac project path; ~ is not expanded here.')
-    user, home, identity = registration()
+    user, home, identity = registration(proposed)
     if action == 'check' and args:
         args.append(identity)
     program = VERIFY + (CHECK if action == 'check' else GUARD)

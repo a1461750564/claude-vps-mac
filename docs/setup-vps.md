@@ -2,6 +2,8 @@
 
 从 [部署顺序](deploy.md) 开始，本页提供 VPS 侧操作细节。适用 Debian 12、固定账号 `claude` 和 `/home/claude`。先固定服务器主机密钥并验证管理 SSH 登录。可以使用原密码或已有管理密钥；已有 Claude Code 和订阅登录时可复用。
 
+使用[部署向导](deploy.md#使用向导)时，先做第 1 节、第 2 节的账号和出口准备、第 4 节的 SSH 授权。CLI 安装、桥接脚本、回连登记、Hook 和所选偏好交给向导，账号登录由本人完成。手动安装按下文逐项进行。
+
 ## 1. 系统与网络前提
 
 需要可用的 root SSH 入口、TUN 设备、FUSE 和 Claude Code 所需的出站连接。`cvm` 和远端分发器不会从普通 SSH 用户自动提权。加入与 Mac 相同的 tailnet，记录两端 Tailscale IPv4。安装参照 [Tailscale Linux 文档](https://tailscale.com/docs/install/linux)。
@@ -122,7 +124,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 ~/.local/bin/claude
 ```
 
-按 CLI 提示完成官方登录；用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，v0.4.0 的桥接要求至少 2.1.295。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
+按 CLI 提示完成官方登录；用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，从 v0.4.0 起桥接要求至少 2.1.295。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
 
 **已有环境**：复用 claude 用户及其原生 CLI、订阅登录。不要执行 useradd，不调用 logout，不把凭据复制到 Mac 或仓库。不使用原部署的 root→普通用户迁移脚本作为新安装器；需要迁移时另行核对会话、路径和凭据归属。
 
@@ -185,7 +187,14 @@ cat ~/.ssh/claude_mac_ed25519.pub
    claude-mac-project ssh-ed25519 __VERIFIED_MAC_PUBLIC_HOST_KEY__
    ```
 
-3. 全新部署先在当前 `claude` 用户 shell 创建登记目录，再依据 `examples/mac-connection.json` 创建其中的 JSON；模板从 Mac 仓库读取，不假设 VPS 已克隆仓库。已有状态目录先按 [状态目录升级步骤](operations.md#已有部署的状态目录) 核对，不覆盖已有登记。
+3. **向导安装** 到这里先设置 SSH 文件权限，运行 `ssh -G mac-project` 核对目标，然后返回 Mac 运行向导。它会验证实际回连，并在确认后为首次部署创建登记文件。以下手动登记和安装后的检查可跳过。
+
+   ```bash
+   chmod 600 ~/.ssh/config ~/.ssh/claude_mac_known_hosts ~/.ssh/claude_mac_ed25519
+   ssh -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
+   ```
+
+   **手动安装** 全新部署先在当前 `claude` 用户 shell 创建登记目录，再依据 `examples/mac-connection.json` 创建其中的 JSON；模板从 Mac 仓库读取，不假设 VPS 已克隆仓库。已有状态目录先按 [状态目录升级步骤](operations.md#已有部署的状态目录) 核对，不覆盖已有登记。
 
    ```bash
    mkdir -p ~/claude-vps-mac

@@ -11,22 +11,34 @@ import subprocess
 import sys
 
 
-def load_config():
-    path = Path(os.environ.get('CLAUDE_MAC_CONFIG', '~/.config/claude-mac/launcher.json')).expanduser()
+def config_path():
+    return Path(os.environ.get('CLAUDE_MAC_CONFIG', '~/.config/claude-mac/launcher.json')).expanduser()
+
+
+def load_config(config=None, *, include_mosh=False):
+    path = config_path()
     try:
-        config = json.loads(path.read_text())
+        if config is None:
+            config = json.loads(path.read_text())
         alias = config['ssh_alias']
+        if not isinstance(config['tailscale_host'], str):
+            raise ValueError('Expected a Tailscale IPv4 address')
         address = ipaddress.IPv4Address(config['tailscale_host'])
         host_key = config['host_key_alias']
+        mosh = config.get('mosh', True)
+        if not isinstance(mosh, bool):
+            raise ValueError('mosh must be true or false')
         if not isinstance(alias, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', alias):
             raise ValueError('Invalid SSH alias')
         if address not in ipaddress.ip_network('100.64.0.0/10'):
             raise ValueError('Expected a Tailscale IPv4 address')
-        if not isinstance(host_key, str) or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]*', host_key):
+        if (not isinstance(host_key, str) or host_key == '__VPS_PUBLIC_HOSTNAME_OR_IP__'
+                or not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.:-]*', host_key)):
             raise ValueError('Invalid host-key alias')
     except (OSError, ValueError, KeyError, TypeError) as error:
         raise SystemExit('Claude Mac launcher configuration error at %s: %s' % (path, error))
-    return alias, str(address), host_key
+    entry = (alias, str(address), host_key)
+    return (*entry, mosh) if include_mosh else entry
 
 
 def wants_mosh(name, args, interactive, mosh):
@@ -82,12 +94,12 @@ def ssh_failure(code, stderr, address):
 def main():
     if sys.platform != 'darwin':
         raise SystemExit('Run this launcher in the Mac project terminal.')
-    alias, address, host_key = load_config()
+    alias, address, host_key, prefer_mosh = load_config(include_mosh=True)
     name, args = Path(sys.argv[0]).name, sys.argv[1:]
     remote = ['/root/.local/bin/claude-mac', '--mac-project', os.getcwd(), '--', *args]
     interactive = sys.stdin.isatty() and sys.stdout.isatty()
     batch_mode = 'BatchMode=no' if interactive else 'BatchMode=yes'
-    mosh = shutil.which('mosh')
+    mosh = shutil.which('mosh') if prefer_mosh or name == 'claude-mosh' else None
     use_mosh = wants_mosh(name, args, interactive, mosh)
     pinned = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes']
     tailnet = ['-o', 'HostName=' + address, *pinned]

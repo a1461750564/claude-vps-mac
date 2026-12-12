@@ -108,6 +108,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 保留原文件及修改前指纹；只撤回对应新增项，避免恢复整份旧 settings 或防火墙。
 
 - cvm 安装：每次替换前的文件按原路径存放在 VPS `/var/lib/claude-vps-mac/backups/<时间>/`、Mac `~/.local/state/claude-vps-mac/backups/<时间>/`。先退出受影响的会话，核对当前文件仍为本次安装内容，再从选定的备份恢复单个文件，保留链接、属主与权限；VPS 恢复由 root 执行。目标当前是符号链接时先核对并移开该链接，不让复制穿过链接改写其目标。撤回后 doctor 报告与仓库不同，这是预期。
+- `cvm setup` 修改 VPS 个人设置前，以 `claude` 身份在原目录保存 `~/.claude/settings.json.cvm-backup-*`（权限 600）。首次安装可能分两次合并，分别对应 CLI 安装前的环境和桥接安装后的 Hook、偏好。按先后顺序比较备份和当前文件，只撤销本次加入的键。首次新建的连接 JSON、登记和设置文件不在桥接脚本的 manifest 中，请结合向导输出核对。备份可能含个人配置，仅保留在原机。
 - 首次新增的文件没有旧备份：依据部署前保存的 dry run 中 `new` 项和安装清单，核对当前指纹后仅移除这些新增文件或链接。不能把“备份中没有”直接认定为本次新增；后续安装会重写 manifest，它不保存完整安装历史。
 - Bash 路由撤销后，v0.4.0 项目入口会阻止启动。需要回退时一起恢复匹配的启动器、Hook 脚本及该条设置，保留其他 Hook。不要在失去路由后直接执行项目构建。
 - Git 路由：删除 `~/.local/libexec/claude-mac/git`，新会话的 CLI 回到 VPS git（经挂载，较慢）；不需要改 settings 或启动器。
@@ -119,7 +120,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
-**从 v0.3.x 或旧版 main 升到 v0.4.0** 时，先确认 VPS 普通用户的官方 CLI 至少为 2.1.295，保留原登记、SSH 别名和会话路径。退出会话后，按 [VPS 配置](setup-vps.md#5-cli-设置与全局规则) 在原路由 Hook 补 `"onFailure": "block"`，核对 [Mac 登记](setup-vps.md#4-vps-到-mac-的-ssh)。安装器不会代改设置。更新后先运行 `~/.local/bin/claude-mac --check-routing` 和 `mac-project check`，再从 Mac 体检。首次启动会更换旧版空闲挂载的来源标识，原会话目录不变。回退到旧代码前也要普通卸载新格式的挂载。
+**从 v0.3.x 或旧版 main 升到 v0.4.0** 时，先确认 VPS 普通用户的官方 CLI 至少为 2.1.295，保留原登记、SSH 别名和会话路径。退出会话后，按 [VPS 配置](setup-vps.md#5-cli-设置与全局规则) 在原路由 Hook 补 `"onFailure": "block"`，核对 [Mac 登记](setup-vps.md#4-vps-到-mac-的-ssh)。单独执行 `cvm install` 不会代改设置。更新后先运行 `~/.local/bin/claude-mac --check-routing` 和 `mac-project check`，再从 Mac 体检。首次启动会更换旧版空闲挂载的来源标识，原会话目录不变。回退到旧代码前也要普通卸载新格式的挂载。
 
 1. 在 Mac 仓库确认工作区、当前提交与目标版本，阅读变更说明；有本地修改时先处理，不覆盖。保留两端当前 `manifest.json`、本轮 dry run 输出和待修改配置的备份，记录实际 CLI 版本。备份留在自己的机器上，不提交仓库。
 2. 使用干净、已验证的目标仓库提交。分别运行 `scripts/cvm install vps --dry-run` 和 `scripts/cvm install mac --dry-run`，核对所有 `new/update/modified/unmanaged` 项；后两者需明确接管，不能无差别加 `--adopt`。已有状态目录名称按前文处理。

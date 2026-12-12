@@ -1,0 +1,327 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import shlex
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+
+from helpers import ROOT, load
+
+cvm = load('scripts/cvm', 'setup_cvm')
+wizard = load('scripts/cvm_setup.py', 'wizard')
+server = load('scripts/setup_vps.py', 'setup_vps')
+launcher = cvm.launcher_module()
+EXAMPLES = ROOT / 'examples'
+GROUP = json.loads((EXAMPLES / 'claude-settings.json').read_text())['hooks']['PreToolUse'][0]
+CLOCK = {'Timezone': 'America/Los_Angeles', 'NTPSynchronized': 'yes'}
+DEFAULTS = {'LANG': 'en_US.UTF-8', 'LANGUAGE': 'en_US:en'}
+ENV = dict(DEFAULTS, LC_ALL=DEFAULTS['LANG'], TZ=CLOCK['Timezone'])
+PEER = {'user': 'example', 'home': '/Users/example', 'transport': 'tailscale', 'tailscale_ip': '100.64.1.2'}
+CONFIG = {'ssh_alias': 'CLAUDE-VPS', 'tailscale_host': '100.64.1.3', 'host_key_alias': 'vps.example.net'}
+
+
+class Preflight(unittest.TestCase):
+    def test_vps_checks_as_ordinary_user_before_program_calls(self):
+        request = dict(action='prepare', address=CONFIG['tailscale_host'], peer=PEER, env=ENV)
+        with mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']) as identity, \
+                mock.patch.object(server, 'system_check', return_value={'env': dict(ENV, TZ='Asia/Tokyo')}), \
+                mock.patch.object(server, 'settings_step') as write, self.assertRaisesRegex(ValueError, '环境'):
+            server.remote(request)
+        identity.assert_called_once_with(CONFIG['tailscale_host'])
+        write.assert_not_called()
+
+    def test_cli_status_returns_only_exit_state(self):
+        request = dict(action='auth', address=CONFIG['tailscale_host'], peer=PEER, env=ENV)
+        with mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
+                mock.patch.object(server, 'system_check', return_value={'env': ENV}), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, 'private')) as status:
+            self.assertEqual(server.remote(request), {'logged_in': False})
+        self.assertEqual(status.call_args.args[0][1:], ['auth', 'status'])
+        self.assertEqual(status.call_args.kwargs['stdout'], subprocess.DEVNULL)
+
+    def test_system_clock_and_locale(self):
+        self.assertEqual(server.environment(CLOCK, DEFAULTS), ENV)
+        local = server.environment(dict(CLOCK, Timezone='Asia/Tokyo'), {'LANG': 'ja_JP.UTF-8'})
+        self.assertEqual((local['LANGUAGE'], local['TZ']), ('ja_JP:ja', 'Asia/Tokyo'))
+        for clock, locale in [(dict(CLOCK, NTPSynchronized='no'), DEFAULTS), (dict(CLOCK, Timezone=''), DEFAULTS),
+                              (CLOCK, {'LANG': 'C'}), (CLOCK, dict(DEFAULTS, LANGUAGE='fr_FR:fr')),
+                              (CLOCK, dict(DEFAULTS, LC_TIME='fr_FR.UTF-8'))]:
+            with self.subTest(clock=clock, locale=locale), self.assertRaises(ValueError):
+                server.environment(clock, locale)
+
+    def test_ssh_source_must_be_private_and_destination_must_match(self):
+        for connection in ('', '192.0.2.1 123 100.64.1.3 22', '100.64.1.2 123 100.64.1.4 22'):
+            with mock.patch.dict(os.environ, SSH_CONNECTION=connection), mock.patch('os.geteuid', return_value=0), \
+                    mock.patch('os.setuid') as change, self.assertRaisesRegex(ValueError, 'Tailscale'):
+                server.as_claude(CONFIG['tailscale_host'])
+            change.assert_not_called()
+
+    def test_management_channel_transports_setup_from_repository_without_ssh(self):
+        argv = shlex.split(cvm.remote_command('setup'))
+        self.assertEqual(argv[1:3], ['-I', '-c'])
+        self.assertEqual(argv[3], (ROOT / 'scripts/setup_vps.py').read_text())
+        result = subprocess.run([sys.executable, *argv[1:]], input=json.dumps({'address': '100.64.1.3'}),
+                                env={'SSH_CONNECTION': ''}, text=True, capture_output=True, timeout=10)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('SSH', result.stderr)
+        self.assertNotIn('Traceback', result.stderr)
+
+    def test_mac_check_proposal_uses_pinned_ssh_without_registration(self):
+        # Run the exact Python sent to the VPS, substituting only the network transport.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / 'ssh.config'
+            config.write_text((EXAMPLES / 'vps-ssh.config').read_text()
+                              .replace('__MAC_TAILSCALE_IPV4__', PEER['tailscale_ip'])
+                              .replace('__MAC_USERNAME__', PEER['user']))
+            source = (ROOT / 'scripts/vps/mac-project.py').read_text() + '''
+SSH.extend(['-F', %r])
+def fake_ssh(path, argv):
+    assert argv[-2] == 'mac-project' and 'Darwin' in argv[-1]
+    print('system: Darwin\\nuser: example\\nhome: /Users/example\\ngit: git\\nrg: rg')
+os.execv = fake_ssh
+''' % str(config)
+            with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'):
+                self.assertTrue(server.verify_peer(source, PEER))
+                self.assertFalse(server.REGISTRATION.exists())
+                with self.assertRaisesRegex(ValueError, 'ssh -G'):
+                    server.verify_peer(source, dict(PEER, user='other'))
+                server.REGISTRATION.write_text(json.dumps(dict(PEER, home='/Users/other')))
+                with self.assertRaisesRegex(ValueError, '已有'):
+                    server.verify_peer(source, PEER)
+
+
+class Settings(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        folder = Path(temp.name)
+        paths = mock.patch.multiple(server, SETTINGS=folder / '.claude/settings.json',
+                                    CLI=folder / '.local/bin/claude', REGISTRATION=folder / 'state/mac.json')
+        paths.start()
+        self.addCleanup(paths.stop)
+        self.choices = wizard.preferences(EXAMPLES, False)
+        self.request = {'choices': self.choices, 'group': GROUP, 'peer': PEER, 'new_peer': True, 'installed': False}
+        self.facts = {'env': ENV, 'installed': False}
+
+    def step(self, action):
+        return server.settings_step(action, self.request, self.facts)
+
+    def fake_install(self):
+        self.assertEqual(json.loads(server.SETTINGS.read_text()), {'env': {**ENV, **self.choices['env']}})
+        self.assertFalse(server.REGISTRATION.exists())
+        server.CLI.parent.mkdir(parents=True)
+        server.CLI.write_text('#!/bin/sh\necho "2.1.295 (Claude Code)"\n')
+        server.CLI.chmod(0o700)
+
+    def test_install_stages_and_repeated_merge(self):
+        plan = self.step('plan')
+        self.assertTrue(plan['changed'])
+        self.assertFalse(server.SETTINGS.exists())
+        self.request['digest'] = plan['digest']
+        with mock.patch.object(server, 'install_cli', side_effect=self.fake_install) as install:
+            prepared = self.step('prepare')
+            self.assertEqual(prepared['version'], '2.1.295')
+            self.facts['installed'] = self.request['installed'] = True
+            self.request.update(digest=prepared['digest'])
+            before = server.SETTINGS.read_bytes()
+            result = self.step('configure')
+            self.assertEqual(Path(result['backup']).read_bytes(), before)
+            self.assertEqual(json.loads(server.REGISTRATION.read_text()), PEER)
+            for path in [server.SETTINGS, server.REGISTRATION, Path(result['backup'])]:
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+            current = json.loads(server.SETTINGS.read_text())
+            self.assertIn('statusLine', current)
+            self.assertEqual(current['env']['DISABLE_TELEMETRY'], '1')
+            self.assertEqual(current['hooks']['PreToolUse'], [GROUP])
+            self.assertNotIn('permissions', current)
+            self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', current['env'])
+            self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', current['env'])
+            repeat = self.step('plan')
+            self.assertFalse(repeat['changed'])
+            self.request.update(digest=repeat['digest'], new_peer=False)
+            self.step('prepare')
+            self.assertIsNone(self.step('configure')['backup'])
+            install.assert_called_once()
+
+    def test_settings_preserve_other_hooks_and_existing_choices(self):
+        other = {'matcher': 'Edit', 'hooks': [{'type': 'command', 'command': 'custom'}]}
+        old = json.loads(json.dumps(GROUP))
+        del old['hooks'][0]['onFailure']
+        current = {'hooks': {'PreToolUse': [other, old]}, 'preferences': [1], 'model': 'personal',
+                   'permissions': {'defaultMode': 'default'}, 'env': {'EXISTING': 'custom'}}
+        merged = server.merged_settings(current, ENV, self.choices, GROUP)
+        self.assertEqual(merged['hooks']['PreToolUse'], [other, GROUP])
+        self.assertEqual(merged['env']['EXISTING'], 'custom')
+        for key in ('permissions', 'model', 'preferences'):
+            self.assertEqual(merged[key], current[key])
+        self.assertNotIn('onFailure', old['hooks'][0])
+
+    def test_conflicts_never_return_contents_or_replace_files(self):
+        cases = [{'env': {'TZ': 'sensitive'}}, {'statusLine': {'command': 'sensitive'}},
+                 {'hooks': {'PreToolUse': [GROUP, GROUP]}}, {'hooks': {'PreToolUse': {}}},
+                 {'env': {'CLAUDE_CODE_SIMPLE': '1'}}, {'allowManagedHooksOnly': True},
+                 {'disableAllHooks': True}, {'env': {'DISABLE_TELEMETRY': '0'}}]
+        server.SETTINGS.parent.mkdir()
+        for case in cases:
+            with self.subTest(case=case):
+                server.SETTINGS.write_text(json.dumps(case))
+                with self.assertRaises(ValueError) as exc:
+                    self.step('plan')
+                self.assertNotIn('sensitive', str(exc.exception))
+                self.assertEqual(json.loads(server.SETTINGS.read_text()), case)
+        self.assertEqual(list(server.SETTINGS.parent.iterdir()), [server.SETTINGS])
+
+    def test_stale_plan_or_symlink_never_runs_installer(self):
+        self.request['digest'] = self.step('plan')['digest']
+        server.SETTINGS.parent.mkdir()
+        server.SETTINGS.write_text('{"model":"changed"}')
+        with mock.patch.object(server, 'install_cli') as install, self.assertRaisesRegex(ValueError, '已变化'):
+            self.step('prepare')
+        install.assert_not_called()
+        server.REGISTRATION.parent.mkdir()
+        server.REGISTRATION.symlink_to(server.SETTINGS)
+        with self.assertRaises(ValueError):
+            server.read_file(server.REGISTRATION)
+        with self.assertRaises(FileExistsError):
+            server.save(server.REGISTRATION, None, PEER)
+        self.assertEqual(server.SETTINGS.read_text(), '{"model":"changed"}')
+
+    def test_failure_does_not_install_hook_or_mac_registration(self):
+        self.request['digest'] = None
+        with mock.patch.object(server, 'install_cli', side_effect=ValueError('安装失败')), self.assertRaises(ValueError):
+            self.step('prepare')
+        self.assertEqual(json.loads(server.SETTINGS.read_text()), {'env': {**ENV, **self.choices['env']}})
+        self.assertFalse(server.REGISTRATION.exists())
+
+    def test_duplicate_keys_in_settings_block_changes(self):
+        server.SETTINGS.parent.mkdir()
+        server.SETTINGS.write_text('{"env":{"TZ":"A","TZ":"B"}}')
+        with self.assertRaisesRegex(ValueError, '重复键'):
+            self.step('plan')
+
+    def test_existing_old_cli_is_not_replaced_or_configured(self):
+        self.request.update(digest=None, installed=True)
+        self.facts['installed'] = True
+        server.CLI.parent.mkdir(parents=True)
+        server.CLI.write_text('#!/bin/sh\necho "2.1.294 (Claude Code)"\n')
+        server.CLI.chmod(0o700)
+        with mock.patch.object(server, 'install_cli') as install, self.assertRaisesRegex(ValueError, '2.1.295'):
+            self.step('prepare')
+        install.assert_not_called()
+        self.assertFalse(server.SETTINGS.exists())
+
+    def test_failed_download_cannot_execute_partial_script(self):
+        with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 22, b'partial')) as run, \
+                self.assertRaisesRegex(ValueError, '下载失败'):
+            server.install_cli()
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0], '/usr/bin/curl')
+
+    def test_explicit_personal_options(self):
+        with mock.patch('builtins.input', side_effect=['n', 'n', 'y', 'y', 'y']):
+            choices = wizard.preferences(EXAMPLES, True)
+        self.assertEqual(choices, {'env': {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '272000',
+                                           'CLAUDE_CODE_PROMPT_CACHE_TTL': '1h'},
+                                   'permissions': {'defaultMode': 'bypassPermissions'}})
+
+
+class Wizard(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / 'launcher.json'
+        self.actions = []
+        self.facts = dict(env=ENV, memory=7900, arch='x86_64', free=[10000, 10000], source_ip=PEER['tailscale_ip'],
+                          installed=False, mosh=False)
+        self.report = {'inspect': self.facts, 'peer': {'new_peer': True},
+                       'plan': {'digest': None, 'changed': True, 'bypass': False},
+                       'prepare': {'version': '2.1.295', 'digest': 'updated', 'backup': None},
+                       'configure': {'backup': None}, 'auth': {'logged_in': True}}
+        self.answers = ['', CONFIG['tailscale_host'], CONFIG['host_key_alias'], ENV['TZ'], ENV['LANG'],
+                        '', '', '', '', '', 'setup']
+        self.install = mock.Mock(return_value=0)
+        self.doctor = mock.Mock(return_value=0)
+
+    def transport(self, config, action, data, capture):
+        self.assertEqual(config, launcher.load_config(CONFIG))
+        self.assertEqual(action, 'setup')
+        self.actions.append(data['action'])
+        return subprocess.CompletedProcess([], 0, json.dumps(self.report[data['action']]), '')
+
+    def run_setup(self, dry=False, tty=True):
+        output = io.StringIO()
+        with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(self.path)), mock.patch('sys.platform', 'darwin'), \
+                mock.patch('os.getuid', return_value=501), mock.patch('pwd.getpwuid', return_value=mock.Mock(
+                    pw_name=PEER['user'], pw_dir=PEER['home'])), mock.patch('sys.stdin.isatty', return_value=tty), \
+                mock.patch.object(launcher, 'route_status', return_value=('OK', 'utun4')), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch('builtins.input', side_effect=self.answers), contextlib.redirect_stdout(output), \
+                contextlib.redirect_stderr(output):
+            result = wizard.setup(['--dry-run'] if dry else [], ROOT, lambda: launcher,
+                                  self.transport, self.install, mock.Mock(), self.doctor)
+        self.output = output.getvalue()
+        return result
+
+    def test_dry_run_and_cancel_stop_before_any_write(self):
+        self.answers[-1] = 'cancel'
+        for dry in (True, False):
+            self.actions.clear()
+            self.assertEqual(self.run_setup(dry), 0 if dry else 1, self.output)
+            self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
+            self.assertFalse(self.path.exists())
+            self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
+            self.doctor.assert_not_called()
+
+    def test_exit_mismatch_stops_before_deployment(self):
+        self.answers[4] = 'ja_JP.UTF-8'
+        self.assertEqual(self.run_setup(), 1)
+        self.assertEqual(self.actions, ['inspect'])
+        self.install.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_small_server_requires_confirmation_for_fresh_install(self):
+        self.facts['memory'] = 3800
+        self.answers = self.answers[:3] + ['n']
+        self.assertEqual(self.run_setup(), 1)
+        self.assertIn('内存规格', self.output)
+        self.assertEqual(self.actions, ['inspect'])
+        self.install.assert_not_called()
+
+    def test_unmanaged_mac_entry_blocks_all_writes(self):
+        self.install.return_value = 3
+        self.assertEqual(self.run_setup(), 1)
+        self.assertEqual(self.actions, ['inspect', 'peer'])
+        self.assertFalse(self.path.exists())
+
+    def test_noninteractive_never_writes(self):
+        self.assertEqual(self.run_setup(tty=False), 1)
+        self.assertFalse(self.actions)
+        self.path.write_text(json.dumps(CONFIG))
+        self.assertEqual(self.run_setup(dry=True, tty=False), 0, self.output)
+        self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
+        self.assertEqual(json.loads(self.path.read_text()), CONFIG)
+
+    def test_success_and_login_pending(self):
+        self.assertEqual(self.run_setup(), 0, self.output)
+        self.assertEqual(self.actions, ['inspect', 'peer', 'plan', 'prepare', 'configure', 'auth'])
+        self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
+                         [('mac', True), ('vps', True), ('vps', False), ('mac', False)])
+        self.assertTrue(all(not call.kwargs['adopt'] for call in self.install.call_args_list))
+        self.assertEqual(json.loads(self.path.read_text()), dict(CONFIG, mosh=False))
+        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
+        self.doctor.assert_called_once()
+        self.report['auth']['logged_in'] = False
+        self.answers = self.answers[3:] + ['n']
+        self.assertEqual(self.run_setup(), 1)
+        self.assertIn('未确认 Claude 登录', self.output)
+        self.doctor.assert_called_once()
+
+
+if __name__ == '__main__':
+    unittest.main()
