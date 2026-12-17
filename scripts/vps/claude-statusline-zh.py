@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""Chinese status line with per-request throughput from local transcript metadata."""
+"""Two-line Chinese status display for Claude Code on a dark terminal."""
 
 from datetime import datetime
 import hashlib
@@ -15,28 +15,50 @@ import time
 import unicodedata
 
 RESET = "\033[0m"
-COLORS = {"teal": 37, "purple": 139, "green": 112, "blue": 33,
-          "yellow": 220, "red": 203, "dim": 242}
+COLORS = {
+    "star": "ED9779", "bright": "F2F6FB", "text": "E0E6EE", "label": "AAC1DB",
+    "muted": "8D9CAF", "track": "424E61", "mint": "77D5C3", "gold": "F2C37D", "coral": "FF9579",
+}
 ANSI = re.compile(r"\033\[[0-9;]*m")
 COMPACT_WINDOW = "CLAUDE_CODE_AUTO_COMPACT_WINDOW"
 
 
-def color(text, name):
-    return f"\033[38;5;{COLORS[name]}m{text}{RESET}"
+def color(text, name, bold=False):
+    if not text:
+        return ""
+    r, g, b = bytes.fromhex(COLORS[name])
+    return f"\033[{'1;' if bold else ''}38;2;{r};{g};{b}m{text}{RESET}"
 
 
-def bar(percent, size, name):
-    filled = int(min(100, percent or 0) * size / 100)
-    return color("[" + "█" * filled + "░" * (size - filled) + "]", name)
+def usage_color(percent, normal="mint"):
+    if percent is None:
+        return "muted"
+    if percent >= 90:
+        return "coral"
+    if percent >= 75:
+        return "gold"
+    return normal
 
 
-def countdown(reset, now):
+def bar(percent, size):
+    # Keep one cell free until the limit is reached, even on a short bar.
+    filled = 0
+    if percent:
+        filled = size if percent >= 100 else max(1, min(size - 1, int(percent * size / 100 + 0.5)))
+    return color("▮" * filled, usage_color(percent)) + color("▮" * (size - filled), "track")
+
+
+def countdown(reset, now, compact=False):
     if reset is None:
         return "—"
     minutes = max(0, math.ceil((reset - now) / 60))
     days, minutes = divmod(minutes, 1440)
     hours, minutes = divmod(minutes, 60)
-    return (f"{days}天" if days else "") + (f"{hours}时" if hours else "") + f"{minutes}分"
+    if days:
+        return f"{days}天{hours}时"
+    if compact:
+        return f"{hours}:{minutes:02d}"
+    return f"{hours}时{minutes:02d}分" if hours else f"{minutes}分"
 
 
 def number(value):
@@ -82,15 +104,15 @@ def terminal_width():
     return max(1, columns - 4)
 
 
-def output_rate(transcript_path):
-    """Read at most 512 KiB on log changes; cache only timing/token metadata."""
+def session_metrics(transcript_path):
+    """Reuse the local log tail for the branch and speed, without SSH or Git."""
     if not transcript_path:
-        return None
+        return None, None
     transcript = Path(transcript_path)
     try:
         info = transcript.stat()
     except FileNotFoundError:  # A new session may not have a transcript yet.
-        return None
+        return None, None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("transcript is not a regular file")
     fingerprint = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
@@ -108,15 +130,13 @@ def output_rate(transcript_path):
     if not isinstance(cached, dict):
         print("statusline-zh: rebuilding speed cache with invalid structure", file=sys.stderr)
         cached = {}
-    if cached.get("version") == 1 and cached.get("fingerprint") == fingerprint:
+    if cached.get("version") == 2 and cached.get("fingerprint") == fingerprint:
         measurement = cached.get("measurement")
-        if measurement is None:
-            return None
-        if isinstance(measurement, dict) and number(measurement.get("tps")) is not None:
-            return measurement
+        if measurement is None or (isinstance(measurement, dict) and number(measurement.get("tps")) is not None):
+            return measurement, cached.get("branch")
         print("statusline-zh: rebuilding speed cache with invalid measurement", file=sys.stderr)
 
-    requests, latest = {}, None
+    requests, latest, branch = {}, None, None
     with transcript.open("rb") as stream:
         start = max(0, info.st_size - 512 * 1024)
         stream.seek(max(0, start - 1))
@@ -131,6 +151,8 @@ def output_rate(transcript_path):
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError("transcript record is not a JSON object")
+        if record.get("type") in ("user", "assistant") and not record.get("isSidechain"):
+            branch = record.get("gitBranch")
         if record.get("type") == "api-request" and record.get("id"):
             requests[record.get("id")] = record
         elif record.get("type") == "assistant" and not record.get("isSidechain"):
@@ -150,7 +172,7 @@ def output_rate(transcript_path):
             if duration > 0:
                 measurement = {"output_tokens": count, "duration_ms": duration * 1000,
                                "tps": count / duration, "completed_at": latest["timestamp"]}
-    state = {"version": 1, "fingerprint": fingerprint, "measurement": measurement}
+    state = {"version": 2, "fingerprint": fingerprint, "measurement": measurement, "branch": branch}
     fd, temporary = tempfile.mkstemp(prefix=".speed-", dir=cache_dir)
     try:
         with os.fdopen(fd, "w") as stream:
@@ -159,7 +181,7 @@ def output_rate(transcript_path):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return measurement
+    return measurement, branch
 
 
 def clean(value):
@@ -167,7 +189,11 @@ def clean(value):
 
 
 def tokens(value):
-    return f"{value / 1000:.0f}k" if value >= 1000 else str(int(value))
+    if value < 10000:
+        return str(int(value))
+    if value >= 1000000:
+        return f"{value / 10000:.0f}万"
+    return f"{value / 10000:.1f}".removesuffix(".0") + "万"
 
 
 def width(text):
@@ -177,87 +203,132 @@ def width(text):
 
 
 def shorten(text, columns):
+    if columns <= 0:
+        return ""
     if width(text) <= columns:
         return text
-    result = ""
-    for char in ANSI.sub("", text):
-        if width(result + char) > columns - 1:
-            break
-        result += char
-    return result + "…"
+    used = 0
+    for index, char in enumerate(text):
+        used += width(char)
+        if used >= columns:
+            return text[:index] + "…"
+    return text
 
 
-def emit(parts, columns):
-    line = ""
+def pad_left(text, columns):
+    return " " * max(0, columns - width(text)) + text
+
+
+def cache_status(cache, now, compact):
+    expiry = number(cache.get("expires_at"))
+    label = "缓存 "
+    if expiry is not None and expiry <= now:
+        value, shade = "过期" if compact else "已过期", "coral"
+    elif cache.get("warm") and expiry is not None:
+        seconds = math.ceil(expiry - now)
+        if compact:
+            value = f"{seconds // 60}分" if seconds >= 60 else f"{seconds}秒"
+        else:
+            label = "缓存剩余 "
+            value = "%02d分%02d秒" % divmod(seconds, 60)
+        shade = "gold" if seconds <= 300 else "mint"
+    elif cache.get("warm") is False:
+        value, shade = "冷", "muted"
+    else:
+        value, shade = "—", "muted"
+
+    # Keep the hit rate and throughput in place as the countdown expires.
+    pad = " " * max(0, (9 if compact else 17) - width(label + value))
+    marker = "" if compact else color("○ " if shade == "muted" else "● ", shade)
+    return marker + color(label, "label") + color(value, shade, bold=True) + pad
+
+
+def performance(data, now, measurement, error, columns):
+    compact = columns < 72
+    cache = data.get("prompt_cache") or {}
+    parts = [cache_status(cache, now, compact)]
+    if columns >= 36:
+        ratio = number(cache.get("hit_ratio"))
+        hit = f"{ratio * 100:.0f}%" if ratio is not None else "—"
+        parts.append(color("命中" if compact else "命中率 ", "muted") + color(hit.rjust(4), "text"))
+    if columns >= 52:
+        speed = "—"
+        if measurement:
+            rate = measurement["tps"]
+            speed = "<0.1" if rate < 0.1 else f"{rate:.1f}" if rate < 1 else f"{rate:.0f}"
+        label = color("速度 ", "muted") if columns >= 88 else ""
+        value = color("日志异常", "coral") if error else color(speed.rjust(3), "text") + color(" t/s", "muted")
+        parts.append(label + value)
+    return (" " if compact else "  " if columns < 96 else "    ").join(parts)
+
+
+def header(data, now, measurement, error, branch, columns):
+    model = data.get("model") or {}
+    name = clean(model.get("display_name") or model.get("id") or "模型待更新")
+    effort = clean((data.get("effort") or {}).get("level") or "")
+    branch = clean(branch or (data.get("worktree") or {}).get("branch") or "")
+    metrics = performance(data, now, measurement, error, columns)
+    marker = color("✻ ", "star", bold=True)
+    room = columns - width(metrics) - 2
+    if room < 6:
+        return color(shorten(ANSI.sub("", metrics), columns), "text")
+    gap = "  " if columns >= 96 else " "
+    effort_part = gap + color(effort, "label") if effort else ""
+    if width(marker + effort_part) + 4 > room:
+        effort_part = ""
+    left = marker + color(shorten(name, room - width(marker + effort_part)), "bright", bold=True) + effort_part
+    prefix = gap + ("⎇ " if columns >= 60 else "⎇")
+    available = room - width(left + prefix)
+    if branch and available >= 2:
+        left += color(prefix, "muted") + color(shorten(branch, available), "label")
+    return left + " " * (columns - width(left + metrics)) + metrics
+
+
+def progress_rows(context, quotas, columns):
+    # Budget for the Chinese labels and timers in terminal cells, not characters.
+    if columns >= 92:
+        ctx_size, quota_size = 12, 7
+    elif columns >= 84:
+        ctx_size, quota_size = 9, 6
+    elif columns >= 64:
+        ctx_size, quota_size = 6, 4
+    else:
+        ctx_size, quota_size = 5, 3
+
+    parts = []
+    for index, (label, pct, detail) in enumerate([context, *quotas]):
+        ctx = index == 0
+        value = "—" if pct is None else f"{pct:.0f}%"
+        part = color(label, "label") + (" " if columns >= 64 else "")
+        part += bar(pct, ctx_size if ctx else quota_size)
+        part += color(value.rjust(5 if columns >= 92 else 4), usage_color(pct, "bright"), bold=True)
+        if ctx and columns >= 76:
+            part += " " + color(pad_left(detail, 13), "muted")
+        elif not ctx:
+            clock_width = (4, 7)[index - 1] if columns < 64 else (7, 8)[index - 1]
+            part += color((" ↻ " if columns >= 96 else " ") + pad_left(detail, clock_width), "muted")
+        parts.append(part)
+
+    space = columns - sum(map(width, parts))
+    if space >= 2:
+        return parts[0] + " " * ((space + 1) // 2) + parts[1] + " " * (space // 2) + parts[2]
+
+    # Very narrow terminals wrap at whole metrics, keeping both reset timers.
+    lines = []
     for part in parts:
-        part = shorten(part, columns)
-        combined = line + color(" | ", "dim") + part if line else part
-        if width(combined) > columns:
-            print(line)
-            line = part
+        if width(part) > columns:
+            part = color(shorten(ANSI.sub("", part), columns), "text")
+        if lines and width(lines[-1] + "  " + part) <= columns:
+            lines[-1] += "  " + part
         else:
-            line = combined
-    if line:
-        print(line)
-
-
-def row_width(parts):
-    return sum(map(width, parts)) + 3 * (len(parts) - 1)
-
-
-def layout(model, context, cache, quotas, cost, columns, speed=None, speed_error=False):
-    minimum_bar = 2
-    if speed is None:
-        speed_text = None
-    elif 0 < speed < 0.1:
-        speed_text = "<0.1"
-    else:
-        speed_text = f"≈{speed:.1f}" if speed < 1 else f"≈{speed:.0f}"
-
-    def top_parts(size, compact):
-        model_part = model.replace(" · ", "·") if compact else model
-        cache_part = cache.replace("缓存 ", "缓存", 1) if compact else cache
-        if speed_error:
-            output = "输出 日志异常"
-        elif speed_text is not None:
-            output = f"输出{speed_text}{'' if compact else ' '}t/s"
-        else:
-            output = "输出 —" if compact else "输出 待统计"
-        return [model_part, context(size, compact),
-                color(output, "yellow" if speed_error else "green"), cache_part]
-
-    for compact in (False, True):
-        remaining = columns - row_width(top_parts(minimum_bar, compact))
-        if remaining >= 0:
-            emit(top_parts(minimum_bar + remaining, compact), columns)
-            break
-    else:
-        emit(top_parts(minimum_bar, True), columns)
-
-    for compact in (False, True):
-        cost_part = cost.replace("估算 $", "估算$") if compact else cost
-        bottom = [quota(minimum_bar, compact) for quota in quotas] + [cost_part]
-        remaining = columns - row_width(bottom)
-        if remaining >= 0:
-            first, second = divmod(remaining, 2)
-            emit([quotas[0](minimum_bar + first + second, compact),
-                  quotas[1](minimum_bar + first, compact), cost_part], columns)
-            break
-    else:
-        emit([quota(minimum_bar, True) for quota in quotas] + [cost_part], columns)
+            lines.append(part)
+    return "\n".join(lines)
 
 
 def main():
     data = json.load(sys.stdin)
     columns = terminal_width()
     now = time.time()
-
-    model = data.get("model") or {}
-    model_text = color(clean(model.get("display_name") or model.get("id") or "模型待更新"), "teal")
-    effort = (data.get("effort") or {}).get("level")
-    if effort:
-        model_text += color(" · " + clean(effort), "purple")
-
     context = data.get("context_window") or {}
     usage = context.get("current_usage")
     total = None
@@ -269,66 +340,26 @@ def main():
     compact = compact_window(data.get("version"))
     model_limit = number(context.get("context_window_size"))
     limit = min(compact, model_limit) if compact and model_limit else compact or model_limit
-    suffix = "窗" if compact else ""
     percent = 100 * total / limit if total is not None and limit else None
-    context_color = "red" if percent is not None and percent >= 90 else "yellow" if percent is not None and percent >= 70 else "green"
-
-    def context_part(size, compact=False):
-        counts = (tokens(total) if total is not None else "—") + "/" + (tokens(limit) if limit else "—") + suffix
-        pct = f"{percent:.0f}%" if percent is not None else "—"
-        progress = bar(percent, size, context_color) if size else ""
-        if compact:
-            return color("上下文 ", context_color) + progress + color(f"{counts} {pct}", context_color)
-        return color("上下文: ", context_color) + progress + color(f" {counts} ({pct})", context_color)
-
-    cache = data.get("prompt_cache") or {}
-    ratio = number(cache.get("hit_ratio"))
-    if ratio is not None:
-        cache_text = f"缓存 {ratio * 100:.0f}%"
-    else:
-        cache_text = "缓存 —"
-    expires = number(cache.get("expires_at"))
-    if cache.get("warm") and expires is not None and expires > now:
-        remaining_seconds = math.ceil(expires - now)
-        minutes, seconds = divmod(remaining_seconds, 60)
-        cache_text += f" 余{minutes:02d}:{seconds:02d}"
-    elif expires is not None and expires <= now:
-        cache_text += " 已过期"
-    elif "warm" in cache:
-        cache_text += " 到期未知" if cache["warm"] else " 冷"
-
+    counts = (tokens(total) if total is not None else "—") + "/" + (tokens(limit) if limit else "—")
     rate = data.get("rate_limits") or {}
     quotas = []
-    for key, label in (("five_hour", "5小时"), ("seven_day", "本周")):
+    for key, label in (("five_hour", "5小时"), ("seven_day", "7天")):
         window = rate.get(key) or {}
         pct = number(window.get("used_percentage"))
         reset = number(window.get("resets_at"))
         if reset is not None and reset <= now:
             pct, reset = None, None
+        quotas.append((label, pct, countdown(reset, now, compact=columns < 64)))
 
-        def quota_part(size, compact=False, pct=pct, reset=reset, label=label):
-            percent_text = f"{pct:.0f}%" if pct is not None else "—"
-            progress = bar(pct, size, "blue") if size else ""
-            if compact:
-                return (color(label, "blue") + progress + color(percent_text, "blue") +
-                        color(" 重置" + countdown(reset, now), "dim"))
-            return (color(label + " ", "blue") + progress +
-                    color(" " + percent_text, "blue") +
-                    color(" · 重置 " + countdown(reset, now), "dim"))
-
-        quotas.append(quota_part)
-    estimate = number((data.get("cost") or {}).get("total_cost_usd"))
-    cost_text = color(f"估算 ${estimate:.2f}" if estimate is not None else "估算 —", "yellow")
-    speed_error = False
+    error = False
     try:
-        measurement = output_rate(data.get("transcript_path"))
-    except (OSError, ValueError, TypeError, KeyError, AttributeError) as error:
-        # Keep the other live fields visible, but make the degraded metric clear.
-        print(f"statusline-zh: speed unavailable: {type(error).__name__}: {error}", file=sys.stderr)
-        measurement = None
-        speed_error = True
-    layout(model_text, context_part, color(cache_text, "blue"), quotas, cost_text, columns,
-           measurement["tps"] if measurement else None, speed_error)
+        measurement, branch = session_metrics(data.get("transcript_path"))
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        print(f"statusline-zh: speed unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
+        measurement, branch, error = None, None, True
+    print(header(data, now, measurement, error, branch, columns))
+    print(progress_rows(("上下文", percent, counts), quotas, columns))
 
 
 if __name__ == "__main__":

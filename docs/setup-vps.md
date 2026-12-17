@@ -267,7 +267,7 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 
 ## 7. 可选中文状态栏
 
-`scripts/cvm install vps` 管理状态栏脚本的安装、更新和备份。脚本由 VPS 的 `claude` 用户运行，使用系统 Python 3 标准库。Mac 通过原有终端入口显示状态栏。
+`scripts/cvm install vps` 管理状态栏脚本的安装、更新和备份。脚本由 VPS 的 `claude` 用户运行，仅使用系统 Python 3 标准库。Mac 通过原有终端入口显示双行状态栏和三条进度条。建议使用支持 24 位真彩色的深色终端。已按示例启用的用户升级脚本即可，无需重写设置。
 
 需要启用时，以 `claude` 用户先验证并备份现有 `~/.claude/settings.json`。将 [状态栏示例](../examples/claude-statusline.json) 中的 `statusLine` 合并到顶层，保留其他键、文件属主和权限。已有 `statusLine` 时，先保存原值，确认要替换再更新该键。
 
