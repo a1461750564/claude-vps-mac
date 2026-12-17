@@ -65,7 +65,7 @@ class StatusLine(unittest.TestCase):
                 self.assertEqual(errors, '')
                 header, *usage = display.splitlines()
                 self.assertTrue(header.startswith('✻ 示例模型'))
-                for hidden in ('hash', '示例项目', '$', '估算'):
+                for hidden in ('hash', '示例项目', '$', '估算', '⎇', 'main', '万'):
                     self.assertNotIn(hidden, display)
                 for label in ('high', '缓存', '命中', '94%'):
                     self.assertIn(label, header)
@@ -77,10 +77,9 @@ class StatusLine(unittest.TestCase):
                 self.assertNotIn('▮', header)
                 if columns >= 56:
                     self.assertEqual(len(usage), 1)
-                    self.assertRegex(header, r'⎇ ?main')
                     self.assertIn('— t/s', header)
                 if columns >= 80:
-                    self.assertIn('18.3万/27.2万', usage[0])
+                    self.assertIn('183k/272k', usage[0])
                     self.assertRegex(header, r'缓存剩余 \d+分\d{2}秒')
                 if columns >= 100:
                     self.assertIn('速度', header)
@@ -89,7 +88,7 @@ class StatusLine(unittest.TestCase):
                     cells = sum(2 if unicodedata.east_asian_width(char) in ('W', 'F') else 1 for char in line)
                     self.assertLessEqual(cells, columns - 4, line)
 
-    def test_cache_expiry_and_performance_fit_alongside_the_branch_in_56_columns(self):
+    def test_cache_expiry_and_performance_fit_in_56_columns(self):
         self.data['model']['display_name'] = 'Opus 5.5'
         self.data['effort']['level'] = 'xhigh'
         now = 10000
@@ -103,11 +102,11 @@ class StatusLine(unittest.TestCase):
         ]:
             with self.subTest(cache=cache):
                 self.data['prompt_cache'] = dict(cache, hit_ratio=0.98)
-                line = status.header(self.data, now, {'tps': 86}, False, 'main', 52)
+                line = status.header(self.data, now, {'tps': 86}, False, 52)
                 display = status.ANSI.sub('', line)
-                for label in ('Opus 5.5', 'xhigh', '⎇main', '缓存', expected, '命中 98%', '86 t/s'):
+                for label in ('Opus 5.5', 'xhigh  缓存', expected, '命中 98%', '86 t/s'):
                     self.assertIn(label, display)
-                self.assertEqual(status.width(line), 52)
+                self.assertLessEqual(status.width(line), 52)
 
     def test_missing_or_invalid_settings_leave_the_model_window_visible(self):
         for settings in (None, '{"env":{"' + WINDOW + '":""}}', '{'):
@@ -115,7 +114,7 @@ class StatusLine(unittest.TestCase):
                 if settings is not None:
                     self.settings.write_text(settings)
                 display, _ = self.run_status('unknown')
-                self.assertIn('18.3万/20万', display)
+                self.assertIn('183k/200k', display)
                 self.assertIn('7天', display)
 
     def test_truecolor_bars_and_cache_have_independent_thresholds(self):
@@ -139,7 +138,7 @@ class StatusLine(unittest.TestCase):
         self.data['context_window']['current_usage'] = None
         self.data['rate_limits'] = {'five_hour': {'used_percentage': 99, 'resets_at': 10}}
         display, _ = self.run_status('112')
-        self.assertRegex(display, r'上下文 +▮{12} +— +—/20万')
+        self.assertRegex(display, r'上下文 +▮{12} +— +—/200k')
         self.assertRegex(display, r'5小时 +▮{7} +— ↻ +—')
         self.assertNotIn('0%', display)
         self.assertNotIn('99%', display)
@@ -148,22 +147,24 @@ class StatusLine(unittest.TestCase):
     def test_original_effort_level_follows_model_name(self):
         for level in ('low', 'medium', 'high', 'xhigh', 'max', 'auto', 'new-level'):
             data = {'model': {'display_name': 'Opus 5.5'}, 'effort': {'level': level}}
-            line = status.header(data, 0, None, False, 'feature/high', 92)
+            line = status.header(data, 0, None, False, 92)
             plain = status.ANSI.sub('', line)
-            self.assertIn('Opus 5.5 ' + level + ' ⎇ feature/high', plain)
+            self.assertIn('Opus 5.5 ' + level + '  ○ 缓存', plain)
 
-    def test_chinese_time_and_token_units(self):
+    def test_chinese_time_and_k_token_units(self):
         self.assertEqual(status.countdown(59, 0), '1分')
         self.assertEqual(status.countdown(13200, 0), '3时40分')
         self.assertEqual(status.countdown(13200, 0, compact=True), '3:40')
         self.assertEqual(status.countdown(136800, 0, compact=True), '1天14时')
-        self.assertEqual(status.tokens(9450), '9450')
-        self.assertEqual(status.tokens(272000), '27.2万')
-        self.assertEqual(status.tokens(1000000), '100万')
+        self.assertEqual(status.tokens(999), '999')
+        self.assertEqual(status.tokens(1000), '1k')
+        self.assertEqual(status.tokens(108000), '108k')
+        self.assertEqual(status.tokens(272000), '272k')
+        self.assertEqual(status.tokens(1000000), '1000k')
 
     def test_bar_size_stays_constant_as_usage_arrives(self):
         for columns, sizes in [(56, [5, 3, 3]), (68, [6, 4, 4]), (80, [6, 4, 4]), (96, [12, 7, 7])]:
-            for pct, detail, timer in ((None, '—/—', None), (100, '27.2万/27.2万', 86340)):
+            for pct, detail, timer in ((None, '—/—', None), (100, '272k/272k', 86340)):
                 compact = columns < 68
                 quotas = [('5小时', pct, status.countdown(17940, 0, compact)),
                           ('7天', pct, status.countdown(timer, 0, compact))]
@@ -175,48 +176,51 @@ class StatusLine(unittest.TestCase):
                 if columns >= 80:
                     self.assertIn(detail, row)
 
-    def test_directories_are_never_rendered_and_long_branches_are_shortened(self):
-        self.data['cwd'] = '/repo/' + '多字节目录' * 12
-        self.data['workspace'] = {'project_dir': '/mnt/vps-temp'}
-        self.data['worktree'] = {'branch': '功能/' + 'long' * 40}
-        display, _ = self.run_status('56')
-        header, usage = display.splitlines()
-        self.assertNotIn('多字节', header)
-        self.assertNotIn('vps-temp', header)
-        self.assertIn('…', header)
-        self.assertIn('缓存', header)
-        self.assertIn('⎇', header)
-        self.assertIn('上下文', usage)
-        self.assertLessEqual(status.width(header), 52)
-        self.data.pop('workspace')
-        self.data.pop('cwd')
-        self.assertEqual(display, self.run_status('56')[0])
+    def test_no_directory_or_branch_and_fixed_gap_before_cache(self):
+        self.data.update(model={'display_name': 'Opus 5.5'}, effort={'level': 'xhigh'},
+                         cwd='/repo/示例目录', workspace={'project_dir': '/mnt/vps-temp'},
+                         worktree={'branch': 'feature/' + 'long' * 40},
+                         prompt_cache={'warm': True, 'expires_at': 3600, 'hit_ratio': 0.56})
+        self.data['context_window']['context_window_size'] = 1000000
+        self.data['context_window']['current_usage']['cache_read_input_tokens'] = 105000
+        for columns in (56, 80, 96, 108, 160):
+            with self.subTest(columns=columns):
+                line = status.header(self.data, 0, {'tps': 98}, False, columns - 4)
+                plain = status.ANSI.sub('', line)
+                self.assertRegex(plain, r'^✻ Opus 5.5 xhigh  (?:● )?缓存')
+                self.assertTrue(plain.endswith('98 t/s'))
+                self.assertLessEqual(status.width(line), columns - 4)
+                self.assertNotIn('    ', plain)
+        display, _ = self.run_status('108', **{WINDOW: '272000'})
+        self.assertIn('40% 108k/272k', display)
+        for hidden in ('示例目录', 'vps-temp', 'feature/', '⎇', '万'):
+            self.assertNotIn(hidden, display)
 
     def test_effective_compact_window_takes_priority_over_settings(self):
         self.data['context_window']['context_window_size'] = 1000000
         self.settings.write_text(json.dumps({'env': {WINDOW: '272000'}}))
         display, errors = self.run_status(**{WINDOW: '300000'})
         self.assertEqual(errors, '')
-        self.assertIn('18.3万/30万', display)
+        self.assertIn('183k/300k', display)
 
     def test_window_suffixes_minimum_and_model_cap(self):
         self.data['version'] = '2.1.304'
         self.data['context_window']['context_window_size'] = 1000000
-        for value, expected in [('272k', '27.2万'), ('1M', '100万'), ('50000', '10万'), ('200', '10万')]:
+        for value, expected in [('272k', '272k'), ('1M', '1000k'), ('50000', '100k'), ('200', '100k')]:
             with self.subTest(value=value):
                 display, errors = self.run_status(**{WINDOW: value})
                 self.assertEqual(errors, '')
-                self.assertIn('18.3万/' + expected, display)
+                self.assertIn('183k/' + expected, display)
         self.data['context_window']['context_window_size'] = 200000
-        self.assertIn('18.3万/20万', self.run_status(**{WINDOW: '272000'})[0])
+        self.assertIn('183k/200k', self.run_status(**{WINDOW: '272000'})[0])
         self.data['version'] = '2.1.303'
         display, errors = self.run_status(**{WINDOW: '150k'})
         self.assertIn('2.1.304', errors)
-        self.assertIn('18.3万/20万', display)
+        self.assertIn('183k/200k', display)
         for invalid in ('-3', 'NaN', '272KB', '1e309'):
             display, errors = self.run_status(**{WINDOW: invalid})
             self.assertIn('invalid', errors)
-            self.assertIn('18.3万/20万', display)
+            self.assertIn('183k/200k', display)
 
     def test_output_speed_uses_the_last_response_block_and_reuses_its_cache(self):
         transcript = self.home / 'example.jsonl'
@@ -230,18 +234,21 @@ class StatusLine(unittest.TestCase):
         display, errors = self.run_status()
         self.assertEqual(errors, '')
         self.assertIn('0.4 t/s', display)
-        self.assertIn('⎇ main', display)
+        self.assertNotIn('main', display)
         (cache,) = (self.home / 'cache/statusline-zh').glob('*.json')
         self.assertEqual(stat.S_IMODE(cache.stat().st_mode), 0o600)
         modified = cache.stat().st_mtime_ns
         display, _ = self.run_status()
         self.assertIn('0.4 t/s', display)
-        self.assertIn('⎇ main', display)
+        self.assertNotIn('main', display)
         self.assertEqual(cache.stat().st_mtime_ns, modified)
 
         with transcript.open('a') as stream:
             stream.write(json.dumps(dict(type='user', gitBranch='feature/new')) + '\n')
-        self.assertIn('⎇ feature/new', self.run_status()[0])
+        display, _ = self.run_status()
+        self.assertNotIn('feature/new', display)
+        self.assertNotIn('branch', json.loads(cache.read_text()))
+        self.assertIn('0.4 t/s', display)
         with transcript.open('a') as stream:
             stream.write('[]\n')
         display, errors = self.run_status()

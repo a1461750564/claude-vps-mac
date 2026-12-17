@@ -104,15 +104,15 @@ def terminal_width():
     return max(1, columns - 4)
 
 
-def session_metrics(transcript_path):
-    """Reuse the local log tail for the branch and speed, without SSH or Git."""
+def output_rate(transcript_path):
+    """Read at most 512 KiB on log changes; cache only timing/token metadata."""
     if not transcript_path:
-        return None, None
+        return None
     transcript = Path(transcript_path)
     try:
         info = transcript.stat()
     except FileNotFoundError:  # A new session may not have a transcript yet.
-        return None, None
+        return None
     if not stat.S_ISREG(info.st_mode):
         raise ValueError("transcript is not a regular file")
     fingerprint = [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns]
@@ -130,13 +130,13 @@ def session_metrics(transcript_path):
     if not isinstance(cached, dict):
         print("statusline-zh: rebuilding speed cache with invalid structure", file=sys.stderr)
         cached = {}
-    if cached.get("version") == 2 and cached.get("fingerprint") == fingerprint:
+    if cached.get("version") == 1 and cached.get("fingerprint") == fingerprint:
         measurement = cached.get("measurement")
         if measurement is None or (isinstance(measurement, dict) and number(measurement.get("tps")) is not None):
-            return measurement, cached.get("branch")
+            return measurement
         print("statusline-zh: rebuilding speed cache with invalid measurement", file=sys.stderr)
 
-    requests, latest, branch = {}, None, None
+    requests, latest = {}, None
     with transcript.open("rb") as stream:
         start = max(0, info.st_size - 512 * 1024)
         stream.seek(max(0, start - 1))
@@ -151,8 +151,6 @@ def session_metrics(transcript_path):
         record = json.loads(line)
         if not isinstance(record, dict):
             raise ValueError("transcript record is not a JSON object")
-        if record.get("type") in ("user", "assistant") and not record.get("isSidechain"):
-            branch = record.get("gitBranch")
         if record.get("type") == "api-request" and record.get("id"):
             requests[record.get("id")] = record
         elif record.get("type") == "assistant" and not record.get("isSidechain"):
@@ -172,7 +170,7 @@ def session_metrics(transcript_path):
             if duration > 0:
                 measurement = {"output_tokens": count, "duration_ms": duration * 1000,
                                "tps": count / duration, "completed_at": latest["timestamp"]}
-    state = {"version": 2, "fingerprint": fingerprint, "measurement": measurement, "branch": branch}
+    state = {"version": 1, "fingerprint": fingerprint, "measurement": measurement}
     fd, temporary = tempfile.mkstemp(prefix=".speed-", dir=cache_dir)
     try:
         with os.fdopen(fd, "w") as stream:
@@ -181,7 +179,7 @@ def session_metrics(transcript_path):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
-    return measurement, branch
+    return measurement
 
 
 def clean(value):
@@ -189,11 +187,7 @@ def clean(value):
 
 
 def tokens(value):
-    if value < 10000:
-        return str(int(value))
-    if value >= 1000000:
-        return f"{value / 10000:.0f}万"
-    return f"{value / 10000:.1f}".removesuffix(".0") + "万"
+    return f"{value / 1000:.0f}k" if value >= 1000 else str(int(value))
 
 
 def width(text):
@@ -237,10 +231,8 @@ def cache_status(cache, now, compact):
     else:
         value, shade = "—", "muted"
 
-    # Keep the hit rate and throughput in place as the countdown expires.
-    pad = " " * max(0, (9 if compact else 17) - width(label + value))
     marker = "" if compact else color("○ " if shade == "muted" else "● ", shade)
-    return marker + color(label, "label") + color(value, shade, bold=True) + pad
+    return marker + color(label, "label") + color(value, shade, bold=True)
 
 
 def performance(data, now, measurement, error, columns):
@@ -259,29 +251,23 @@ def performance(data, now, measurement, error, columns):
         label = color("速度 ", "muted") if columns >= 88 else ""
         value = color("日志异常", "coral") if error else color(speed.rjust(3), "text") + color(" t/s", "muted")
         parts.append(label + value)
-    return (" " if compact else "  " if columns < 96 else "    ").join(parts)
+    return (" " if compact else "  ").join(parts)
 
 
-def header(data, now, measurement, error, branch, columns):
+def header(data, now, measurement, error, columns):
     model = data.get("model") or {}
     name = clean(model.get("display_name") or model.get("id") or "模型待更新")
     effort = clean((data.get("effort") or {}).get("level") or "")
-    branch = clean(branch or (data.get("worktree") or {}).get("branch") or "")
     metrics = performance(data, now, measurement, error, columns)
     marker = color("✻ ", "star", bold=True)
     room = columns - width(metrics) - 2
     if room < 6:
         return color(shorten(ANSI.sub("", metrics), columns), "text")
-    gap = "  " if columns >= 96 else " "
-    effort_part = gap + color(effort, "label") if effort else ""
+    effort_part = " " + color(effort, "label") if effort else ""
     if width(marker + effort_part) + 4 > room:
         effort_part = ""
     left = marker + color(shorten(name, room - width(marker + effort_part)), "bright", bold=True) + effort_part
-    prefix = gap + ("⎇ " if columns >= 60 else "⎇")
-    available = room - width(left + prefix)
-    if branch and available >= 2:
-        left += color(prefix, "muted") + color(shorten(branch, available), "label")
-    return left + " " * (columns - width(left + metrics)) + metrics
+    return left + "  " + metrics
 
 
 def progress_rows(context, quotas, columns):
@@ -303,7 +289,7 @@ def progress_rows(context, quotas, columns):
         part += bar(pct, ctx_size if ctx else quota_size)
         part += color(value.rjust(5 if columns >= 92 else 4), usage_color(pct, "bright"), bold=True)
         if ctx and columns >= 76:
-            part += " " + color(pad_left(detail, 13), "muted")
+            part += " " + color(pad_left(detail, 9), "muted")
         elif not ctx:
             clock_width = (4, 7)[index - 1] if columns < 64 else (7, 8)[index - 1]
             part += color((" ↻ " if columns >= 96 else " ") + pad_left(detail, clock_width), "muted")
@@ -354,11 +340,11 @@ def main():
 
     error = False
     try:
-        measurement, branch = session_metrics(data.get("transcript_path"))
+        measurement = output_rate(data.get("transcript_path"))
     except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
         print(f"statusline-zh: speed unavailable: {type(exc).__name__}: {exc}", file=sys.stderr)
-        measurement, branch, error = None, None, True
-    print(header(data, now, measurement, error, branch, columns))
+        measurement, error = None, True
+    print(header(data, now, measurement, error, columns))
     print(progress_rows(("上下文", percent, counts), quotas, columns))
 
 
