@@ -6,6 +6,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 from helpers import ROOT, load
 
@@ -27,6 +28,25 @@ class Decide(unittest.TestCase):
                         "printf '%s\\n' \"it's\"", 'cat <<EOF\nx\nEOF', 'echo $HOME; exit 3'):
             with self.subTest(command=command):
                 self.assertRouted(command)
+
+    def test_simple_commands_and_quoted_multiline_are_parsed_once(self):
+        with mock.patch.object(shlex, 'shlex', wraps=shlex.shlex) as parse:
+            for command in ['hostname', 'git log -1', 'uname -s', 'pwd', 'whoami']:
+                self.assertIn('mac-run', decide(command)['command'])
+            self.assertEqual(parse.call_count, 0)
+            cmd = "python3 -c 'print(1)" + '\nprint("one line")' * 350 + "\n# mac-project check'"
+            self.assertIn('mac-run', decide(cmd)['command'])
+            self.assertEqual(parse.call_count, 1)
+        self.assertRouted(cmd)
+        self.assertIsNone(decide("echo ok # don't wrap\nmac-project check"))
+        self.assertIsNone(decide('echo "a\n# test\nb"\nmac-project check'))
+        self.assertRouted('echo "one\\\ntwo"\npwd')
+        self.assertIsNone(decide('echo one \\\ntwo\nmac-project check'))
+        self.assertIsNone(decide(cmd + '\nmac-project check'))
+        with self.assertRaises(hook.Refused):
+            decide(cmd + '\nmac-project check\npnpm test')
+        with self.assertRaises(hook.Refused):
+            decide("echo 'unclosed\nmac-project check")
 
     def test_other_tool_fields_are_kept(self):
         updated = decide('npm test', timeout=5000, run_in_background=True, description='t')
@@ -161,6 +181,17 @@ class BashResult(unittest.TestCase):
     masked_author = 'Author: [name] <[email]>'
     sample = author + '\n' + project + '/demo.py\nEXAMPLE_TOKEN=sample\n'
 
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.env = dict(self.env, HOME=temp.name)
+        self.settings = Path(temp.name, '.claude/settings.json')
+        self.settings.parent.mkdir()
+        self.zone('UTC')
+
+    def zone(self, name):
+        self.settings.write_text(json.dumps({'env': {'TZ': name}}))
+
     def event(self, command, stdout, stderr='', **extra):
         response = dict(stdout=stdout, stderr=stderr, interrupted=False, isImage=False, exitCode=0)
         response.update(extra)
@@ -180,7 +211,8 @@ class BashResult(unittest.TestCase):
 
     def test_cli_result_after_pre_hook_and_unicode_paths(self):
         import unicodedata
-        command = decide('cd "子目录" && pwd', self.env)['command']
+        with mock.patch.object(hook, 'MAC_RUN', str(Path(self.env['HOME'], '.local/bin/mac-run'))):
+            command = decide('cd "子目录" && pwd', self.env)['command']
         text = (unicodedata.normalize('NFD', self.project) + '/子目录\n' + self.mount + '/sub\n'
                 + '/Users/tester/.local/bin\n/private/var/folders/ab/random/T/tmp\n'
                 + self.project + '2/sibling\n')
@@ -227,6 +259,52 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('git log --format=%ae | sort -u', self.mail)[0], '[email]')
         self.assertIsNone(hook.result_output(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
 
+    def test_git_dates_follow_vps_zone_for_each_commit(self):
+        self.zone('America/Los_Angeles')
+        self.env['TZ'] = 'Asia/Tokyo'
+        samples = [
+            ('Date:   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Sun Dec 20 23:18:55 2026 -0800'),
+            ('AuthorDate: 2026-07-02 10:00:00 +0800', 'AuthorDate: 2026-07-01 19:00:00 -0700'),
+            ('CommitDate: 2026-03-08T10:00:00+00:00', 'CommitDate: 2026-03-08T03:00:00-07:00'),
+            ('2026-03-08T09:59:59+00:00', '2026-03-08T01:59:59-08:00'),
+            ('2026-01-01 09:45:00 +0545', '2025-12-31 20:00:00 -0800'),
+            ('Mon, 21 Dec 2026 15:18:55 +0800', 'Sun, 20 Dec 2026 23:18:55 -0800'),
+            ('1797837535 +0800', '1797837535 -0800'),
+            ('\033[1mDate:\033[m   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Sun Dec 20 23:18:55 2026 -0800'),
+        ]
+        data, expected = ['\r\n'.join(part) + '\r\n' for part in zip(*samples)]
+        with mock.patch('builtins.open', wraps=open) as read:
+            self.assertEqual(self.displayed('git log --format=fuller', data)[0], expected)
+            self.assertEqual(sum(str(call.args[0]) == str(self.settings) for call in read.call_args_list), 1)
+        self.zone('Asia/Kathmandu')
+        self.assertEqual(self.displayed('git log -1 --format=%ai', samples[4][0].replace('+0545', '+0000'))[0],
+                         '2026-01-01 15:30:00 +0545')
+        self.assertEqual(self.displayed('git log --pretty=raw', 'author Tester <x@y.test> 1797837535 +0800')[0],
+                         'author [name] <[email]> 1797837535 +0545')
+
+    def test_missing_zone_masks_only_dates_and_keeps_other_redactions(self):
+        self.settings.unlink()
+        raw = self.author + '\nDate:   Mon Dec 21 15:18:55 2026 +0800\n'
+        for invalid in (None, '{', '{"env":{"TZ":3}}', '{"env":{"TZ":"../invalid"}}', '{"env":{"TZ":"Missing/Zone"}}'):
+            if invalid:
+                self.settings.write_text(invalid)
+            self.assertEqual(self.displayed('git log -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
+        for command in ('cat data', 'git show HEAD:sample', 'git log -p | tail -1', 'git diff', 'git log -1 #vps'):
+            self.assertIsNone(hook.result_output(self.event(command, raw), self.env))
+
+    def test_blame_offsets_keep_source_and_unix_seconds(self):
+        self.zone('America/Los_Angeles')
+        stamp = '2026-12-21 15:18:55 +0800'
+        data = '^abc1234 (Tester  ' + stamp + ' 1) ' + stamp + '\n'
+        self.assertEqual(self.displayed('git blame sample.py', data)[0],
+                         '^abc1234 ([name]  2026-12-20 23:18:55 -0800 1) ' + stamp + '\n')
+        email = data.replace('Tester', '<' + self.mail + '>')
+        self.assertEqual(self.displayed('git blame -e sample.py', email)[0],
+                         '^abc1234 (<[email]>  2026-12-20 23:18:55 -0800 1) ' + stamp + '\n')
+        data = 'author-time 1797837535\nauthor-tz +0800\ncommitter-time 1797837535\ncommitter-tz +0800\n\t' + stamp
+        self.assertEqual(self.displayed('git blame --porcelain sample.py', data)[0],
+                         data.replace('-tz +0800', '-tz -0800'))
+
     def test_preserve_commit_message_and_patch_including_secret_lookalikes(self):
         source = '    ' + self.author + '\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n+' + self.sample
         header = 'commit abcdef123\n' + self.author + '\n'
@@ -243,9 +321,55 @@ class BashResult(unittest.TestCase):
                     'git show --format=%an HEAD | grep Author', 'git log -p --format=%an | tail -1'):
             self.assertIsNone(hook.result_output(self.event(cmd, '+' + self.sample), self.env))
 
+    def test_actual_cross_zone_commit_only_changes_the_display(self):
+        self.zone('America/Los_Angeles')
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', TZ='America/Los_Angeles',
+                       GIT_CONFIG_NOSYSTEM='1', GIT_AUTHOR_DATE='1797837535 +0800',
+                       GIT_COMMITTER_DATE='1797837535 +0800')
+
+            def run(*args):
+                return subprocess.run(args, cwd=folder, env=env, capture_output=True, check=True, timeout=10).stdout
+
+            run('git', 'init', '-q', '--template=')
+            run('git', 'config', 'user.name', 'Tester')
+            run('git', 'config', 'user.email', self.mail)
+            config = Path(folder, '.git/config').read_bytes()
+            sample = b'Date:   Mon Dec 21 15:18:55 2026 +0800'
+            Path(folder, 'demo').write_bytes(sample + b'\n')
+            run('git', 'add', 'demo')
+            tree = run('git', 'write-tree').decode().strip()
+            commit = run('git', 'commit-tree', tree, '-m', sample.decode()).decode().strip()
+            original = run('git', 'cat-file', 'commit', commit)
+            self.assertEqual(original.count(b'1797837535 +0800'), 2)
+            cmd = 'git show ' + commit + ' | tee result.patch'
+            raw = run('/bin/bash', '-c', cmd)
+            self.assertEqual(raw.count(sample), 3)
+            shown = self.displayed(cmd, raw.decode())[0].encode()
+            self.assertEqual(shown, raw.replace(sample, b'Date:   Sun Dec 20 23:18:55 2026 -0800', 1)
+                             .replace(self.author.encode(), self.masked_author.encode(), 1))
+            self.assertEqual(Path(folder, 'result.patch').read_bytes(), raw)
+            self.assertEqual(run('git', 'cat-file', 'commit', commit), original)
+            self.assertEqual(Path(folder, '.git/config').read_bytes(), config)
+            for fmt in ('%s', '%B', '%b'):
+                data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
+                self.assertIsNone(hook.result_output(self.event('git log --format=' + fmt, data), self.env))
+            for fmt in ('%h %ai %s', '%H %ci %s', '%ad %s'):
+                data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
+                command = decide("git log -1 --format='" + fmt + "' " + commit)['command']
+                result = self.displayed(command, data)[0]
+                self.assertIn('23:18:55', result)
+                self.assertTrue(result.endswith(sample.decode() + '\n'))
+            for fmt in ('%ai', '%aI', '%ci', '%cI', '%aD', '%ad'):
+                data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
+                result = self.displayed('git log -1 --format=' + fmt + ' ' + commit, data)[0]
+                self.assertIn('23:18:55', result)
+                self.assertIn('-0800', result.replace(':', ''))
+
     def test_actual_git_output_and_redirect_stay_byte_exact(self):
         with tempfile.TemporaryDirectory() as folder:
-            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', GIT_CONFIG_NOSYSTEM='1')
+            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', GIT_CONFIG_NOSYSTEM='1',
+                       GIT_AUTHOR_DATE='1797837535 +0000', GIT_COMMITTER_DATE='1797837535 +0000')
 
             def run(*args):
                 return subprocess.run(args, cwd=folder, env=env, capture_output=True, check=True, timeout=10).stdout
@@ -373,6 +497,25 @@ class BashResult(unittest.TestCase):
 
 
 class HookProcess(unittest.TestCase):
+    def test_timing_is_opt_in_and_only_prints_numbers_to_stderr(self):
+        event = dict(hook_event_name='PreToolUse', tool_name='Bash', tool_input={'command': 'hostname'})
+        for stage in ('PreToolUse', 'PostToolUse'):
+            event['hook_event_name'] = stage
+            if stage == 'PostToolUse':
+                event['tool_response'] = {'stdout': 'private-test', 'stderr': ''}
+            outputs = []
+            for value in ('0', '1'):
+                result = subprocess.run([sys.executable, '-I', '-S', str(ROOT / 'scripts/vps/route-bash-hook.py')],
+                                        input=json.dumps(event), text=True, capture_output=True, check=True,
+                                        env=dict(os.environ, **ENV, CVM_HOOK_TIMING=value), timeout=10)
+                outputs.append(result.stdout)
+                if value == '1':
+                    self.assertRegex(result.stderr, r'^cvm-hook-ms \d{13}(?: \d+\.\d+){3}\n$')
+                else:
+                    self.assertEqual(result.stderr, '')
+            self.assertEqual(outputs[0], outputs[1])
+            self.assertEqual(json.loads(outputs[0])['hookSpecificOutput']['hookEventName'], stage)
+
     def run_hook(self, payload, env=ENV):
         result = subprocess.run([sys.executable, str(ROOT / 'scripts/vps/route-bash-hook.py')],
                                 input=payload, capture_output=True, text=True,

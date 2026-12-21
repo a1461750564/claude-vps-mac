@@ -58,8 +58,8 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 检查 | 如何看结果 |
 | --- | --- |
 | 启动参数与环境 | 追加提示包含测试项目或挂载绝对路径，或项目启动环境未设置关闭 Git 快照时失败。不会读取账号邮箱或历史会话。 |
-| Bash 返回 | 通过已安装脚本模拟三次 `PostToolUse`。`git log` 样例应替换项目根、虚构姓名、邮箱和认证头，`cat` 的同一份样例必须原样保留，`git config --get user.name` 应返回 `[redacted]`。失败时不记录通过。 |
-| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。五次 `PreToolUse`、三次 `PostToolUse` 各打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
+| Bash 返回 | 通过已安装脚本模拟三次 `PostToolUse`。`git log` 样例应替换项目根、虚构姓名、邮箱和认证头，按 VPS 时区换算 1 月的作者时间和 7 月的提交者时间，`cat` 的同一份样例必须原样保留，`git config --get user.name` 应返回 `[redacted]`。失败时不记录通过。 |
+| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。五次 `PreToolUse`、三次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 在 Mac 的 Bash 内核对导出变量，除 `HOME`、`PATH`、四项时区语言、Bash 自身和桥接路径变量外，有额外导出项就失败。不返回私人变量的名称和值。 |
 | 账号与文件权限 | 在临时项目旁创建仅发起账号可读写的空文件。独立账号必须无法打开它，检查异常不记录通过。共用日常账号或独立账号属于管理员组会显示 `WARN`。仍要在实际项目盘用临时文件复验。 |
 | 自动批准 | VPS 用户配置默认使用 `bypassPermissions` 时显示 `WARN`，不会更改设置。实际会话模式另行核对。 |
@@ -92,11 +92,29 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
 | Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
 
+**Git 时间。** [Git 默认日期](https://git-scm.com/docs/git-log)保留提交时的时区。返回 Hook 才按 VPS 用户 `~/.claude/settings.json` 的 `env.TZ` 换算，按提交当时的夏令时规则处理。例如 `America/Los_Angeles` 下，`Mon Dec 21 15:18:55 2026 +0800` 显示为 `Sun Dec 20 23:18:55 2026 -0800`。两者是同一时刻。无法读取目标时区时，可识别的日期字段显示 `[date]`。
+
+覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
+
 **原文优先。** `cat`、`git show HEAD:file`、`git diff`、源码搜索、无法可靠分类的混合输出保留原文。原生 Read、Edit、Write、Glob、Grep、CLI 内部 Git、`#vps`、Monitor、后台流、图片、含空字节的结果及失败回显不在覆盖范围内。自定义格式、彩色输出、截断、命令参数和代码里的敏感内容仍可能进入上下文。不要用真实密钥测试。
 
 返回 Hook 可能被中断、超时或被其他设置影响。[官方说明](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)指出，遥测等可在它运行前取得原文，替换结构不匹配时模型也可能拿到原文。[失败事件](https://code.claude.com/docs/en/hooks#posttoolusefailure-decision-control)不能依此替换错误。历史会话和外部日志不会被清理。
 
-真实验收只用临时项目和虚构身份。先按[首次验收](#首次验收)确认路由，再分别让 Claude 调用 Bash 执行 `pwd`、`git config user.name`、`git log -1` 和 `cat sample.txt`，要求它复述结果。前三项应分别隐藏根路径、姓名和提交头中的身份，最后一项保留文件中的同样字符。用 Mac 终端核对文件、Git 姓名、提交作者和提交者未变。
+真实验收只用临时项目和虚构身份。先按[首次验收](#首次验收)确认路由，再分别让 Claude 调用 Bash 执行 `pwd`、`git config user.name`、`git log -1` 和 `cat sample.txt`，要求它复述结果。前三项应分别隐藏根路径、姓名和提交头中的身份，最后一项保留文件中的同样字符。用不同偏移的测试提交核对显示时间，再在 Mac 终端用 `git cat-file commit HEAD` 对照原始秒数和偏移，确认文件、Git 姓名、作者和提交者未变。
+
+### Hook 耗时排查
+
+先看 `scripts/cvm doctor --deep` 单独启动每个 Hook 的耗时，再看同一临时挂载中并发启动的三个调用前 Hook，固定按 `pwd`、`whoami`、`hostname` 的顺序显示。并发组只检查路由和权限，三条命令不会执行。单次样本仅用于定位，不设置速度门槛。
+
+需要继续排查时，可在临时项目只对一次会话启用分段计时，退出后照常启动即可。请用虚构数据，CLI 自身的调试日志可能包含项目内容。
+
+```bash
+claude --settings '{"env":{"CVM_HOOK_TIMING":"1"}}' --debug
+```
+
+Hook 默认不输出计时。启用后，在 [Claude Code 调试日志](https://code.claude.com/docs/en/hooks) 的标准错误记录里找 `cvm-hook-ms`。其后四个数字依次为脚本开始执行时的 Unix 毫秒、脚本初始化耗时、等待并解析输入耗时、处理和刷新输出耗时，单位均为毫秒。计时行不含命令、路径、工具 ID 或输出正文。Hook 自身不保存日志。
+
+若 CLI 记录了数秒而后三项总和很小，继续查脚本开始前的等待、解释器启动、CLI 调度与结束后的输出收集。只有最后一项偏高时才重点查命令解析和返回处理。记录缺失时不可当成零耗时。真实 CLI 是否保留该行需在对应版本复验。
 
 ### CLI 更新后复检
 
@@ -170,7 +188,7 @@ uname -s; date '+%Z %z'; printf '%s\n' "$TZ" "$LANG" "$LC_ALL" "$LANGUAGE"; loca
 
 应返回 `Darwin`，当前 UTC 偏移、时区名、语言和字符集应与 VPS 配置一致。在 Mac 普通终端另跑一次，与部署前本机的输出比较，确认没有变化。会话外直接运行 `mac-project exec` 只检验普通登录环境。
 
-这项设置影响回连命令及其子进程的默认值，包括测试、构建和新 Git 提交。命令可自行覆盖变量。历史提交和日志保留原来的时间信息，直接读取 macOS 系统偏好仍能看到本机地区。它不改变 SSHFS 文件内容，也不接管单独运行的插件或 MCP 服务。
+这项设置影响回连命令及其子进程的默认值，包括测试、构建和新 Git 提交。命令可自行覆盖变量。历史提交和日志保留原来的时间信息。[Bash 返回](#bash-返回脱敏)只换算可识别的 Git 时间。直接读取 macOS 系统偏好仍能看到本机地区。它不改变 SSHFS 文件内容，也不接管单独运行的插件或 MCP 服务。
 
 核对实际 CLI 访问 Anthropic 的代理/路由日志与准备阶段一致；不以 Mac 出口、root shell 或普通 IP 查询站的出口代替。若语言或时区不一致，检查 VPS 用户 `settings.json` 中的 `env.TZ/LANG/LC_ALL/LANGUAGE`，以及项目、项目本地、受管设置和 `--settings` 的覆盖。按 [固定 Claude 会话环境](setup-vps.md#固定-claude-会话环境) 修正后新开会话复验；不要求把整台 Mac 改成服务器语言。
 
@@ -209,7 +227,7 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
 3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
-4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。开发版已关闭快照，若会话记录显示 Hook 慢，先对照深检的独立耗时，再排查并发负载、其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
+4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。开发版已关闭快照，若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
 ## 故障处理

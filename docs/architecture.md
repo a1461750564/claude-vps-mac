@@ -51,7 +51,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
-- 开发版在 VPS 上用同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它只接收 CLI 传来的事件，识别命令来源和文本类型，命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
+- 开发版在 VPS 上用同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示改用相对路径或 `"$MAC_PROJECT_DIR"`。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。

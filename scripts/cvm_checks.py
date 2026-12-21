@@ -1,4 +1,5 @@
 """VPS-side runtime checks, run as the ordinary Claude user, never as root."""
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
@@ -217,9 +218,11 @@ def check_tool_environment(env, expected):
     return {'separate': actual['separate'], 'admin': actual['admin']}
 
 
-def check_result_hook(env, run_hook):
+def check_result_hook(env, run_hook, zone):
     """Exercise the installed hook with synthetic data, without a model request."""
-    sample = 'Author: Test <author@example.invalid>\n' + env['MAC_PROJECT_DIR'] + '/source.txt\n'
+    dates = ('AuthorDate: 2026-01-15 16:00:00 +0800\n'
+             'CommitDate: 2026-07-15 08:00:00 +0000\n')
+    sample = 'Author: Test <author@example.invalid>\n' + dates + env['MAC_PROJECT_DIR'] + '/source.txt\n'
     response = dict(stdout=sample, stderr='Authorization: Bearer example', interrupted=False, isImage=False)
 
     def simulate(command):
@@ -227,11 +230,16 @@ def check_result_hook(env, run_hook):
                      tool_input={'command': shlex.join([RUN, command])})
         return run_hook(event)
 
-    expected = dict(response, stdout='Author: [name] <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
+    target = ZoneInfo(zone)
+    converted = ''
+    for label, month in [('AuthorDate', 1), ('CommitDate', 7)]:
+        stamp = datetime(2026, month, 15, 8, tzinfo=timezone.utc).astimezone(target)
+        converted += f'{label}: {stamp:%Y-%m-%d %H:%M:%S %z}\n'
+    expected = dict(response, stdout='Author: [name] <[email]>\n' + converted + '$MAC_PROJECT_DIR/source.txt\n',
                     stderr='Authorization: [redacted]')
-    output = simulate('git log -1')
+    output = simulate('git log -1 --format=fuller --date=iso')
     check(output and json.loads(output) == {'hookSpecificOutput': {
-        'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}, 'Bash 返回脱敏自检失败。')
+        'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}, 'Bash 返回脱敏自检失败，请核对 Git 时间与身份。')
     check(not simulate('cat source.txt'), 'Bash 返回脱敏改写了源码样例。')
     response.update(stdout='Test Person', stderr='')
     output = simulate('git config --get user.name')
@@ -245,13 +253,26 @@ def exercise(project, session, peer, token, environment, hook_commands):
                USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
     timings = {'PreToolUse': [], 'PostToolUse': []}
 
-    def run_hook(event):
+    def measure_hook(event):
         stage = event.setdefault('hook_event_name', 'PreToolUse')
         data = json.dumps(event)
         start = time.monotonic()
         output = invoke(hook_commands[stage], env=env, stdin=data)
-        timings[stage].append(round((time.monotonic() - start) * 1000, 1))
+        return output, round((time.monotonic() - start) * 1000, 1)
+
+    def run_hook(event):
+        output, ms = measure_hook(event)
+        timings[event['hook_event_name']].append(ms)
         return output
+
+    def pre_probe(command):
+        # Check routing under contention, without running any of the three commands.
+        output, ms = measure_hook({'tool_name': 'Bash', 'permission_mode': 'default',
+                                   'tool_input': {'command': command}})
+        routed = json.loads(output)['hookSpecificOutput']
+        check(routed.get('permissionDecision') == 'ask' and
+              shlex.split(routed['updatedInput']['command']) == [RUN, command], '并发路由 Hook 改写或权限异常。')
+        return ms
 
     check(Path('source.txt').read_text() == token, 'SSHFS 读取结果不匹配。')
     reply = Path('reply.txt')
@@ -278,7 +299,9 @@ def exercise(project, session, peer, token, environment, hook_commands):
     local = run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'uname -s #vps'}})
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
     privacy = check_tool_environment(env, environment)
-    check_result_hook(env, run_hook)
+    check_result_hook(env, run_hook, environment['TZ'])
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
     return disconnect(project, env), privacy, timings
 

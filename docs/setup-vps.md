@@ -243,6 +243,8 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 }
 ```
 
+**开发版的提交时间**　返回 Hook 与 Mac 命令共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。Hook 在需要处理时间时读取 VPS 用户的 `~/.claude/settings.json`，按每次提交的时刻确定 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
+
 **开发版的 Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
 
 无需写入全局设置或修改 Git 身份。用户、项目、受管设置或 `--settings` 的 `env` 若显式把该变量设为其他值，项目入口会提示冲突并停止。核对报错指向的配置来源，保留其他个人设置。

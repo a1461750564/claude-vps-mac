@@ -664,7 +664,7 @@ class Commands(Temporary):
             self.assertEqual(sentinel.stat().st_size, 0)
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000],
-                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3},
+                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
                     'privacy': {'separate': False, 'admin': False, 'bypass': True}}
 
         with mock.patch.object(cvm, 'query', side_effect=remote), mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -674,6 +674,8 @@ class Commands(Temporary):
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
+        self.assertIn('并发 PreToolUse', self.output.getvalue())
+        self.assertIn('31 32 33', self.output.getvalue())
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACLs')
     def test_separate_login_access_rules_apply_only_to_temporary_project(self):
@@ -684,7 +686,7 @@ class Commands(Temporary):
             self.assertIn('inherited allow read', rules)
             (project / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 456, 'memory': [1000, 4000],
-                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3},
+                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
                     'privacy': {'separate': True, 'admin': False, 'bypass': False}}
 
         # Exercise actual chmod and inheritance on a throwaway directory with the current user only.
@@ -749,14 +751,17 @@ class Commands(Temporary):
     def test_deep_rejects_missing_redaction_or_modified_source(self):
         env = dict(MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/mount')
         with self.assertRaisesRegex(ValueError, '脱敏自检'):
-            checks.check_result_hook(env, lambda _: '')
-        expected = dict(stdout='Author: [name] <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
+            checks.check_result_hook(env, lambda _: '', 'UTC')
+        expected = dict(stdout='Author: [name] <[email]>\nAuthorDate: 2026-01-15 08:00:00 +0000\n'
+                               'CommitDate: 2026-07-15 08:00:00 +0000\n$MAC_PROJECT_DIR/source.txt\n',
                         stderr='Authorization: [redacted]', interrupted=False, isImage=False)
         reply = json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}})
         with self.assertRaisesRegex(ValueError, '改写了源码'):
-            checks.check_result_hook(env, lambda _: reply)
+            checks.check_result_hook(env, lambda _: reply, 'UTC')
+        with self.assertRaisesRegex(ValueError, 'Git 时间'):
+            checks.check_result_hook(env, lambda _: reply, 'Asia/Tokyo')
         with self.assertRaisesRegex(ValueError, 'Git 用户名'):
-            checks.check_result_hook(env, mock.Mock(side_effect=[reply, '', '']))
+            checks.check_result_hook(env, mock.Mock(side_effect=[reply, '', '']), 'UTC')
 
     @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
@@ -775,6 +780,8 @@ class Commands(Temporary):
         subprocess.run(['git', 'init', '-q', '--template=', str(project)], check=True, cwd=project)
         # The fake transport on Linux may have no installed locales other than C.
         simulated = dict(TZ='Asia/Tokyo', LANG='C.UTF-8', LC_ALL='C.UTF-8', LANGUAGE='en')
+        (home / '.claude').mkdir()
+        (home / '.claude/settings.json').write_text(json.dumps({'env': simulated}))
         bridge.write_text('#!/bin/bash\ncd "$2" || exit 1\nPATH="${PATH#*:}"\n'
                           'if [[ "$3" == *"uname -s" ]]; then echo Darwin; else exec /usr/bin/env -i '
                           'PATH="$PATH" HOME="$HOME" TZ=Asia/Tokyo LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=en '
@@ -811,7 +818,7 @@ class Commands(Temporary):
                 (path / 'reply.txt').unlink()
             shared = True
             pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 5, 'PostToolUse': 3})
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 5, 'PostToolUse': 3, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertFalse(privacy['separate'])

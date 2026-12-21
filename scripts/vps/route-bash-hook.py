@@ -10,17 +10,22 @@ The rest of such a command runs there too, except project toolchains (package
 managers, builds, tests, project scripts): mixed with those it is refused, not guessed.
 Routing failures deny the call. PostToolUse only changes selected display fields.
 """
+import time
+
+if __name__ == '__main__':
+    started = time.monotonic_ns()
+    started_ms = time.time_ns() // 1_000_000
+
 import json
 import os
 import re
-import shlex
 import sys
 
 MAC_RUN = os.path.expanduser('~/.local/bin/mac-run')
-VPS_MARK = re.compile(r'(^|\s)#vps\s*$')
-BARE_CD = re.compile(r'''cd(\s+("[^"]*"|'[^']*'|[^\s;&|<>`$()'"]+))?''')
-HEREDOC = re.compile(r'''(?<!<)<<(?!<)(-?)\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\2''')
-QUOTED_OR_ESCAPED = re.compile(r'''\\[^\n]|'[^']*'|"(?:[^"\\]|\\.)*"''', re.DOTALL)
+VPS_MARK = r'(^|\s)#vps\s*$'
+BARE_CD = r'''cd(\s+("[^"]*"|'[^']*'|[^\s;&|<>`$()'"]+))?'''
+HEREDOC = r'''(?<!<)<<(?!<)(-?)\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\2'''
+QUOTED_OR_ESCAPED = r'''\\.|'[^']*'|"(?:[^"\\]|\\.)*"'''
 PUNCTUATION = '();&|<>'
 LITERAL_PUNCTUATION = str.maketrans({char: '\0%d' % index for index, char in enumerate(PUNCTUATION)})
 # After these words the next word is a command; after the closing ones it is not.
@@ -54,7 +59,8 @@ class Refused(Exception):
 
 def protect_punctuation(command):
     # shlex strips quoting and would otherwise make a literal '|' look like a pipe.
-    return QUOTED_OR_ESCAPED.sub(lambda match: match[0].translate(LITERAL_PUNCTUATION), command)
+    return re.sub(QUOTED_OR_ESCAPED, lambda match: match[0].translate(LITERAL_PUNCTUATION),
+                  command, flags=re.DOTALL)
 
 
 def restore_punctuation(word):
@@ -63,6 +69,8 @@ def restore_punctuation(word):
 
 def without_heredoc_bodies(command):
     """Heredoc bodies are data: drop them so their lines are not read as commands."""
+    if '<<' not in command:
+        return command
     kept, pending = [], []
     for line in command.split('\n'):
         if pending:
@@ -72,25 +80,34 @@ def without_heredoc_bodies(command):
             continue
         kept.append(line)
         pending += [(match.group(1) == '-', match.group(3))
-                    for match in HEREDOC.finditer(protect_punctuation(line))]
+                    for match in re.finditer(HEREDOC, protect_punctuation(line))]
     return '\n'.join(kept)
 
 
+def logical_lines(command):
+    """Split outside quotes and escapes, ignoring quotes inside shlex comments."""
+    if '\n' not in command:
+        yield command
+        return
+    start = 0
+    for match in re.finditer(QUOTED_OR_ESCAPED + r'|#[^\n]*|\n', command, re.DOTALL):
+        if match[0] == '\n':
+            yield command[start:match.start()]
+            start = match.end()
+    yield command[start:]
+
+
 def tokens(command):
-    """Shell words and operators, with ';' between lines. ValueError if unparsable."""
-    result, chunk = [], ''
-    for line in without_heredoc_bodies(command).split('\n'):
-        chunk = chunk + '\n' + line if chunk else line
-        lexer = shlex.shlex(protect_punctuation(chunk), posix=True, punctuation_chars=True)
+    """Tokenize each logical line once, including multiline quoted arguments."""
+    if re.fullmatch(r'[a-zA-Z0-9_./ -]+', command):
+        return [*command.split(), ';']
+    import shlex
+    result = []
+    for line in logical_lines(without_heredoc_bodies(command)):
+        lexer = shlex.shlex(protect_punctuation(line), posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
-        try:
-            words = list(lexer)
-        except ValueError:
-            continue  # A quote or escape continues on the next line.
-        result += words + [';']
-        chunk = ''
-    if chunk:
-        raise ValueError('unbalanced quotes')
+        result.extend(lexer)
+        result.append(';')
     return result
 
 
@@ -201,8 +218,10 @@ def project_program(word, program, environ):
 
 
 def is_vps_command(command):
+    if '#vps' not in command:
+        return False
     lines = command.strip().splitlines() or ['']
-    return any(VPS_MARK.search(line) for line in (lines[0], lines[-1]))
+    return any(re.search(VPS_MARK, line) for line in (lines[0], lines[-1]))
 
 
 def decide(event, environ):
@@ -223,7 +242,7 @@ def decide(event, environ):
     stripped = command.strip()
     if is_vps_command(stripped):
         return None
-    cd = BARE_CD.fullmatch(stripped)
+    cd = re.fullmatch(BARE_CD, stripped) if stripped.startswith('cd') else None
     if cd:
         # Only translate the actual project and its children, never a sibling
         # or the same string inside another path.
@@ -249,6 +268,9 @@ def decide(event, environ):
                           '请拆成两条：VPS 部分末尾加 #vps，项目命令照常在 Mac 执行。'
                           % (', '.join(sorted(set(vps))), ', '.join(mac)))
         return None  # mac-project or a VPS-only program cannot run on the Mac.
+    if command.isascii() and command.isalnum() and re.fullmatch(r'[/a-zA-Z0-9_.-]+', MAC_RUN):
+        return dict(tool_input, command=MAC_RUN + ' ' + command)
+    import shlex
     return dict(tool_input, command=shlex.quote(MAC_RUN) + ' ' + shlex.quote(command))
 
 
@@ -335,11 +357,16 @@ def output_kind(command):
     # Claude versions may report the original command or the PreToolUse rewrite.
     if len(command) > 16384:
         return 'source'
-    if command.startswith(shlex.quote(MAC_RUN) + ' '):
-        argv = shlex.split(command)
-        if len(argv) != 2 or argv[0] != MAC_RUN:
-            return 'source'
-        command = argv[1]
+    prefix = MAC_RUN + ' '
+    if command.startswith(prefix) and command[len(prefix):].isalnum():
+        command = command[len(prefix):]
+    elif command.startswith((prefix, "'")):
+        import shlex
+        if command.startswith(shlex.quote(MAC_RUN) + ' '):
+            argv = shlex.split(command)
+            if len(argv) != 2 or argv[0] != MAC_RUN:
+                return 'source'
+            command = argv[1]
     if is_vps_command(command) or '<<' in command or '$(' in command or '`' in command:
         return 'source'
     words = tokens(command)
@@ -393,6 +420,109 @@ def output_kind(command):
     return 'source'
 
 
+class GitDates:
+    """Localize Git display metadata only. Resolve the VPS zone once per result."""
+    days = 'Mon Tue Wed Thu Fri Sat Sun'.split()
+    months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
+
+    def __init__(self, environ, command):
+        self.home = environ.get('HOME')
+        self.zone = None
+        self.epochs = {}
+        # Custom subjects and bodies can themselves look like a Date: header.
+        # Only consume an explicit timestamp prefix in a mixed subject format.
+        self.subject = re.search(r'%[sbBf]', command)
+        self.prefix = re.search(r'(%[hH] )?%[ac][dDiI] %s\b', command) if self.subject else None
+
+    def target(self):
+        if self.zone is None:
+            from zoneinfo import ZoneInfo
+            try:
+                if not self.home or not os.path.isabs(self.home):
+                    raise ValueError('missing VPS home')
+                with open(os.path.join(self.home, '.claude/settings.json'), encoding='utf-8') as handle:
+                    name = json.load(handle)['env']['TZ']
+                if not isinstance(name, str):
+                    raise ValueError('invalid TZ')
+                self.zone = ZoneInfo(name)
+            except (KeyError, OSError, TypeError, ValueError):
+                self.zone = False
+        if not self.zone:
+            raise ValueError('invalid VPS zone')
+        return self.zone
+
+    def local(self, value):
+        from datetime import datetime
+        # Avoid locale-dependent strptime. Git uses English weekday/month names.
+        fields = value.split()
+        if len(fields) == 6:
+            if fields[0].endswith(','):
+                _, day, month, year, clock, offset = fields
+            else:
+                _, month, day, clock, year, offset = fields
+            value = f'{year}-{self.months.index(month)+1:02}-{int(day):02}T{clock}{offset}'
+        elif fields[0].isdigit():
+            return datetime.fromtimestamp(int(fields[0]), self.target())
+        else:
+            value = value[:10] + 'T' + value[11:].replace(' ', '')
+        if value[-3] != ':':
+            value = value[:-2] + ':' + value[-2:]
+        return datetime.fromisoformat(value).astimezone(self.target())
+
+    def convert(self, value):
+        try:
+            stamp = self.local(value)
+        except (ValueError, OverflowError, OSError):
+            return '[date]'
+        offset = stamp.strftime('%z')
+        if value[0].isalpha():
+            day, month = self.days[stamp.weekday()], self.months[stamp.month-1]
+            if value[3] == ',':
+                return f'{day}, {stamp.day} {month} {stamp:%Y %H:%M:%S} {offset}'
+            return f'{day} {month} {stamp.day} {stamp:%H:%M:%S %Y} {offset}'
+        if 'T' in value:
+            return stamp.isoformat()
+        if value.split()[0].isdigit():
+            return value.split()[0] + ' ' + offset
+        return f'{stamp:%Y-%m-%d %H:%M:%S} {offset}'
+
+    def history(self, line):
+        if not ('+' in line or '-' in line):
+            return line
+        if self.subject and not self.prefix:
+            return line
+        lead = r'(?:(?:AuthorDate|CommitDate|Date):[ \t]+)?'
+        tail = r'[ \t\r\n]*'
+        if self.prefix:
+            lead = r'[a-f0-9]{4,64} ' if self.prefix[1] else ''
+            tail = r' [^\n]*\n?'
+        match = re.fullmatch(
+            '(' + lead + ')'
+            r'((?:[A-Z][a-z]{2} [A-Z][a-z]{2} +\d{1,2} \d\d:\d\d:\d\d \d{4} |'
+            r'[A-Z][a-z]{2}, +\d{1,2} [A-Z][a-z]{2} \d{4} \d\d:\d\d:\d\d |'
+            r'\d{4}-\d\d-\d\d[ T]\d\d:\d\d:\d\d ?|\d{1,12} )[+-]\d\d:?\d\d)(' + tail + ')', line)
+        if match:
+            return match[1] + self.convert(match[2]) + match[3]
+        if line.startswith(('author ', 'committer ', 'tagger ', 'GIT_AUTHOR_IDENT=', 'GIT_COMMITTER_IDENT=', '[name] <')):
+            return re.sub(r'(?<=> )\d{1,12} [+-]\d{4}(?=[\r\n]*$)', lambda m: self.convert(m[0]), line)
+        return line
+
+    def blame(self, line):
+        # The source column, including tab-prefixed porcelain source, is opaque.
+        time_field = re.fullmatch(r'(author|committer)-time (\d+)[\r\n]*', line)
+        if time_field:
+            self.epochs[time_field[1]] = time_field[2]
+            return line
+        zone_field = re.fullmatch(r'(author|committer)-tz [+-]\d{4}([\r\n]*)', line)
+        if zone_field:
+            epoch = self.epochs.pop(zone_field[1], None)
+            offset = self.convert(epoch + ' +0000').split()[-1] if epoch else '[date]'
+            return zone_field[1] + '-tz ' + offset + zone_field[2]
+        return re.sub(r'^(\^?[a-f0-9]+ +\((?:\[name\]|<\[email\]>) +)'
+                      r'(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d [+-]\d{4})(?= +\d+\))',
+                      lambda m: m[1] + self.convert(m[2]), line, count=1)
+
+
 def git_identity(line, kind):
     """Only process metadata lines. Never search the source column of blame."""
     if kind == 'blame':
@@ -418,7 +548,7 @@ def git_identity(line, kind):
     return re.sub(r'^[^<\r\n]+(?= <[^<>]*> \d+ [+-]\d{4}[\r\n]*$)', '[name]', line)
 
 
-def display_text(text, environ, kind):
+def display_text(text, environ, kind, command=''):
     """Filter only display metadata. Never feed a replacement back into the shell."""
     if not text:
         return text
@@ -441,6 +571,7 @@ def display_text(text, environ, kind):
         if not re.match(r'^(?:commit [a-f0-9]{7,64}\b|tag \S+)', color.sub('', text.partition('\n')[0])):
             return text
         kind = 'history'
+    dates = GitDates(environ, command) if kind in ('history', 'blame', 'config') else None
     import unicodedata
     roots = {}
     for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
@@ -497,10 +628,10 @@ def display_text(text, environ, kind):
             if kind == 'named-history' and plain.strip():
                 lines.append('[identity]' + line[len(line.rstrip('\r\n')):])
                 continue
-            if plain.startswith(('Author:', 'Commit:', 'Committer:', 'Tagger:')):
+            if plain.startswith(('Author:', 'Commit:', 'Committer:', 'Tagger:', 'Date:', 'AuthorDate:', 'CommitDate:')):
                 line = plain
         if kind == 'blame':
-            lines.append(git_identity(line, kind))
+            lines.append(dates.blame(git_identity(line, kind)))
             continue
         if kind == 'environment':
             field = re.match(r'^(?:(?:export|declare -x) )?(\w+)=(.*)', line)
@@ -526,6 +657,8 @@ def display_text(text, environ, kind):
                           r'\1[owner]\2[group]', line)
         if kind in ('history', 'shortlog', 'config'):
             line = git_identity(line, kind)
+            if dates and (kind == 'history' or line.startswith(('GIT_AUTHOR_IDENT=', 'GIT_COMMITTER_IDENT='))):
+                line = dates.history(line)
             if '@' in line:
                 line = mail.sub('[email]', line)
         lines.append(line)
@@ -551,7 +684,7 @@ def result_output(event, environ):
         return
     updated = result.copy()
     if kind != 'frames':
-        updated['stdout'] = display_text(result['stdout'], environ, kind)
+        updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
     updated['stderr'] = display_text(result['stderr'], environ, 'frames' if kind == 'frames' else 'diagnostic')
     if updated != result:
         return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': updated}}
@@ -565,8 +698,11 @@ def deny(reason):
 
 def main():
     event = None
+    ready = time.monotonic_ns()
+    received = ready
     try:
         event = json.load(sys.stdin)
+        received = time.monotonic_ns()
         if event.get('hook_event_name') == 'PostToolUse':
             output = result_output(event, os.environ)
             if output:
@@ -584,13 +720,22 @@ def main():
             return
         deny('Mac 路由 hook 出错，命令未执行：%s' % error)
         return
-    if updated is not None:
-        # Only the active CLI mode can authorize automatic approval. Never infer
-        # it from a project setting, a tool argument or a missing event field.
-        decision = 'allow' if event.get('permission_mode') == 'bypassPermissions' else 'ask'
-        print(json.dumps({'hookSpecificOutput': {
-            'hookEventName': 'PreToolUse', 'permissionDecision': decision,
-            'updatedInput': updated}}, ensure_ascii=False))
+    else:
+        if updated is not None:
+            # Only the active CLI mode can authorize automatic approval.
+            decision = 'allow' if event.get('permission_mode') == 'bypassPermissions' else 'ask'
+            print(json.dumps({'hookSpecificOutput': {
+                'hookEventName': 'PreToolUse', 'permissionDecision': decision,
+                'updatedInput': updated}}, ensure_ascii=False))
+    finally:
+        if (os.environ.get('CVM_HOOK_TIMING') == '1' and os.environ.get('MAC_PROJECT_DIR')
+                and isinstance(event, dict) and __name__ == '__main__'):
+            sys.stdout.flush()
+            end = time.monotonic_ns()
+            # stderr only. Never include input, commands, paths or tool IDs.
+            print('cvm-hook-ms', started_ms, round((ready - started) / 1e6, 3),
+                  round((received - ready) / 1e6, 3), round((end - received) / 1e6, 3),
+                  file=sys.stderr)
 
 
 if __name__ == '__main__':
