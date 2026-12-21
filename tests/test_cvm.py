@@ -251,6 +251,7 @@ class Main(unittest.TestCase):
             module.return_value.load_config.return_value = config
             module.return_value.check_login.return_value = ('OK', 'daily')
             module.return_value.route_status.return_value = ('OK', 'utun1')
+            deep.return_value = {'separate': False, 'admin': False, 'bypass': True}
             data = cvm.payload('mac', False, False)
             self.assertEqual(cvm.apply(data), 0)
             report['manifest']['commit'] = data['commit']
@@ -270,12 +271,16 @@ class Main(unittest.TestCase):
             remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
             self.assertEqual(cvm.main(['doctor', '--deep']), 0, out.getvalue())
             self.assertIn('deep_at', cvm.load_json(record))
+            self.assertEqual(cvm.load_json(record)['deep_privacy'], deep.return_value)
+            self.assertIn('共用日常 Mac 账号', out.getvalue())
+            self.assertIn('bypassPermissions', out.getvalue())
             self.assertNotIn(ENV['TZ'], record.read_text())
             changed = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, TZ='America/New_York')), '')
             remote.side_effect = [probe, ok, changed]
             self.assertEqual(cvm.main(['doctor', '--deep']), 1)
             self.assertIn('体检期间 VPS', out.getvalue())
             self.assertNotIn('deep_at', cvm.load_json(record))
+            self.assertNotIn('deep_privacy', cvm.load_json(record))
             after['pending'] = 'upgrade other'
             remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
             self.assertEqual(cvm.main(['doctor', '--deep']), 1)

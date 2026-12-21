@@ -120,6 +120,8 @@ chmod 600 ~/.claude/settings.json
 
 还需核对项目、项目本地、受管设置和 `--settings` 是否覆盖了这四个环境变量；存在冲突时按真实生效来源修正，不能只验证用户文件。出口变化后，应同时重新核对系统设置和 CLI 的这四个值，再新开会话验收。
 
+开发版的 `mac-project exec` 在 Claude 项目会话里每次从上述用户文件读取这四项，忽略 SSH 传入及项目设置里的同名值。不要在项目中再定义一套环境。字段缺失、格式不符或 Mac 不支持对应的时区或语言时，相关命令会停止。运行 `scripts/cvm doctor --deep` 核对实际回连结果，详见[运行环境验收](operations.md#运行环境验收)。
+
 ### 安装和登录
 
 **只有实际出口、服务器时区、语言、时钟同步，以及当前安装 shell 和 CLI 环境设置全部确认后，才执行：**
@@ -186,7 +188,7 @@ cat ~/.ssh/claude_mac_ed25519.pub
 
 只把公钥加入 Mac，见 [授权 VPS 公钥](setup-mac.md#2-授权-vps-公钥)。
 
-1. 依据 `examples/vps-ssh.config` 合并当前用户 `~/.ssh/config`，替换 Mac 用户名和 Tailscale IP，保留其他 Host 块。
+1. 依据 `examples/vps-ssh.config` 合并当前用户 `~/.ssh/config`，替换 Mac 用户名和 Tailscale IP，保留其他 Host 块。建议填写[独立开发账号](setup-mac.md#独立开发账号)，核对 `ssh -G mac-project` 的 `forwardagent` 为 `no`，包括 SSHFS 使用的连接。
 2. 在 **Mac 本机**读取 `/etc/ssh/ssh_host_ed25519_key.pub`，通过已验证管理路径核对后，在 VPS `~/.ssh/claude_mac_known_hosts` 写入一行：
 
    ```text
@@ -226,11 +228,13 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
 
-无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
+在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。开发版在 Claude 项目会话内对这条命令只返回 `system: Darwin`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
 
 ## 5. CLI 设置与全局规则
 
 将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 `Bash|Monitor` PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+
+**开发版的返回脱敏**　安装同版 `route-bash-to-mac.py` 后，再按模板合并 `hooks.PostToolUse` 中单独匹配 `Bash` 的组。使用 `/usr/bin/python3 -I -S /home/claude/.claude/hooks/route-bash-to-mac.py`，超时 10 秒，保持同步、无条件执行。仅路由的 `PreToolUse` 配 `onFailure`。向导会同时处理两项注册，发现本项目的重复或冲突项会停下。使用 v1.0.0 的旧脚本时不要注册这个新事件。[覆盖范围与限制](operations.md#bash-返回脱敏)
 
 **旧版升级** 时先备份设置。用 `scripts/cvm setup` 可以迁移旧注册。手工操作时，找到执行 `route-bash-to-mac.py` 的那一项，单独放进 `"matcher": "Bash|Monitor"` 的组内，保留原命令和超时，在命令对象中补 `"onFailure": "block"`。删除原组中这条重复注册。原组还有其他 Hook 时保留它们的 `Bash` 匹配范围。路由命令须同步、无条件执行。
 
@@ -242,7 +246,7 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 ~/.local/bin/claude-mac --check-routing
 ```
 
-输出应同时包含 `Bash|Monitor` 和 `onFailure=block`。自检会模拟 Bash 和 Monitor 分别向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
+输出应同时包含 `Bash|Monitor` 和 `onFailure=block`，开发版还应有 `Bash PostToolUse 已注册`。开发版普通项目启动时未确认返回 Hook 会显示警告，`--check-routing` 和 `doctor` 会报错。自检会模拟 Bash 和 Monitor 分别向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。该保护只针对调用前的路由，无法保证返回脱敏。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
 
 **普通确认**　路由 Hook 按 Claude Code 传来的 `permission_mode` 决定是否请求确认。普通模式下改写命令后返回 `ask`，检查提示里的 `mac-run` 和实际参数再决定是否执行。缺少模式或模式未知也请求确认。在无人应答的非交互调用中，命令可能被拒绝。`#vps` 等无需改写的调用仍由 CLI 处理。参见[官方 PreToolUse 决策说明](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)。
 

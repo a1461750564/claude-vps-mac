@@ -1,5 +1,6 @@
 import json
 import os
+from pathlib import Path
 import shlex
 import subprocess
 import sys
@@ -149,6 +150,169 @@ class Decide(unittest.TestCase):
         self.assertIsNone(decide('command python3 ~/.claude/skills/check.py'))
         with self.assertRaises(hook.Refused):
             decide('pnpm test; env -u PATH mac-project check')
+
+
+class BashResult(unittest.TestCase):
+    project = '/Volumes/Test Disk/équipe/示例 A'
+    mount = '/home/claude/projects/unique-id'
+    env = dict(MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=mount)
+    mail = 'tester+git@host.invalid'
+    author = 'Author: Tester <' + mail + '>'
+    sample = author + '\n' + project + '/demo.py\nEXAMPLE_TOKEN=sample\n'
+
+    def event(self, command, stdout, stderr='', **extra):
+        response = dict(stdout=stdout, stderr=stderr, interrupted=False, isImage=False, exitCode=0)
+        response.update(extra)
+        return dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': command},
+                    tool_response=response)
+
+    def displayed(self, command, stdout, stderr=''):
+        event = self.event(command, stdout, stderr)
+        result = hook.result_output(event, self.env)
+        self.assertEqual(event, self.event(command, stdout, stderr))
+        self.assertIsNotNone(result, command)
+        specific = result['hookSpecificOutput']
+        self.assertEqual(specific['hookEventName'], 'PostToolUse')
+        shown = specific['updatedToolOutput']
+        self.assertEqual(shown, dict(event['tool_response'], stdout=shown['stdout'], stderr=shown['stderr']))
+        return shown['stdout'], shown['stderr']
+
+    def test_cli_result_after_pre_hook_and_unicode_paths(self):
+        import unicodedata
+        command = decide('cd "子目录" && pwd', self.env)['command']
+        text = (unicodedata.normalize('NFD', self.project) + '/子目录\n' + self.mount + '/sub\n'
+                + '/Users/tester/.local/bin\n/private/var/folders/ab/random/T/tmp\n'
+                + self.project + '2/sibling\n')
+        event = self.event(command, text)
+        run = subprocess.run(['/usr/bin/python3', '-I', '-S', str(ROOT / 'scripts/vps/route-bash-hook.py')],
+                             input=json.dumps(event), text=True, capture_output=True,
+                             env=dict(os.environ, **self.env), check=True, timeout=10)
+        result = json.loads(run.stdout)['hookSpecificOutput']['updatedToolOutput']
+        self.assertEqual(result['stdout'], '$MAC_PROJECT_DIR/子目录\n$MAC_PROJECT_MOUNT/sub\n'
+                         '~/.local/bin\n[local]/T/tmp\n[local]/équipe/示例 A2/sibling\n')
+        self.assertNotIn('tester', run.stdout + run.stderr)
+
+    def test_history_and_config_across_wrappers(self):
+        for cmd in ('git log -1', 'git -C sub show --format=%ae HEAD', 'command git log --format="%an <%ae>" | head -n 1',
+                    'env LANG=C git shortlog -se', 'git var GIT_AUTHOR_IDENT', 'git log --format=%ce'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, self.author + '\r\n' + self.mail)[0],
+                                 'Author: Tester <[email]>\r\n[email]')
+        self.assertEqual(self.displayed('git config user.email', self.mail)[0], '[email]')
+        self.assertEqual(self.displayed('git config --get http.extraHeader', 'Bearer example')[0], '[redacted]')
+        self.assertEqual(self.displayed('git shortlog -sne', '     9\t' + self.author)[0],
+                         '     9\tAuthor: Tester <[email]>')
+        self.assertEqual(self.displayed('git log --format=%ae | sort -u', self.mail)[0], '[email]')
+        self.assertIsNone(hook.result_output(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
+
+    def test_preserve_commit_message_and_patch_including_secret_lookalikes(self):
+        source = '    ' + self.author + '\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n+' + self.sample
+        header = 'commit abcdef123\n' + self.author + '\n'
+        self.assertEqual(self.displayed('git log -p', header + source + header)[0],
+                         header.replace(self.mail, '[email]') + source + header.replace(self.mail, '[email]'))
+        self.assertIsNone(hook.result_output(self.event('git show HEAD', source), self.env))
+        colored = header + '\033[1mdiff --git a/demo b/demo\033[m\n+' + self.sample
+        self.assertEqual(self.displayed('git show --color=always HEAD', colored)[0],
+                         colored.replace(self.mail, '[email]', 1))
+        self.assertIsNone(hook.result_output(self.event('git show a0b1c2d', self.sample), self.env))
+        for cmd in ('git log -p | grep Author', 'git log --patch | sort', 'git show HEAD | rg Author'):
+            self.assertIsNone(hook.result_output(self.event(cmd, '+' + self.sample), self.env))
+
+    def test_actual_git_output_and_redirect_stay_byte_exact(self):
+        with tempfile.TemporaryDirectory() as folder:
+            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', GIT_CONFIG_NOSYSTEM='1',
+                       GIT_AUTHOR_NAME='Tester', GIT_COMMITTER_NAME='Tester',
+                       GIT_AUTHOR_EMAIL=self.mail, GIT_COMMITTER_EMAIL=self.mail)
+
+            def run(*args):
+                return subprocess.run(args, cwd=folder, env=env, capture_output=True, check=True, timeout=10).stdout
+
+            run('git', 'init', '-q', '--template=')
+            source = (self.sample + 'print("original")\n').encode()
+            project = Path(folder)
+            (project / 'sample.py').write_bytes(source)
+            run('git', 'add', 'sample.py')
+            tree = run('git', 'write-tree').decode().strip()
+            commit = run('git', 'commit-tree', tree, '-m', 'initial').decode().strip()
+            command = 'git show --color=always ' + commit + ' | tee saved.patch'
+            raw = run('/bin/bash', '-c', command)
+            self.assertIn(self.mail.encode(), raw)
+            displayed = self.displayed(command, raw.decode())[0].encode()
+            before, patch = raw.split(b'diff --git ', 1)
+            self.assertEqual(displayed, before.replace(self.mail.encode(), b'[email]') + b'diff --git ' + patch)
+            self.assertEqual((project / 'saved.patch').read_bytes(), raw)
+            self.assertEqual((project / 'sample.py').read_bytes(), source)
+            blob = run('git', 'show', commit + ':sample.py').decode()
+            self.assertIsNone(hook.result_output(self.event('git show ' + commit + ':sample.py', blob), self.env))
+
+    def test_blame_only_attribution_is_changed(self):
+        code = 'print("' + self.mail + '", "' + self.project + '")'
+        line = 'ab124a3 (<' + self.mail + '> 2026-01-01 1) ' + code
+        self.assertEqual(self.displayed('git blame -e script.py', line)[0], line.replace(self.mail, '[email]', 1))
+        line = 'author-mail <' + self.mail + '>\n\t' + code
+        self.assertEqual(self.displayed('git blame --porcelain script.py', line)[0],
+                         line.replace(self.mail, '[email]', 1))
+
+    def test_environment_and_remote_credentials(self):
+        env = ('LANG=en_US.UTF-8\nHOME=/Users/tester\nSSH_CONNECTION=sample\n'
+               'EXAMPLE_TOKEN=sample\nCUSTOM_VAR=sample\ncontinued\nTZ=UTC\n')
+        for cmd in ('env', 'printenv', 'export -p', 'set', 'env | grep -i TOKEN', 'printenv | rg TOKEN'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, env)[0], 'LANG=en_US.UTF-8\nHOME=~\nSSH_CONNECTION=[redacted]\n'
+                                 'EXAMPLE_TOKEN=[redacted]\nCUSTOM_VAR=[redacted]\n[redacted]\nTZ=UTC\n')
+        for cmd in ('whoami', 'hostname', 'id -un', 'printenv CUSTOM_VAR', 'echo "$EXAMPLE_TOKEN"'):
+            self.assertEqual(self.displayed(cmd, 'sample\n')[0], '[redacted]\n')
+        self.assertEqual(self.displayed('echo "$HOME"', '/Users/tester')[0], '~')
+        self.assertEqual(self.displayed('git remote -v', 'origin https://login:sample@repo.invalid/r?token=sample&x=1')[0],
+                         'origin https://[redacted]@repo.invalid/r?token=[redacted]&x=1')
+        config = 'file:/Users/tester/.gitconfig\thttp.https://example.invalid/.extraheader=Bearer example\n'
+        self.assertEqual(self.displayed('git config --list --show-origin', config)[0],
+                         'file:~/.gitconfig\thttp.https://example.invalid/.extraheader=[redacted]\n')
+
+    def test_network_identifiers_and_interpreter_source(self):
+        self.assertEqual(self.displayed('ipconfig getifaddr en0', '192.168.1.2\n')[0], '[local network]\n')
+        stderr = 'error: 100.65.1.2:22, 192.168.1.10, 172.16.2.3, 10.0.0.9, 127.0.0.1\n'
+        expected = 'error: [local-ip]:22, [local-ip], [local-ip], [local-ip], 127.0.0.1\n'
+        self.assertEqual(self.displayed('python3 example.py', self.sample, stderr), (self.sample, expected))
+        self.assertEqual(self.displayed('curl -v example.invalid', self.sample, '> Authorization: example\n'),
+                         (self.sample, '> Authorization: [redacted]\n'))
+
+    def test_toolchain_diagnostic_frames_and_headers(self):
+        err = '  File "' + self.project + '/demo.py", line 7\n    print("/Users/tester")\n'
+        stdout = 'error: /Users/tester/src/file:30\nAuthorization: Bearer sample\n> Cookie: sample\n'
+        self.assertEqual(self.displayed('npm test', stdout, err),
+                         ('error: ~/src/file:30\nAuthorization: [redacted]\n> Cookie: [redacted]\n',
+                          err.replace(self.project, '$MAC_PROJECT_DIR')))
+
+    def test_node_file_urls_and_combined_identity_queries(self):
+        err = '    at main (' + Path(self.project).as_uri() + '/index.js:12:9)\n'
+        self.assertEqual(self.displayed('node index.js', 'process.exit(1)', err),
+                         ('process.exit(1)', '    at main (file://$MAC_PROJECT_DIR/index.js:12:9)\n'))
+        self.assertEqual(self.displayed('pwd && hostname', self.project + '\ntester\n')[0], '[redacted]\n')
+        self.assertEqual(self.displayed('pwd && env', self.project + '\nCUSTOM_VAR=sample\n')[0],
+                         '[redacted]\nCUSTOM_VAR=[redacted]\n')
+        self.assertEqual(self.displayed('ls -al', '-rw-r--r--@ 1 tester staff 42 Jan 12 12:00 demo.py')[0],
+                         '-rw-r--r--@ 1 [owner] [group] 42 Jan 12 12:00 demo.py')
+
+    def test_preserve_raw_read_search_diff_and_mixed_output(self):
+        for command in ('cat sample.py', 'cat sample.py >&2', 'rg -n .', 'sed -n 1p script', 'git grep Author',
+                        'git diff --cached', 'git show HEAD:script.py', 'git show :file', 'git cat-file blob HEAD:x',
+                        'cat script | grep Author', 'pwd && cat script', 'git log | head sample.py', 'ls; rg -n x',
+                        'git log | grep Author source.txt', 'pwd | head 123', 'python3 read.py', 'curl example.invalid',
+                        'sudo cat sample.py', 'npx prettier sample.py', 'pnpm exec cat sample.py',
+                        "find . -exec cat {} \\;", 'unknown', 'pwd #vps', "pwd '", "cat <<EOF\npwd\nEOF"):
+            with self.subTest(command=command):
+                self.assertIsNone(hook.result_output(self.event(command, self.sample, self.sample), self.env))
+
+    def test_unhandled_results_and_other_tools_have_no_replacement(self):
+        event = self.event('pwd', self.project)
+        for changed in (dict(event, tool_name='Read'), dict(event, tool_name='Monitor'),
+                        dict(event, tool_response='failure'), dict(event, tool_input={}),
+                        self.event('pwd', self.project, isImage=True), self.event('pwd', self.project + '\0'),
+                        self.event('pwd', self.project, interrupted=True), self.event('pwd', self.project, backgroundTaskId='x'),
+                        self.event('pwd', 'ordinary'), self.event('pwd', ''), self.event('pwd', None)):
+            self.assertIsNone(hook.result_output(changed, self.env))
+        self.assertIsNone(hook.result_output(event, {}))
 
 
 class HookProcess(unittest.TestCase):

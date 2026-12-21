@@ -12,7 +12,7 @@
 | 继续当前项目最近的会话 | Mac 终端 | `claude -c` |
 | 强制使用 SSH | Mac 终端 | `claude-ssh` |
 | 临时尝试 Mosh | Mac 终端 | `claude-mosh` |
-| 查看命令在哪台机器运行 | 让 Claude 用 Bash 执行 | `uname -s && pwd` |
+| 查看命令在哪台机器运行 | 让 Claude 用 Bash 执行 | `uname -s` |
 | 指定在 VPS 执行 | 让 Claude 用 Bash 执行 | `uname -s #vps` |
 | 正常退出 | Claude 对话框 | `/exit` |
 
@@ -45,9 +45,44 @@
 
 深检在 Mac 系统临时目录创建独立 Git 项目。VPS 以 `claude` 用户核对回连登记并挂载，读取随机内容，写入测试文件。Mac 通过 `mac-run` 核对文件并等长改写，VPS 立即重新打开，必须读到新内容。发起者也会从 Mac 读回复核。还会模拟 Bash 和 Monitor 两种 Hook 事件，核对普通与自动批准模式、Darwin 与 `#vps` 的 Linux 输出，并查并发回连和断连清理。
 
+开发版深检还通过 `mac-run` 读取 Mac 命令子进程的四个环境变量、实际语言和字符集。它比较两端在当年 1 月和 7 月相同 UTC 时刻的时区偏移，兼顾夏令时和全年固定偏移的地区。不匹配时不记录深检通过。先核对 VPS 用户设置，再查 [Mac 时区库和语言支持](setup-mac.md#1-私网与远程登录)。
+
 Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PATH 上的项目包装。仅在这些检查中禁止包装回退到 VPS。遇到 `GIT_CONFIG_GLOBAL` 等指向 VPS 文件的变量或 `RIPGREP_CONFIG_PATH` 导致搜索留在 VPS 时，先检查环境来源。日常命令仍按参数和环境选择执行位置。
 
 临时挂载只做普通卸载，来源变化或忙时停止并保留挂载现场。异常断网时请核对实际挂载和临时目录。深检在卸载后复核 CLI 版本、路由注册、时钟同步、时区语言、启动器配置和两端实际文件与清单。前后版本或环境变化、时钟失去同步时，不记录通过。整个过程不发起模型对话，也不验证订阅额度、Mosh 交互或模型实际选择的工具。
+
+### 隐私隔离检查
+
+开发版的 `scripts/cvm doctor --deep` 使用同一次临时项目验收，不向模型发消息。按下表区分命令运行成功与账号隔离情况。
+
+| 检查 | 如何看结果 |
+| --- | --- |
+| 启动参数 | 检查启动器生成的追加提示。出现测试项目或挂载绝对路径时失败。不检查用户自行追加的内容或旧的会话历史。 |
+| Bash 返回 | 通过已安装脚本模拟两次 `PostToolUse`。`git log` 样例应替换项目根、虚构作者邮箱和认证头，`cat` 的同一份样例必须原样保留。失败时不记录通过。 |
+| 命令环境 | 在 Mac 的 Bash 内核对导出变量，除 `HOME`、`PATH`、四项时区语言、Bash 自身和桥接路径变量外，有额外导出项就失败。不返回私人变量的名称和值。 |
+| 账号与文件权限 | 在临时项目旁创建仅发起账号可读写的空文件。独立账号必须无法打开它，检查异常不记录通过。共用日常账号或独立账号属于管理员组会显示 `WARN`。仍要在实际项目盘用临时文件复验。 |
+| 自动批准 | VPS 用户配置默认使用 `bypassPermissions` 时显示 `WARN`，不会更改设置。实际会话模式另行核对。 |
+
+`WARN` 不阻断已有部署的功能验收。隐私结果只记录是否分账号、是否属于管理员组、是否默认自动批准三个布尔值。`status` 显示上次深检的结果。修改权限或配置后重新深检。
+
+需要隔离个人文件时，先按[独立开发账号](setup-mac.md#独立开发账号)完成授权。登录 Zsh 仍会初始化工具路径。不要让登录脚本输出敏感内容。工具仍能读取账号可访问的文件。深检不扫描私人文件，不验证外部网络出口或模型实际收到的内容。
+
+### Bash 返回脱敏
+
+仅开发版提供。Mac 项目会话中，VPS 上的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 收到 Bash 成功返回的文本后，按命令类型处理模型看到的结果。它不改执行的命令、磁盘、管道、重定向、Git 身份或历史。每次触发多启动一个 VPS 本地 Python 进程，不新增网络请求。
+
+| 常见命令 | 模型看到的结果 |
+| --- | --- |
+| `pwd`、`realpath`、`git rev-parse --show-toplevel` | 项目根显示为 `$MAC_PROJECT_DIR`，挂载根显示为 `$MAC_PROJECT_MOUNT`。保留相对路径和行号，常见用户主目录前缀显示为 `~`。后续操作优先用相对路径。 |
+| `git log`、`git show` 提交头、`git blame -e`、`git config user.email` | 常见作者和提交者邮箱显示为 `[email]`。保留作者名称、提交号和补丁正文。`git log -p` 经 `grep` 等筛选可能丢失补丁边界，此时保留原文。 |
+| `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
+| Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
+
+**原文优先。** `cat`、`git show HEAD:file`、`git diff`、源码搜索、无法可靠分类的混合输出保留原文。原生 Read、Edit、Write、Glob、Grep、CLI 内部 Git、`#vps`、Monitor、后台流、图片、含空字节的结果及失败回显不在覆盖范围内。自定义格式、彩色输出、截断、命令参数和代码里的敏感内容仍可能进入上下文。不要用真实密钥测试。
+
+返回 Hook 可能被中断、超时或被其他设置影响。[官方说明](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)指出，遥测等可在它运行前取得原文，替换结构不匹配时模型也可能拿到原文。[失败事件](https://code.claude.com/docs/en/hooks#posttoolusefailure-decision-control)不能依此替换错误。历史会话和外部日志不会被清理。
+
+真实验收只用临时项目和虚构身份。先按[首次验收](#首次验收)确认路由，再分别让 Claude 调用 Bash 执行 `pwd`、`git log -1` 和 `cat sample.txt`，要求它复述结果。前两项应隐藏根路径和测试邮箱，最后一项应保留文件中同样的测试邮箱。用 Mac 终端核对文件及 Git 记录未变。
 
 ### CLI 更新后复检
 
@@ -93,7 +128,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
    确认输出版本与 `cvm-write-ok`，并在 Mac 独立读回 `.cvm-write-check`。这一步验证回连命令和目录权限。再在 Mac 的临时目录运行 `git init`，供下面的 Git 路由检查使用。
 2. 在实际使用的 Mac 终端，用 `type -a claude`、`type -a claude-ssh` 核对入口。进入临时目录运行 `claude-ssh --version`，验证启动器能以 VPS 普通用户建立项目挂载并运行官方 CLI。再运行 `claude-ssh` 核对订阅、权限模式，并完成下方运行环境验收；启用 Mosh 后再验一次。
-3. 在对话中调用 Bash 执行 `uname -s; pwd`，检查 Hook 自动路由。当前 CLI 提供 Monitor 时，让它也执行一次短命令 `uname -s`。两者都应返回 `Darwin`。执行 `uname -s #vps` 应返回 Linux。`command -v git #vps` 应返回 `~/.local/libexec/claude-mac/git`，`git rev-parse --show-toplevel #vps` 应返回临时项目在 VPS 上的挂载路径。
+3. 在对话中调用 Bash 执行 `uname -s`，检查 Hook 自动路由。当前 CLI 提供 Monitor 时，让它也执行一次短命令 `uname -s`。两者都应返回 `Darwin`。执行 `uname -s #vps` 应返回 Linux。`command -v git #vps` 应返回 `~/.local/libexec/claude-mac/git`，`git rev-parse --show-toplevel #vps` 应返回临时项目在 VPS 上的挂载路径。
 4. 准备一个文本夹具和独立测试，让 Claude 原生 Read、Edit、Write；Mac 本机独立读回 diff，运行测试并核对退出码和 Darwin，不修改测试断言。
 5. 如需图像、子 agent、Notebook、MCP、项目 hooks，逐项验证真实工具调用和执行主机。基本文本验收不能代表这些能力全部可用。
    搜索路由需在独立目录实际调用 Glob 与 Grep，核对文件列表、命中文本、中文空格路径及无匹配结果；直接运行 rg 不能替代模型工具调用的验收。
@@ -112,6 +147,16 @@ id -un; uname -s; date '+%F %T %Z %z'; locale; locale charmap #vps
 ```
 
 `#vps` 必须保留，否则默认测到的是 Mac。两次都应返回 `claude`、`Linux`、符合出口地区的时间与偏移，以及预期的语言和 `UTF-8` 字符集。例如洛杉矶示例应使用 `en_US.UTF-8`，时间偏移随夏令时变化。Mosh 可能因未安装或端口占满回退 SSH；只有实际进入 Mosh 并确认 `mosh-server` 监听对应 Tailscale 地址时，才记录为 Mosh 验收通过。
+
+**开发版的 Mac 回连验收**　在同一会话的 Bash 工具里另执行以下命令，这次不加 `#vps`。
+
+```bash
+uname -s; date '+%Z %z'; printf '%s\n' "$TZ" "$LANG" "$LC_ALL" "$LANGUAGE"; locale charmap
+```
+
+应返回 `Darwin`，当前 UTC 偏移、时区名、语言和字符集应与 VPS 配置一致。在 Mac 普通终端另跑一次，与部署前本机的输出比较，确认没有变化。会话外直接运行 `mac-project exec` 只检验普通登录环境。
+
+这项设置影响回连命令及其子进程的默认值，包括测试、构建和新 Git 提交。命令可自行覆盖变量。历史提交和日志保留原来的时间信息，直接读取 macOS 系统偏好仍能看到本机地区。它不改变 SSHFS 文件内容，也不接管单独运行的插件或 MCP 服务。
 
 核对实际 CLI 访问 Anthropic 的代理/路由日志与准备阶段一致；不以 Mac 出口、root shell 或普通 IP 查询站的出口代替。若语言或时区不一致，检查 VPS 用户 `settings.json` 中的 `env.TZ/LANG/LC_ALL/LANGUAGE`，以及项目、项目本地、受管设置和 `--settings` 的覆盖。按 [固定 Claude 会话环境](setup-vps.md#固定-claude-会话环境) 修正后新开会话复验；不要求把整台 Mac 改成服务器语言。
 
@@ -195,6 +240,8 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
+**升级到含返回脱敏的开发版**　退出会话并备份用户设置。用同一版本的 `setup` 合并，或先更新脚本，再按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)追加 `Bash` 的 `PostToolUse`，核对 `--check-routing` 和 `doctor --deep`。`upgrade` 和 `install` 不修改用户设置。回退到旧脚本前先单独撤销这项返回注册，保留路由及个人 Hook。
+
 **升级到 v1.0.0**　先退出会话，备份并核对设置。`scripts/cvm setup` 可在确认后迁移本项目的路由注册。若只用 `upgrade` 或 `install`，还需按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)将路由单独放入 `Bash|Monitor` 组，保留同组其他 Bash Hook 的原范围。CLI 2.1.314 及以上遇到旧注册时会阻止启动。核对 `claude-mac --check-routing` 后再做深检。旧版本启动器可能只认 `Bash`，回退时按目标版本恢复对应注册。
 
 **升级到 v0.7.0** 时先退出旧会话，成套升级启动器、VPS 脚本和 Hook。普通模式开始请求确认改写的命令，已有自动批准设置会保留。旧版 `launcher.json` 仍兼容。先按[日常 SSH 入口](setup-mac.md#日常-ssh-入口)验证独立登录，再给原 JSON 增加 `"session_ssh_alias": "CLAUDE-SESSION"`，其余键保留。用 `doctor --deep`、`claude-ssh --version` 和 `sessions` 复验。回退旧版启动器会重新走管理别名，旧 Hook 也会直接放行改写的命令，回退前核对权限影响。
@@ -214,7 +261,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 完整撤除桥接部署
 
-使用 `scripts/cvm uninstall` 时，先做下方第 1、2 步。它检查本项目挂载是否已解除，再代做第 3、4 步中能明确归属的部分。仅撤销与模板一致的 `Bash` 或 `Bash|Monitor` 路由 Hook 和中文状态栏，修改前备份用户设置。其他 Hook、个人偏好和全局规则保留。卸载时先撤销设置，再按 VPS、Mac 顺序处理桥接文件。清单中记录了接管前文件或链接的，核对原备份后恢复。旧版清单没有原始信息时，只备份并移出与安装记录一致的桥接文件，按第 4 步核实并恢复旧原生入口。
+使用 `scripts/cvm uninstall` 时，先做下方第 1、2 步。它检查本项目挂载是否已解除，再代做第 3、4 步中能明确归属的部分。仅撤销与模板一致的 `Bash` 或 `Bash|Monitor` 路由 Hook、开发版的 `Bash` 返回 Hook 和中文状态栏，修改前备份用户设置。其他 Hook、个人偏好和全局规则保留。卸载时先撤销设置，再按 VPS、Mac 顺序处理桥接文件。清单中记录了接管前文件或链接的，核对原备份后恢复。旧版清单没有原始信息时，只备份并移出与安装记录一致的桥接文件，按第 4 步核实并恢复旧原生入口。
 
 **卸载命令不会撤销双向 SSH 权限。** 需要彻底断开时，还要按第 5、6 步撤销专用授权和连接配置。使用独立日常入口时，另行核对并关闭该入口的私网和公网复用连接，仅从 VPS 普通账号的 `authorized_keys` 移除本项目的日常公钥。不要先删除管理 SSH 或启动器配置，否则无法继续用向导检查远端。
 
@@ -222,7 +269,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 1. **留好恢复依据并停止会话。** 保存两端安装清单、配置备份、专用 SSH 公钥指纹和原生入口信息。用 `/exit` 退出相关会话，停止这些会话的后台任务。关闭窗口不能证明 Mosh 已退出；按进程用户和命令核对本项目会话，不按进程名批量终止。
 2. **解除挂载。** 在 VPS 核对本项目状态目录下的实际 SSHFS 挂载，以 `claude` 用户逐一执行 `fusermount3 -u '<已核对的具体挂载点>'`。忙挂载先查使用者并正常退出，不强制或懒卸载。尚有挂载时不得删除状态目录。
-3. **撤除用户设置。** 仅撤销本项目的 Bash Hook、中文状态栏和工作流提示，保留其他设置。专门为此部署加入的环境变量、模型偏好按修改前的值逐键恢复；如果 VPS 官方 CLI 仍按本方案使用出口，保留对应的时区和语言配置。系统时区、locale、时钟同步影响整台服务器，不随桥接卸载自动恢复。
+3. **撤除用户设置。** 仅撤销本项目的 Bash 路由和返回 Hook、中文状态栏和工作流提示，保留其他设置。专门为此部署加入的环境变量、模型偏好按修改前的值逐键恢复；如果 VPS 官方 CLI 仍按本方案使用出口，保留对应的时区和语言配置。系统时区、locale、时钟同步影响整台服务器，不随桥接卸载自动恢复。
 4. **撤回安装文件。** 按 [组件与安装位置](architecture.md#组件) 与 manifest 核对脚本和链接。被替换的文件恢复已核实备份，本次新建且指纹未变的文件才移除；有后续修改的先保留处理。Mac 先移除确认属于本项目的 `claude-ssh`、`claude-mosh` 链接，再恢复原 `claude` 入口。使用过 `claude-local` 时核对其原生版本目标，不删除 `~/.local/share/claude` 或 `~/.claude`。新终端用 `type -a claude` 和原生入口的 `--version` 核验。
 5. **撤销专用回连授权。** 确认任务已停止，在 VPS 的 `claude` 用户下执行 `ssh -O exit mac-project` 关闭这条专用复用连接（没有主连接时的报错不代表仍有连接）。在 Mac 的 `authorized_keys` 中按已记录的公钥内容/指纹，仅移除本项目那一行；删除公钥行不会终止已经建立的 SSH 会话，应另行核对本项目连接已结束。再逐项移除专用 `Host mac-project` 块、专用私钥/公钥、known_hosts 文件及登记 JSON。共享密钥或文件只撤销本项目条目，不整份删除。
 6. **撤销 Mac 管理配置并收尾。** 移除专用 launcher JSON 与 SSH Host 块；管理公钥只有在确认本项目独占、且仍有独立可用的 VPS 管理入口时才撤销。关闭对应的专用复用连接，保留共享连接。只撤销本项目添加的 Mosh 端口规则，不关闭 SSH/Tailscale 服务。挂载全部解除后，空挂载目录可以移除；安装备份、清单、会话数据先保留。确认其他 SSH 和项目使用正常，再按自己的保留策略清理备份。

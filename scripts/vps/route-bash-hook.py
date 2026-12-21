@@ -1,5 +1,5 @@
 #!/usr/bin/python3
-"""PreToolUse(Bash|Monitor) hook: run project shell commands on the Mac.
+"""PreToolUse routes Bash/Monitor. PostToolUse redacts Bash display metadata.
 
 Installed as ~/.claude/hooks/route-bash-to-mac.py for the claude user. Commands
 stay on the VPS when they carry `#vps` at the end of their first or last line, are
@@ -8,7 +8,7 @@ run a program that exists only on the VPS: mac-project itself, ~/.claude files (
 scripts), or files under the VPS home or Claude temp directory outside the mount.
 The rest of such a command runs there too, except project toolchains (package
 managers, builds, tests, project scripts): mixed with those it is refused, not guessed.
-Any failure denies the call instead of silently running it on the VPS.
+Routing failures deny the call. PostToolUse only changes selected display fields.
 """
 import json
 import os
@@ -200,6 +200,11 @@ def project_program(word, program, environ):
             or os.path.realpath(program).startswith(mount_prefix))
 
 
+def is_vps_command(command):
+    lines = command.strip().splitlines() or ['']
+    return any(VPS_MARK.search(line) for line in (lines[0], lines[-1]))
+
+
 def decide(event, environ):
     project = environ.get('MAC_PROJECT_DIR')
     mount = environ.get('MAC_PROJECT_MOUNT')
@@ -216,9 +221,7 @@ def decide(event, environ):
     if not isinstance(command, str):
         raise TypeError('Bash command is not a string')
     stripped = command.strip()
-    lines = stripped.splitlines() or ['']
-    # `#vps` ends the first line (e.g. after a heredoc opener) or the last line.
-    if any(VPS_MARK.search(line) for line in (lines[0], lines[-1])):
+    if is_vps_command(stripped):
         return None
     cd = BARE_CD.fullmatch(stripped)
     if cd:
@@ -249,6 +252,242 @@ def decide(event, environ):
     return dict(tool_input, command=shlex.quote(MAC_RUN) + ' ' + shlex.quote(command))
 
 
+def producer(args):
+    """Only opt in producers whose output has a known metadata format."""
+    start = next((i for i, arg in enumerate(args) if not ASSIGNMENT.match(arg)), len(args))
+    pos = command_index(args, start)
+    if pos is None:
+        if start < len(args) and os.path.basename(args[start]) == 'env':
+            return 'environment'
+        return 'source'
+    name = os.path.basename(args[pos])
+    args = args[pos + 1:]
+    if name in ('cd', 'true', 'false'):
+        return None
+    if name == 'git':
+        i = 0
+        while i < len(args) and args[i].startswith('-'):
+            i += 2 if args[i] in ('-C', '-c', '--git-dir', '--work-tree', '--namespace') else 1
+        if i >= len(args):
+            return 'source'
+        sub, args = args[i], args[i + 1:]
+        if sub == 'show':
+            if any(':' in arg for arg in args if not arg.startswith('-')):
+                return 'source'  # git show REV:path
+            if not any(arg.startswith(('--format', '--pretty')) for arg in args):
+                return 'show'  # A bare object ID can also refer to a blob.
+        if sub == 'blame':
+            return 'blame'
+        if sub == 'shortlog':
+            return 'shortlog'
+        if sub in ('log', 'show', 'reflog', 'var', 'whatchanged'):
+            return 'history'
+        if sub == 'config':
+            if any(re.search(r'(?i)\.(?:extraheader|password|token|secret|helper)$', arg) for arg in args):
+                return 'private'
+            return 'config'
+        if sub in ('remote', 'rev-parse', 'worktree', 'status', 'branch', 'ls-files'):
+            return 'paths'
+    if name in ('pwd', 'realpath', 'readlink', 'which', 'ls', 'type', 'dirname', 'du', 'stat'):
+        return 'paths'
+    if name == 'find' and not set(args).intersection(('-exec', '-execdir', '-ok', '-okdir')):
+        return 'paths'
+    if name in ('whoami', 'hostname', 'id') or (name == 'uname' and args == ['-n']):
+        return 'private'
+    if name in ('ifconfig', 'ipconfig'):
+        return 'network'
+    if name in ('set', 'export') and (not args or args == ['-p']):
+        return 'environment'
+    if name == 'printenv':
+        return variable_kind(args) if args else 'environment'
+    if name in ('echo', 'printf') and args:
+        values = args[1:] if name == 'printf' else args
+        variables = [re.fullmatch(r'\$\{?([A-Za-z_]\w*)\}?', arg) for arg in values]
+        if variables and all(variables):
+            return variable_kind([var[1] for var in variables])
+    if name in INTERPRETERS or name in ('curl', 'wget'):
+        return 'frames'
+    if (name in ('make', 'cmake', 'xcodebuild', 'pytest', 'tox', 'tsc', 'vite', 'vitest', 'jest')
+            or name in ('npm', 'pnpm', 'yarn', 'bun', 'go', 'cargo', 'swift')
+            and any(arg in ('test', 'build', 'check', 'lint', 'typecheck') for arg in args[:2])):
+        return 'diagnostic'
+    return 'source'
+
+
+def variable_kind(names):
+    for name in names:
+        if not re.fullmatch(r'HOME|PWD|OLDPWD|PATH|TMPDIR|MAC_PROJECT_(?:DIR|MOUNT)|TZ|LANG(?:UAGE)?|LC_\w+', name):
+            return 'private'
+    return 'paths'
+
+
+def output_kind(command):
+    # Claude versions may report the original command or the PreToolUse rewrite.
+    if len(command) > 16384:
+        return 'source'
+    if command.startswith(shlex.quote(MAC_RUN) + ' '):
+        argv = shlex.split(command)
+        if len(argv) != 2 or argv[0] != MAC_RUN:
+            return 'source'
+        command = argv[1]
+    if is_vps_command(command) or '<<' in command or '$(' in command or '`' in command:
+        return 'source'
+    words = tokens(command)
+    kinds = set()
+    start = 0
+    for end, token in enumerate(words):
+        if token not in (';', '&&', '||', '|', '&', '|&'):
+            continue
+        args = words[start:end]
+        piped = start and words[start - 1] in ('|', '|&')
+        start = end + 1
+        if not args:
+            continue
+        if piped and '<' not in args:
+            if args[0] in ('head', 'tail') and re.fullmatch(r'(?:-n ?\d+|-\d+)?', ' '.join(args[1:])):
+                continue
+            if args[0] == 'tee':
+                continue
+            # Sorting/filtering a patch can discard hunk boundaries. Only filter
+            # metadata that cannot include a patch or a blamed source line.
+            if not kinds.intersection(('show', 'blame', 'patch')):
+                if args == ['uniq'] or args in (['sort'], ['sort', '-u']):
+                    continue
+                if (args[0] in ('grep', 'rg') and len(args) >= 2
+                        and all(re.fullmatch('-[EiFiv]+', arg) for arg in args[1:-1])):
+                    continue
+        kind = producer(args)
+        if kind == 'history' and any(re.fullmatch('-[A-Za-z]*[pu][A-Za-z]*', arg)
+                                     or arg.startswith(('--patch', '--diff-merges', '-L')) for arg in args):
+            kind = 'patch'
+        if kind == 'source':
+            return kind  # A compound command can include arbitrary source text.
+        if kind:
+            kinds.add(kind)
+    if kinds == {'patch'}:
+        return 'history'
+    if len(kinds) == 1:
+        return kinds.pop()
+    if 'private' in kinds and kinds <= {'paths', 'private', 'network'}:
+        return 'private'
+    if 'environment' in kinds and kinds <= {'paths', 'environment', 'private'}:
+        return 'environment'
+    if kinds and kinds <= {'history', 'paths', 'config'}:
+        return 'history'
+    return 'source'
+
+
+def display_text(text, environ, kind):
+    """Filter only display metadata. Never feed a replacement back into the shell."""
+    if not text:
+        return text
+    if kind == 'private':
+        return '[redacted]' + text[len(text.rstrip('\r\n')):]
+    if kind == 'network':
+        # Interface dumps include IPv6, hardware addresses and device identifiers.
+        return '[local network]' + text[len(text.rstrip('\r\n')):]
+    color = re.compile(r'\x1b\[[0-9;]*m')
+    if kind == 'show':
+        if not re.match(r'^(?:commit [a-f0-9]{7,64}\b|tag \S+)', color.sub('', text.partition('\n')[0])):
+            return text
+        kind = 'history'
+    import unicodedata
+    roots = {}
+    for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
+        path = environ[key].rstrip('/')
+        for form in ('NFC', 'NFD'):
+            roots[unicodedata.normalize(form, path)] = '$' + key
+    if 'file://' in text:
+        from urllib.parse import quote
+        roots.update({quote(path): value for path, value in roots.items()})
+    boundary = r'(?:(?<![\w./])|(?<=file://))'
+    root = re.compile(boundary + r'(?:' + '|'.join(map(re.escape, sorted(roots, key=len, reverse=True)))
+                      + r')(?=$|[/\s:,"\')\]])')
+    local = re.compile(boundary + r'(?:/Users/[^/\s:\'"]+|/Volumes/[^/:\r\n\'"]+|'
+                       r'/(?:private/)?var/folders/[^/\s]+/[^/\s:]+)')
+    mail = re.compile(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+')
+    credential = re.compile(r'(?i)(\b[a-z][a-z0-9+.-]{1,20}://)[^/?#\s]+@')
+    query = re.compile(r'(?i)([?&](?:token|access_token|api[_-]?key|signature|password)=)[^&\s]+')
+    private_ip = re.compile(r'(?<![\w.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|'
+                            r'100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\w.])')
+    secret = re.compile(r'(?i)^((?:[<>]\s+|export\s+)?(?:[\w.-]*[_.-])?(?:token|api[_-]?key|password|passwd|'
+                        r'secret|private[_-]?key|access[_-]?key|authorization|cookie|set-cookie|ssh_connection|'
+                        r'ssh_client|ssh_auth_sock|user|logname|hostname|extraheader)\s*[:=][ \t]*)[^\r\n]+')
+    diagnostic = re.compile(r'(?i)^(?:\s*File "|\s*at |(?:error|warning|fatal|traceback|exception|caused by|npm (?:err!|error|warn))\b|'
+                            r'(?:file:///|/Users/|/Volumes/|/(?:private/)?var/folders/).+:\d+)')
+    lines = []
+    patch = False
+    for line in text.splitlines(keepends=True):
+        if kind == 'history':
+            plain = color.sub('', line) if '\x1b' in line else line
+            if re.match(r'^commit [a-f0-9]{7,64}\b', plain):
+                patch = False
+            if plain.startswith(('diff --git ', 'diff --cc ', 'diff --combined ', '@@ ', '--- ')):
+                patch = True
+            if patch or plain.startswith(('    ', '\t')):
+                lines.append(line)
+                continue
+        if kind == 'blame':
+            # Only the attribution column, never a blamed source line.
+            if line.startswith(('author-mail ', 'committer-mail ')):
+                line = mail.sub('[email]', line)
+            elif re.match(r'^\^?[a-f0-9]+\s+[^(]*\(<', line):
+                line = mail.sub('[email]', line, count=1)
+            lines.append(line)
+            continue
+        if kind == 'environment':
+            field = re.match(r'^(?:(?:export|declare -x) )?(\w+)=(.*)', line)
+            if not field or variable_kind([field[1]]) == 'private':
+                lines.append((field[1] + '=' if field else '') + '[redacted]' + line[len(line.rstrip('\r\n')):])
+                continue
+        if kind == 'frames' and not diagnostic.match(line) and not line.startswith(('< ', '> ')):
+            lines.append(line)
+            continue
+        if kind == 'config':
+            line = re.sub(r'(?i)(\.(?:extraheader|password|token|secret|helper)[= \t]+)[^\r\n]+', r'\1[redacted]', line)
+        cleaned = secret.sub(r'\1[redacted]', line)
+        if kind == 'diagnostic' and cleaned == line and not diagnostic.match(line):
+            lines.append(line)
+            continue
+        line = credential.sub(r'\1[redacted]@', cleaned)
+        line = query.sub(r'\1[redacted]', line)
+        line = root.sub(lambda match: roots[match[0]], line)
+        line = local.sub(lambda m: '~' if m[0].startswith('/Users/') else '[local]', line)
+        line = private_ip.sub('[local-ip]', line)
+        if kind == 'paths':
+            line = re.sub(r'^([bcdlps-][rwxStTs-]{9}[@+.]?\s+\d+\s+)\S+(\s+)\S+(?=\s+\d+)',
+                          r'\1[owner]\2[group]', line)
+        if kind in ('history', 'shortlog', 'config') and '@' in line:
+            line = mail.sub('[email]', line)
+        lines.append(line)
+    return ''.join(lines)
+
+
+def result_output(event, environ):
+    """PostToolUse only replaces Claude's view of a successful text result."""
+    if (event.get('tool_name') != 'Bash' or not all(environ.get(k, '').rstrip('/').startswith('/')
+            for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'))):
+        return
+    result = event.get('tool_response')
+    tool = event.get('tool_input')
+    if (not isinstance(result, dict) or not isinstance(tool, dict) or not isinstance(tool.get('command'), str)
+            or result.get('isImage') or result.get('interrupted') or result.get('backgroundTaskId')
+            or not all(isinstance(result.get(k), str) and '\x00' not in result[k] for k in ('stdout', 'stderr'))):
+        return
+    try:
+        kind = output_kind(tool['command'])
+    except ValueError:
+        return
+    if kind == 'source':
+        return
+    updated = result.copy()
+    if kind != 'frames':
+        updated['stdout'] = display_text(result['stdout'], environ, kind)
+    updated['stderr'] = display_text(result['stderr'], environ, 'frames' if kind == 'frames' else 'diagnostic')
+    if updated != result:
+        return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': updated}}
+
+
 def deny(reason):
     print(json.dumps({'hookSpecificOutput': {
         'hookEventName': 'PreToolUse', 'permissionDecision': 'deny',
@@ -256,13 +495,24 @@ def deny(reason):
 
 
 def main():
+    event = None
     try:
         event = json.load(sys.stdin)
+        if event.get('hook_event_name') == 'PostToolUse':
+            output = result_output(event, os.environ)
+            if output:
+                print(json.dumps(output))
+            return
+        if event.get('hook_event_name', 'PreToolUse') != 'PreToolUse':
+            return
         updated = decide(event, os.environ)
     except Refused as error:
         deny(str(error))
         return
     except Exception as error:  # Fail closed: never fall back to the VPS silently.
+        if isinstance(event, dict) and event.get('hook_event_name') == 'PostToolUse':
+            print('Bash 返回脱敏失败，结果可能包含原文。', file=sys.stderr)
+            return
         deny('Mac 路由 hook 出错，命令未执行：%s' % error)
         return
     if updated is not None:

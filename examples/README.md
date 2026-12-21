@@ -31,7 +31,7 @@
 
 | 模板 | 向导行为 |
 | --- | --- |
-| [claude-settings.json](claude-settings.json) | 必需。注册 Bash 和 Monitor 路由，在已加载的 Hook 执行失败时阻止调用 |
+| [claude-settings.json](claude-settings.json) | 必需。`PreToolUse` 路由 Bash 和 Monitor，路由执行失败时阻止调用。开发版另有 `PostToolUse` 处理 [Bash 返回](../docs/operations.md#bash-返回脱敏)，请使用与桥接脚本相同版本的模板 |
 | [claude-statusline.json](claude-statusline.json) | 默认选中。[中文状态栏](../docs/setup-vps.md#7-可选中文状态栏)显示上下文、缓存和额度等信息 |
 | [claude-preferences.json](claude-preferences.json) | 默认选中关闭可选遥测、错误报告和反馈。压缩窗口和缓存时长分别询问，向导不写入模板里的模型和思考强度 |
 | [claude-auto-approve.json](claude-auto-approve.json) | 默认不选。`bypassPermissions` 会影响同一账号下的其他项目，先看[权限说明](../docs/setup-vps.md#5-cli-设置与全局规则) |

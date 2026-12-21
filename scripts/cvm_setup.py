@@ -86,11 +86,19 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     settings, proposed = local_check(launcher, interactive)
     config = settings[:3]
     try:
-        account = pwd.getpwuid(os.getuid()) if mac_user is None else pwd.getpwnam(mac_user)
+        owner = pwd.getpwuid(os.getuid())
+        account = owner if mac_user is None else pwd.getpwnam(mac_user)
     except KeyError:
         raise ValueError('Mac 回连账号不存在，请先创建普通开发账号。') from None
     if account.pw_uid == 0 or not account.pw_dir.startswith('/'):
         raise ValueError('Mac 回连须使用有主目录的普通账号。')
+    if account.pw_uid == os.getuid():
+        print('WARN  回连共用日常 Mac 账号，命令可访问该账号的其他文件。'
+              '建议准备独立开发账号，预览和安装都带 --mac-user dev。')
+    elif os.path.realpath(account.pw_dir) == os.path.realpath(owner.pw_dir):
+        raise ValueError('回连账号与日常账号共用主目录，请使用独立主目录。')
+    else:
+        print('回连使用独立 Mac 账号。请仅授权指定项目，并用 doctor --deep 核对权限。')
     revision = None if dry_run else require_clean(['scripts', 'examples'])
     request = {'address': config[1]}
 
@@ -168,11 +176,12 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     examples = root / 'examples'
     choices = preferences(examples, interactive)
     template = json.loads((examples / 'claude-settings.json').read_text())
-    request.update(choices=choices, group=template['hooks']['PreToolUse'][0])
+    request.update(choices=choices, group=template['hooks']['PreToolUse'][0],
+                   post=template['hooks']['PostToolUse'][0])
     plan = remote('plan')
     request['digest'] = plan['digest']
     print('VPS settings.json', '将按键合并并备份已有文件。' if plan['changed'] else '内容已符合。')
-    print('包括时区语言和 Bash|Monitor 路由 Hook，已有 Bash 注册会一并迁移。所选偏好',
+    print('包括时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook，已有 Bash 注册会一并迁移。所选偏好',
           json.dumps(choices, indent=2, ensure_ascii=False))
     if plan['bypass']:
         print('注意：合并后该账号默认启用 bypassPermissions，包括已有设置。')

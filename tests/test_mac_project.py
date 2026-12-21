@@ -1,3 +1,5 @@
+import contextlib
+import io
 import json
 import os
 from pathlib import Path
@@ -14,13 +16,23 @@ from unittest import mock
 from helpers import Exec, ROOT, load
 
 mac_project = load('scripts/vps/mac-project.py', 'mac_project')
+checks = load('scripts/cvm_checks.py', 'mac_project_checks')
 PROJECT = '/Volumes/示例盘/示例项目/demo app'
+ENV = dict(TZ='America/Los_Angeles', LANG='en_US.UTF-8', LC_ALL='en_US.UTF-8', LANGUAGE='en_US:en')
 
 
 class Command(unittest.TestCase):
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.state = Path(self.directory.name, 'mac-connection.json')
+        self.settings = Path(self.directory.name, 'settings.json')
+        settings = mock.patch.object(mac_project, 'SETTINGS', self.settings)
+        settings.start()
+        self.addCleanup(settings.stop)
+        clean = mock.patch.dict(os.environ, MAC_PROJECT_DIR='', MAC_PROJECT_MOUNT='')
+        clean.start()
+        os.environ.pop('MAC_PROJECT_PEER', None)
+        self.addCleanup(clean.stop)
         self.data = {'transport': 'tailscale', 'user': 'example', 'home': '/Users/example',
                      'tailscale_ip': '100.64.1.2'}
         self.state.write_text(json.dumps(self.data))
@@ -48,13 +60,79 @@ class Command(unittest.TestCase):
         self.assertEqual(argv[-2], 'mac-project')
         outer = shlex.split(argv[-1])
         self.assertEqual(outer[:3], ['exec', '/bin/zsh', '-lc'])
-        self.assertEqual(shlex.split(outer[3]), ['exec', '/usr/bin/python3', '-c',
+        self.assertEqual(shlex.split(outer[3]), ['exec', '/usr/bin/python3', '-I', '-c',
                          mac_project.VERIFY + mac_project.GUARD, 'example', '/Users/example', PROJECT, script])
 
     def test_check_reports_the_host(self):
         command = shlex.split(shlex.split(self.run_main('check')[-1])[3])
-        self.assertEqual(command[3], mac_project.VERIFY + mac_project.CHECK)
-        self.assertEqual(command[4:], ['example', '/Users/example', mac_project.registration()[2]])
+        self.assertEqual(command[4], mac_project.VERIFY + mac_project.CHECK)
+        self.assertEqual(command[5:], ['example', '/Users/example', mac_project.registration()[2]])
+
+    def test_session_check_does_not_print_the_maintenance_inventory(self):
+        os.environ['MAC_PROJECT_DIR'] = PROJECT
+        argv = self.run_main('check')
+        self.assertIn('ForwardAgent=no', argv)
+        payload = shlex.split(shlex.split(argv[-1])[3])[4]
+        self.assertEqual(payload[len(mac_project.VERIFY):], 'print("system: Darwin")')
+        self.assertEqual(shlex.split(shlex.split(self.run_main('check', PROJECT)[-1])[3])[4],
+                         mac_project.VERIFY + mac_project.CHECK)
+
+    def test_project_exec_only_passes_deployed_locale_not_other_settings(self):
+        os.environ.update(MAC_PROJECT_DIR=PROJECT, TZ='UTC', LC_ALL='C')
+        script = "echo 'a b'; echo $LANG"
+        for env in [ENV, dict(TZ='Asia/Tokyo', LANG='ja_JP.UTF-8', LC_ALL='ja_JP.UTF-8', LANGUAGE='ja_JP:ja')]:
+            self.settings.write_text(json.dumps({'env': dict(env, OTHER='private-value', PATH='/vps')}))
+            remote = self.run_main('exec', PROJECT, script)[-1]
+            self.assertNotIn('private-value', remote)
+            command = shlex.split(shlex.split(remote)[3])
+            self.assertEqual(command[7:], [PROJECT, script, *env.values()])
+        self.assertEqual(os.environ['TZ'], 'UTC')
+
+    def test_invalid_user_settings_never_start_a_project_command(self):
+        os.environ['MAC_PROJECT_DIR'] = PROJECT
+        for raw in (None, '{', '[]', '{}', '{"env":null}', json.dumps({'env': dict(ENV, TZ='../etc/localtime')}),
+                    json.dumps({'env': dict(ENV, LC_ALL='C')}), json.dumps({'env': dict(ENV, LANGUAGE='other')}),
+                    json.dumps({'env': dict(ENV, LANG='bad; exit 0')})):
+            if raw is not None:
+                self.settings.write_text(raw)
+            with self.subTest(raw=raw), contextlib.redirect_stderr(io.StringIO()) as error, \
+                    mock.patch.object(mac_project.os, 'execv') as ssh, \
+                    mock.patch('sys.argv', ['mac-project', 'exec', PROJECT, 'true']), self.assertRaises(SystemExit):
+                mac_project.main()
+            ssh.assert_not_called()
+            self.assertIn('settings.json', error.getvalue())
+        self.run_main('check', PROJECT)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'executes the Mac kqueue guard')
+    def test_routed_child_and_deep_probe_use_vps_values_only_for_the_command(self):
+        account = pwd.getpwuid(os.getuid())
+        project = Path(self.directory.name, 'private project')
+        project.mkdir()
+        (project / 'locale.py').write_text('raise SystemExit("project module loaded")')
+        Path(self.directory.name, 'owner-only').touch(mode=0o600)
+        startup = Path(self.directory.name, 'injected.bash')
+        startup.write_text('echo unexpected-startup; exit 9')
+        self.settings.write_text(json.dumps({'env': dict(ENV, PATH='/vps-only')}))
+        os.environ.update(MAC_PROJECT_DIR=PROJECT, TZ='Asia/Shanghai', LC_ALL='C', LC_TIME='C',
+                          SSH_CONNECTION='sample', SSH_CLIENT='sample', SSH_AUTH_SOCK='sample',
+                          EXAMPLE_PRIVATE='sample', LOGNAME='sample', USER='sample', BASH_ENV=str(startup))
+        original = os.environ.copy()
+
+        def local_transport(argv, env):
+            self.assertEqual(argv[0], checks.RUN)
+            remote = self.run_main('exec', str(project), argv[1])[-1]
+            command = shlex.split(shlex.split(remote)[3])[1:]
+            # Execute the actual SSH payload locally, using the registered Mac account.
+            return subprocess.check_output(command, text=True, timeout=10, env=dict(original, HOME=account.pw_dir)).strip()
+
+        with mock.patch.object(mac_project, 'registration', return_value=(account.pw_name, account.pw_dir, 'peer')), \
+                mock.patch.object(checks, 'invoke', side_effect=local_transport):
+            self.assertFalse(checks.check_tool_environment({}, ENV)['separate'])
+            self.assertEqual(local_transport([checks.RUN, 'echo "$HOME"'], {}), account.pw_dir)
+            self.assertEqual(local_transport([checks.RUN, 'printf "%s" "$USER$LOGNAME$SSH_AUTH_SOCK$EXAMPLE_PRIVATE"'], {}), '')
+            self.assertEqual(local_transport([checks.RUN, 'test -z "$LC_TIME" && echo "$PATH"'], {}),
+                             original['PATH'])
+        self.assertEqual(os.environ, original)
 
     def test_registration_must_match_real_ssh_g_without_contacting_a_host(self):
         user, home, peer = mac_project.registration()
@@ -147,6 +225,14 @@ class Guard(unittest.TestCase):
         result = subprocess.run(self.guard('cat'), input='hello\n', capture_output=True, text=True, timeout=20)
         self.assertEqual(result.stdout, 'hello\n')
 
+    def test_unavailable_mac_timezone_or_locale_stops_before_running_bash(self):
+        for env in (dict(ENV, TZ='Invalid/Nowhere'), dict(ENV, LANG='zz_ZZ.UTF-8', LC_ALL='zz_ZZ.UTF-8')):
+            result = subprocess.run([*self.guard('echo should-not-run'), *env.values()],
+                                    text=True, capture_output=True, timeout=10)
+            self.assertEqual(result.returncode, 2, result.stderr)
+            self.assertIn('Mac 不支持', result.stderr)
+            self.assertEqual(result.stdout, '')
+
     def test_leftover_background_processes_are_cleaned_up(self):
         result = subprocess.run(self.guard('sleep 30 >/dev/null 2>&1 & echo $!'),
                                 capture_output=True, text=True, timeout=20)
@@ -207,6 +293,12 @@ os.killpg = killpg
                                 capture_output=True, text=True, timeout=20)
         self.assertEqual(result.returncode, 1)
         self.assertIn('cannot enter', result.stderr)
+        self.assertIn('/nonexistent/dir', result.stderr)
+        routed = subprocess.run(result.args + ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en'],
+                                capture_output=True, text=True, timeout=20)
+        self.assertEqual(routed.returncode, 1)
+        self.assertIn('cannot enter', routed.stderr)
+        self.assertNotIn('/nonexistent/dir', routed.stderr)
 
 
 if __name__ == '__main__':

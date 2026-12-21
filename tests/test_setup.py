@@ -18,7 +18,9 @@ wizard = load('scripts/cvm_setup.py', 'wizard')
 server = load('scripts/setup_vps.py', 'setup_vps')
 launcher = cvm.launcher_module()
 EXAMPLES = ROOT / 'examples'
-GROUP = json.loads((EXAMPLES / 'claude-settings.json').read_text())['hooks']['PreToolUse'][0]
+HOOKS = json.loads((EXAMPLES / 'claude-settings.json').read_text())['hooks']
+GROUP = HOOKS['PreToolUse'][0]
+POST = HOOKS['PostToolUse'][0]
 CLOCK = {'Timezone': 'America/Los_Angeles', 'NTPSynchronized': 'yes'}
 DEFAULTS = {'LANG': 'en_US.UTF-8', 'LANGUAGE': 'en_US:en'}
 ENV = dict(DEFAULTS, LC_ALL=DEFAULTS['LANG'], TZ=CLOCK['Timezone'])
@@ -114,7 +116,7 @@ class Settings(unittest.TestCase):
         paths.start()
         self.addCleanup(paths.stop)
         self.choices = wizard.preferences(EXAMPLES, False)
-        self.request = {'choices': self.choices, 'group': GROUP, 'peer': PEER, 'new_peer': True, 'installed': False}
+        self.request = {'choices': self.choices, 'group': GROUP, 'post': POST, 'peer': PEER, 'new_peer': True, 'installed': False}
         self.facts = {'env': ENV, 'installed': False}
 
     def step(self, action):
@@ -181,6 +183,7 @@ class Settings(unittest.TestCase):
             self.assertIn('statusLine', current)
             self.assertEqual(current['env']['DISABLE_TELEMETRY'], '1')
             self.assertEqual(current['hooks']['PreToolUse'], [GROUP])
+            self.assertEqual(current['hooks']['PostToolUse'], [POST])
             self.assertNotIn('permissions', current)
             self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', current['env'])
             self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', current['env'])
@@ -197,7 +200,7 @@ class Settings(unittest.TestCase):
         del old['hooks'][0]['onFailure']
         current = {'hooks': {'PreToolUse': [other, old]}, 'preferences': [1], 'model': 'personal',
                    'permissions': {'defaultMode': 'default'}, 'env': {'EXISTING': 'custom'}}
-        merged = server.merged_settings(current, ENV, self.choices, GROUP)
+        merged = server.merged_settings(current, ENV, self.choices, GROUP, POST)
         self.assertEqual(merged['hooks']['PreToolUse'], [other, GROUP])
         self.assertEqual(merged['env']['EXISTING'], 'custom')
         for key in ('permissions', 'model', 'preferences'):
@@ -209,21 +212,33 @@ class Settings(unittest.TestCase):
         old = dict(GROUP['hooks'][0], timeout=15)
         del old['onFailure']
         original = {'hooks': {'PreToolUse': [{'matcher': 'Bash', 'hooks': [personal, old]}]}}
-        result = server.merged_settings(original, ENV, self.choices, GROUP)
+        result = server.merged_settings(original, ENV, self.choices, GROUP, POST)
         self.assertEqual(result['hooks']['PreToolUse'], [
             {'matcher': 'Bash', 'hooks': [personal]},
             {'matcher': 'Bash|Monitor', 'hooks': [dict(old, onFailure='block')]},
         ])
-        self.assertEqual(server.merged_settings(result, ENV, self.choices, GROUP), result)
+        self.assertEqual(server.merged_settings(result, ENV, self.choices, GROUP, POST), result)
         self.assertEqual(len(original['hooks']['PreToolUse'][0]['hooks']), 2)
         # After taking out our hook, the remaining group may equal an earlier one.
         original['hooks']['PreToolUse'].insert(0, {'matcher': 'Bash', 'hooks': [personal]})
-        migrated = server.merged_settings(original, ENV, self.choices, GROUP)
+        migrated = server.merged_settings(original, ENV, self.choices, GROUP, POST)
         self.assertEqual([entry['matcher'] for entry in migrated['hooks']['PreToolUse']],
                          ['Bash', 'Bash', 'Bash|Monitor'])
         original['hooks']['PreToolUse'].append(GROUP)
         with self.assertRaisesRegex(ValueError, '重复'):
-            server.merged_settings(original, ENV, self.choices, GROUP)
+            server.merged_settings(original, ENV, self.choices, GROUP, POST)
+
+    def test_result_registration_preserves_personal_hooks_and_rejects_conflicts(self):
+        personal = {'matcher': 'Bash', 'hooks': [{'type': 'command', 'command': 'personal'}]}
+        current = {'hooks': {'PostToolUse': [personal]}}
+        merged = server.merged_settings(current, ENV, self.choices, GROUP, POST)
+        self.assertEqual(current['hooks']['PostToolUse'], [personal])
+        self.assertEqual(merged['hooks']['PostToolUse'], [personal, POST])
+        self.assertEqual(server.merged_settings(merged, ENV, self.choices, GROUP, POST), merged)
+        for groups in ([POST, POST], [dict(POST, matcher='.*')], {},
+                       [dict(POST, hooks=[dict(POST['hooks'][0], **{'async': True})])]):
+            with self.subTest(groups=groups), self.assertRaises(ValueError):
+                server.merged_settings({'hooks': {'PostToolUse': groups}}, ENV, self.choices, GROUP, POST)
 
     def test_conflicts_never_return_contents_or_replace_files(self):
         cases = [{'env': {'TZ': 'sensitive'}}, {'statusLine': {'command': 'sensitive'}},
@@ -326,7 +341,7 @@ class Wizard(unittest.TestCase):
         output = io.StringIO()
         with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(self.path)), mock.patch('sys.platform', 'darwin'), \
                 mock.patch('os.getuid', return_value=501), mock.patch('pwd.getpwuid', return_value=mock.Mock(
-                    pw_name=PEER['user'], pw_dir=PEER['home'])), mock.patch('sys.stdin.isatty', return_value=tty), \
+                    pw_name=PEER['user'], pw_dir=PEER['home'], pw_uid=501)), mock.patch('sys.stdin.isatty', return_value=tty), \
                 mock.patch.object(launcher, 'route_status', return_value=('OK', 'utun4')), \
                 mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'claude\n', '')), \
                 mock.patch('builtins.input', side_effect=self.answers), contextlib.redirect_stdout(output), \
@@ -457,6 +472,7 @@ class Wizard(unittest.TestCase):
 
     def test_success_and_login_pending(self):
         self.assertEqual(self.run_setup(), 0, self.output)
+        self.assertIn('共用日常 Mac 账号', self.output)
         self.assertEqual(self.actions, ['inspect', 'peer', 'plan', 'prepare', 'configure', 'auth'])
         self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
                          [('mac', True), ('vps', True), ('vps', False), ('mac', False)])
@@ -482,7 +498,11 @@ class Wizard(unittest.TestCase):
             self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 0, self.output)
             self.assertEqual(self.project, str(ROOT))
             self.assertEqual(self.peer, dict(PEER, user='developer', home='/Volumes/Home/dev'))
+            self.assertIn('独立 Mac 账号', self.output)
             self.actions.clear()
+            account.pw_dir = PEER['home']
+            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 1)
+            self.assertIn('共用主目录', self.output)
             account.pw_uid = 0
             self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'root']), 1)
             self.assertFalse(self.actions)

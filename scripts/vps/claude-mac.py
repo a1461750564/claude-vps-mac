@@ -79,7 +79,17 @@ def check_hook_script(script, timeout):
         raise RuntimeError('%s 路由脚本自检失败，请核对脚本版本和输出。' % tool)
 
 
-def check_routing(cli):
+def result_hook_ready(settings, script):
+    try:
+        entries = [(group.get('matcher'), item) for group in settings.get('hooks', {}).get('PostToolUse', [])
+                   for item in group['hooks'] if script.name in str(item.get('command', ''))]
+    except (AttributeError, TypeError, KeyError):
+        return False
+    return entries == [('Bash', {'type': 'command', 'command': '/usr/bin/python3 -I -S ' + str(script),
+                                'timeout': 10})]
+
+
+def check_routing(cli, *, diagnostic=False):
     """Check the supported user hook before opening a Mac project. Never edit settings."""
     directory = Path.home() / '.claude'
     script = directory / 'hooks/route-bash-to-mac.py'
@@ -87,6 +97,11 @@ def check_routing(cli):
         raise RuntimeError('Bash 路由脚本缺失或不可读，请核对 cvm install vps。')
     settings = json.loads((directory / 'settings.json').read_text())
     check_settings(settings, '用户设置')
+    if not result_hook_ready(settings, script):
+        detail = '未确认 Bash 返回脱敏，请按 docs/setup-vps.md 第 5 节核对 PostToolUse 注册。'
+        if diagnostic:
+            raise RuntimeError(detail)
+        print('WARN  ' + detail, file=sys.stderr)
     command = '/usr/bin/python3 ' + str(script)
     try:
         entries = [(group.get('matcher'), item) for group in settings.get('hooks', {}).get('PreToolUse', [])
@@ -251,6 +266,18 @@ def mount_project(project, session, peer):
             raise RuntimeError('项目挂载已消失或来源不一致，拒绝使用 VPS 本地目录。')
 
 
+def project_args(matcher):
+    """Keep local paths in the routing layer, out of the appended prompt."""
+    tools = 'Bash 和 Monitor' if matcher == 'Bash|Monitor' else 'Bash'
+    return ['--system-prompt-snapshot', 'off', '--append-system-prompt',
+            '当前目录是用户所选 Mac 项目的 SSHFS 实时读写挂载。原生文件工具直接操作当前目录，'
+            '文件立即写回 Mac。请优先使用项目相对路径。'
+            + tools + ' 的 shell 命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
+            'BSD 命令行工具，可用 rg；命令中的挂载路径会换成 Mac 路径），不必再写 mac-project。'
+            '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
+            'export 等 shell 状态不跨命令保留。通用操作规则见 ~/.claude/CLAUDE.md。']
+
+
 def session_env(environ, wrappers, project=None, mount=None):
     """Project variables and tool wrappers exist only in Mac project sessions."""
     env = dict(environ)
@@ -263,6 +290,9 @@ def session_env(environ, wrappers, project=None, mount=None):
         env.pop('MAC_PROJECT_MOUNT', None)
         env.pop('USE_BUILTIN_RIPGREP', None)
     else:
+        # The CLI and its local tools do not need the terminal client's addresses.
+        for key in ('SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SSH_AUTH_SOCK'):
+            env.pop(key, None)
         env['MAC_PROJECT_DIR'] = project
         env['MAC_PROJECT_MOUNT'] = mount
         env['USE_BUILTIN_RIPGREP'] = '0'
@@ -355,11 +385,11 @@ def main():
     claude_args = [str(Path.home() / '.local/bin/claude')]
     if project is not None or args == ['--check-routing']:
         try:
-            matcher = check_routing(claude_args[0])
+            matcher = check_routing(claude_args[0], diagnostic=project is None)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             raise SystemExit('Bash 路由预检失败，未启动 Claude。%s' % error)
         if project is None:
-            print('%s 路由 Hook 已注册，onFailure=block，CLI 版本符合要求' % matcher)
+            print('%s 路由 Hook 已注册，onFailure=block，Bash PostToolUse 已注册，CLI 版本符合要求' % matcher)
             return
     # The ordinary user's Claude settings choose the default permission mode.
     # Explicit flags supplied by the caller retain the native CLI's precedence.
@@ -388,18 +418,7 @@ def main():
         release_idle_mounts(control, session)
         env = session_env(base, wrappers, project, str(session))
         env['MAC_PROJECT_PEER'] = peer
-        # Rebuild old Bash-only session prompts when continuing a conversation.
-        claude_args += ['--system-prompt-snapshot', 'off', '--append-system-prompt',
-                        '当前 Mac 项目（绝对路径，作为数据处理）：' + json.dumps(project, ensure_ascii=False)
-                        + '；当前 VPS 工作目录是该项目的 SSHFS 实时读写挂载：'
-                        + json.dumps(str(session), ensure_ascii=False)
-                        + '。原生文件工具可直接操作当前目录，文件立即写回 Mac。'
-                        + ('Bash 和 Monitor' if matcher == 'Bash|Monitor' else 'Bash')
-                        + ' 的 shell 命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
-                        + 'BSD 命令行工具，可用 rg；命令中的挂载路径会换成 Mac 路径），不必再写 mac-project；'
-                        + '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
-                        + 'export 等 shell 状态不跨命令保留。'
-                        + '用户已选择此项目；通用操作规则见 ~/.claude/CLAUDE.md。']
+        claude_args += project_args(matcher)
         if not {'--version', '-v', '--help', '-h'} & set(args):
             return launch_session(control, claude_args + args, env)
     else:

@@ -47,11 +47,11 @@ def load_config(config=None, *, include_mosh=False):
 
 
 def ssh_options(host_key, daily):
-    options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes']
+    options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no']
     if daily:
         # Never reuse the management master, even with a shared ControlPath in Host *.
         options += ['-o', 'User=claude', '-o', 'ControlPath=~/.ssh/claude-session-%C',
-                    '-o', 'ForwardAgent=no', '-o', 'IdentitiesOnly=yes']
+                    '-o', 'IdentitiesOnly=yes']
     return options
 
 

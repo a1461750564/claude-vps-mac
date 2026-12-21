@@ -1,5 +1,6 @@
 """VPS-side runtime checks, run as the ordinary Claude user, never as root."""
 from contextlib import ExitStack
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 HOME = Path('/home/claude')
 BRIDGE = '/usr/local/bin/mac-project'
@@ -29,7 +31,7 @@ def check(condition, detail):
 
 def invoke(argv, expected=0, stdin='', env=None):
     result = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=25, env=env)
-    if result.returncode != expected and result.stderr.startswith('深检要求 '):
+    if result.returncode != expected and result.stderr.startswith(('深检要求 ', 'mac-project:')):
         raise ValueError(result.stderr.strip())
     check(result.returncode == expected, '%s 退出码 %d，预期 %d' % (argv[0], result.returncode, expected))
     if expected == 1:
@@ -158,7 +160,81 @@ def check_project_tools(session, token, env):
     invoke([rg, '--no-config', '-F', 'absent-' + token, 'source.txt'], expected=1, env=env)
 
 
-def exercise(project, session, peer, token):
+# Inspect exports before the macOS Python launcher adds its own SDK variables.
+EXPORT_PROBE = """
+exports=$(compgen -e) || exit 1
+clean=yes
+for key in $exports; do
+    case "$key" in
+        HOME|PATH|TZ|LANG|LC_ALL|LANGUAGE|PWD|SHLVL|_|MAC_PROJECT_DIR|MAC_PROJECT_MOUNT) ;;
+        OLDPWD) test -z "${OLDPWD+x}" || clean=no ;;
+        *) clean=no ;;
+    esac
+done
+"""
+
+
+ENV_PROBE = """
+import grp, json, locale, os, sys, time
+values = {k: os.environ.get(k) for k in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')}
+values['locale'] = locale.setlocale(locale.LC_ALL, '')
+values['charmap'] = locale.nl_langinfo(locale.CODESET)
+values['offsets'] = [time.strftime('%z', time.localtime(int(t))) for t in sys.argv[2:]]
+values['clean'] = sys.argv[1] == 'yes' and bool(os.environ.get('HOME') and os.environ.get('PATH'))
+values['admin'] = sys.platform == 'darwin' and grp.getgrnam('admin').gr_gid in os.getgroups()
+# The only file tested outside the throwaway project is its owner's new empty fixture.
+owner = os.stat('../owner-only', follow_symlinks=False).st_uid
+values['separate'] = owner != os.getuid()
+try:
+    fd = os.open('../owner-only', os.O_RDONLY | os.O_NOFOLLOW)
+except PermissionError:
+    values['readable'] = False
+else:
+    os.close(fd)
+    values['readable'] = True
+print(json.dumps(values))
+"""
+
+
+def check_tool_environment(env, expected):
+    zone = ZoneInfo(expected['TZ'])
+    year = datetime.now(timezone.utc).year
+    samples = [datetime(year, month, 15, 12, tzinfo=timezone.utc) for month in (1, 7)]
+    command = EXPORT_PROBE + shlex.join(['/usr/bin/python3', '-I', '-c', ENV_PROBE]) + ' "$clean" ' + ' '.join(
+        str(int(t.timestamp())) for t in samples)
+    actual = json.loads(invoke([RUN, command], env=env))
+    wanted = dict(expected, locale=expected['LC_ALL'], charmap='UTF-8',
+                  offsets=[t.astimezone(zone).strftime('%z') for t in samples])
+    check(isinstance(actual, dict), 'Mac 工具环境检查结果无效。')
+    different = [k for k, v in wanted.items() if actual.get(k) != v]
+    check(not different, 'Mac 工具时区或语言与 VPS 不一致：%s。请核对 Mac 时区库、locale 和回连环境。'
+          % '、'.join(different))
+    check(actual.get('clean') is True, 'Mac 工具环境超出白名单或缺少 HOME、PATH，请核对登录环境和桥接版本。')
+    check(all(type(actual.get(k)) is bool for k in ('admin', 'separate', 'readable')),
+          'Mac 账号隔离结果不完整。')
+    check(actual['readable'] == (not actual['separate']), 'Mac 回连账号对项目外的临时私有文件访问权限异常。')
+    return {'separate': actual['separate'], 'admin': actual['admin']}
+
+
+def check_result_hook(env):
+    """Exercise the installed hook with synthetic data, without a model request."""
+    sample = 'Author: Test <author@example.invalid>\n' + env['MAC_PROJECT_DIR'] + '/source.txt\n'
+    response = dict(stdout=sample, stderr='Authorization: Bearer example', interrupted=False, isImage=False)
+
+    def simulate(command):
+        event = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_response=response,
+                     tool_input={'command': shlex.join([RUN, command])})
+        return invoke(['/usr/bin/python3', '-I', '-S', HOOK], env=env, stdin=json.dumps(event))
+
+    expected = dict(response, stdout='Author: Test <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
+                    stderr='Authorization: [redacted]')
+    output = simulate('git log -1')
+    check(output and json.loads(output) == {'hookSpecificOutput': {
+        'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}, 'Bash 返回脱敏自检失败。')
+    check(not simulate('cat source.txt'), 'Bash 返回脱敏改写了源码样例。')
+
+
+def exercise(project, session, peer, token, environment):
     env = dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session), MAC_PROJECT_PEER=peer,
                USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
     check(Path('source.txt').read_text() == token, 'SSHFS 读取结果不匹配。')
@@ -186,8 +262,10 @@ def exercise(project, session, peer, token):
     local = invoke(['/usr/bin/python3', HOOK], env=env,
                    stdin=json.dumps({'tool_input': {'command': 'uname -s #vps'}}))
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
+    privacy = check_tool_environment(env, environment)
+    check_result_hook(env)
     check_project_tools(session, token, env)
-    return disconnect(project, env)
+    return disconnect(project, env), privacy
 
 
 def deep(request):
@@ -200,6 +278,9 @@ def deep(request):
     key = hashlib.sha256(project.encode()).hexdigest()
     control = (HOME / 'claude-vps-mac').resolve()
     session = control / 'projects' / key
+    args = launcher['project_args']('Bash|Monitor')
+    check('--append-system-prompt' in args and all(project not in arg and str(session) not in arg for arg in args),
+          '启动器追加提示包含真实项目路径或挂载路径。')
     peer = invoke([BRIDGE, 'check', project])
     check(re.fullmatch('[0-9a-f]{64}', peer) and peer == request['peer'],
           'Mac 回连身份已变化，请重新体检。')
@@ -207,15 +288,19 @@ def deep(request):
     source = ('fuse.sshfs', 'mac-project-' + key + '-' + peer)
     try:
         launcher['mount_project'](project, session, peer)
-        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_PEER=peer))
-        pid = exercise(project, session, peer, token)
+        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=peer))
+        pid, privacy = exercise(project, session, peer, token, request['environment'])
     finally:
         os.chdir(HOME)
         cleanup(launcher, control, session, source)
     check(invoke([CLI, '--version']) == request['cli'], '体检期间 CLI 版本变化，请重新运行 doctor --deep。')
     check(verified(LAUNCHER, request['checksums']) and verified(HOOK, request['checksums'])
           and routing_matcher() == 'Bash|Monitor', '体检期间路由 Hook 已变化，请重新运行 doctor --deep。')
-    return {'pid': pid, 'memory': sample}
+    settings = json.loads((HOME / '.claude/settings.json').read_bytes())
+    permissions = settings.get('permissions', {})
+    check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
+    privacy['bypass'] = permissions.get('defaultMode') == 'bypassPermissions'
+    return {'pid': pid, 'memory': sample, 'privacy': privacy}
 
 
 def cleanup(launcher, control, session, source):

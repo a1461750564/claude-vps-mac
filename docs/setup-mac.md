@@ -14,13 +14,25 @@
 
 在 Mac 上先确认 `/usr/bin/python3 --version` 能运行，且已安装 Git 和 ripgrep。启动器与回连守护使用系统 Python 的绝对路径。项目命令从非交互登录 Zsh 的环境进入 Bash；工具路径按这台 Mac 的实际安装位置配置，再用 [首次验收](operations.md#首次验收) 的回连命令核对。
 
+开发版会给回连命令单独设置时区和语言。用实际 VPS 的 `TZ` 和 `LC_ALL` 替换下面的示例，在 Mac 验证时区文件和语言可用。结果应包含对应的时区偏移和 `UTF-8`。无需修改系统设置、`.zprofile` 或普通终端的环境。
+
+```bash
+test -f /usr/share/zoneinfo/America/Los_Angeles && TZ=America/Los_Angeles /bin/date '+%Z %z'
+LC_ALL=en_US.UTF-8 /usr/bin/python3 -c 'import locale; print(locale.setlocale(locale.LC_ALL, ""), locale.nl_langinfo(locale.CODESET))'
+```
+
 先运行 `/bin/zsh -lc 'command -v git; command -v rg; /usr/bin/python3 --version'` 检查登录环境。只写在 `.zshrc` 中的交互配置不一定会加载；按已有环境管理器的方式让非交互登录 shell 找到项目工具。Apple Silicon 与 Intel 的工具安装路径可能不同，不直接复制其他电脑的 PATH。`/usr/bin/python3` 不可用时，先完成 Apple Command Line Tools 的安装与授权，再继续部署。
 
 ### 独立开发账号
 
-默认由 VPS 回连运行向导的 Mac 账号。需要缩小权限时，可先在 Mac 创建普通开发账号，例如 `dev`。只允许它远程登录、读写选定项目，在它自己的登录环境中准备 Git、rg 和项目工具。Mac 日常账号仍持有启动器和管理 SSH 密钥，部署仓库也要放在开发账号能进入并读取 README 的位置。
+日常账号继续持有启动器和管理 SSH 密钥。为 VPS 回连单独准备一个账号，以下用 `dev` 举例。
 
-VPS 的 `mac-project` 别名和登记文件填写开发账号，下面的回连公钥也只授权给它。预览和安装均带 `--mac-user dev`。向导从本机账号记录读取真实主目录，不创建用户、不改项目权限。用临时项目验证读写，包括新建文件后另一个账号能否修改。Git 提示仓库属主不同时，先核实目录归属与可信性，避免全局信任所有仓库。
+1. 在 Mac 的[用户与群组](https://support.apple.com/zh-cn/guide/mac-help/mtusr001/mac)中创建或选用标准用户，使用独立主目录。允许该账号远程登录。不要给它管理员权限，也不要复制日常账号的密钥、钥匙串或登录脚本。
+2. 只给开发账号所选项目的读写权限和父目录必要的通行权限。部署仓库也需能进入并读取 README。不要开放整块磁盘。外置卷若忽略文件所有权，先核实实际权限。用同卷的临时项目确认双方能修改彼此新建的文件，并验证开发账号读不到另一个仅日常账号可读的空白测试文件。
+3. 在开发账号的非交互登录环境中准备 Git、rg 和项目工具。开发版的项目命令只继承这个账号的 `HOME`、`PATH`。Git 用户设置、缓存和工具链需在该账号下可用。只信任核实过的仓库，避免把所有路径加入 Git 安全目录。需要代理或专用变量的工具应单独核对，勿在启动脚本里打印个人信息。
+4. 下节的回连公钥只授权给开发账号。VPS 的 `mac-project` 别名和登记文件也使用该账号。回到日常账号，预览和安装都加 `--mac-user dev`。省略时默认共用当前账号。向导不创建用户、不修改现有目录权限。
+
+**已有部署切换账号**　先备份相关 SSH 配置和回连登记，退出项目会话，核对并正常卸载旧项目挂载，关闭旧的专用 SSH 复用连接。配置新账号的回连授权，在 VPS 单独更新 [SSH 别名和登记中的用户名、主目录](setup-vps.md#4-vps-到-mac-的-ssh)。确认新账号和项目可用后，按公钥指纹仅撤销日常账号上的旧项目授权，确认旧连接已结束，再运行 [深度体检](operations.md#隐私隔离检查)。仅更换登记不会撤销原账号的 SSH 授权。切换失败时恢复备份的对应条目，核对原账号授权后再重连。
 
 ## 2. 授权 VPS 公钥
 

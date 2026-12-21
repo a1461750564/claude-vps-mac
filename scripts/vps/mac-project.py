@@ -5,12 +5,30 @@ import ipaddress
 import json
 import os
 import pathlib
+import re
 import shlex
 import subprocess
 import sys
+from zoneinfo import ZoneInfo
 
 STATE = pathlib.Path.home() / 'claude-vps-mac/mac-connection.json'
-SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10']
+SETTINGS = pathlib.Path.home() / '.claude/settings.json'
+SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ForwardAgent=no']
+
+
+def tool_environment():
+    """Use only the deployment's four locale settings, never arbitrary project or SSH variables."""
+    try:
+        env = json.loads(SETTINGS.read_bytes())['env']
+        zone, lang, lc_all, language = (env[k] for k in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE'))
+        ZoneInfo(zone)
+        if (not re.fullmatch(r'[a-z]{2,3}_[A-Z]{2}\.UTF-8', lang) or lc_all != lang
+                or language != lang.split('.')[0] + ':' + lang.split('_')[0]):
+            raise ValueError('inconsistent locale')
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        print('mac-project: 请核对 VPS 用户 settings.json 的 TZ、LANG、LC_ALL 和 LANGUAGE。', file=sys.stderr)
+        raise SystemExit(2) from error
+    return zone, lang, lc_all, language
 
 
 def registration(data=None):
@@ -61,7 +79,7 @@ if len(sys.argv) == 3:
     try:
         os.chdir(sys.argv[1])
     except OSError as error:
-        sys.exit('Mac 项目目录不可访问：%s' % error)
+        sys.exit('Mac 项目目录不可访问：%s' % error.strerror)
     # Check locally instead of adding serial SSHFS reads to each launch.
     for name in ('.claude/settings.json', '.claude/settings.local.json'):
         path = pathlib.Path(name)
@@ -96,9 +114,30 @@ project, script = sys.argv[1], sys.argv[2]
 try:
     os.chdir(project)
 except OSError as error:
-    sys.stderr.write('mac-project: cannot enter %s: %s\n' % (project, error.strerror))
+    target = 'project directory' if sys.argv[3:] else project
+    sys.stderr.write('mac-project: cannot enter %s: %s\n' % (target, error.strerror))
     sys.exit(1)
-child = subprocess.Popen(['/bin/bash', '-c', script], start_new_session=True)
+env = None
+if sys.argv[3:]:
+    # macOS ships CPython. Use the built-in setlocale binding without loading
+    # locale's formatting and regex modules for every short Git/rg command.
+    import _locale
+    zone, lang, lc_all, language = sys.argv[3:]
+    try:
+        if not os.path.isfile('/usr/share/zoneinfo/' + zone):
+            raise ValueError('TZ=' + zone)
+        _locale.setlocale(_locale.LC_ALL, lc_all)
+    except (ValueError, _locale.Error) as error:
+        print('mac-project: Mac 不支持 VPS 时区或语言 %s / %s：%s' % (zone, lang, error), file=sys.stderr)
+        sys.exit(2)
+    # VERIFY checked HOME against the login account. Git and build caches use it.
+    # Keep PATH for version managers, but never copy the rest of the login env.
+    if not os.environ.get('PATH'):
+        sys.exit('mac-project: Mac 登录环境缺少 PATH，未执行命令。')
+    env = dict(HOME=os.environ['HOME'], PATH=os.environ['PATH'],
+               TZ=zone, LANG=lang, LC_ALL=lc_all, LANGUAGE=language)
+shell = ['/bin/bash'] if env is None else ['/bin/bash', '--noprofile', '--norc']
+child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True)
 
 def end_group():
     for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
@@ -154,10 +193,17 @@ def main(proposed=None):
         if not project.startswith('/') or '\x00' in project or '\n' in project:
             raise SystemExit('Give the full absolute Mac project path; ~ is not expanded here.')
     user, home, identity = registration(proposed)
+    in_session = any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_PEER'))
     if action == 'check':
+        # Keep the detailed host/account report in the management terminal.
+        program = VERIFY + 'print("system: Darwin")' if in_session and not args else VERIFY + CHECK
         args.append(identity)
-    program = VERIFY + (CHECK if action == 'check' else GUARD)
-    command = 'exec ' + shlex.join(['/usr/bin/python3', '-c', program, user, home, *args])
+    else:
+        program = VERIFY + GUARD
+        if in_session:
+            args.extend(tool_environment())
+    # Don't import project modules (e.g. locale.py) after chdir. Tool Python is unaffected.
+    command = 'exec ' + shlex.join(['/usr/bin/python3', '-I', '-c', program, user, home, *args])
     # Streams and exit status remain those of the Mac command.
     remote = 'exec /bin/zsh -lc ' + shlex.quote(command)
     os.execv(SSH[0], [*SSH, 'mac-project', remote])

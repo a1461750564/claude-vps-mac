@@ -111,6 +111,7 @@ class Diagnosis(unittest.TestCase):
                                         text=True, capture_output=True, check=True, timeout=5)
                 fields = dict(line.split(None, 1) for line in result.stdout.splitlines() if ' ' in line)
                 self.assertEqual(fields['hostkeyalias'], CONFIG['host_key_alias'])
+                self.assertIn(fields['forwardagent'], ('no', 'false'))
                 self.assertIn(fields['stricthostkeychecking'], ('yes', 'true'))
                 effective.append(fields)
             self.assertEqual([item['user'] for item in effective], ['root', 'claude'])

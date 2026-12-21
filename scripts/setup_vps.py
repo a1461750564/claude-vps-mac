@@ -176,7 +176,34 @@ def verify_peer(source, proposed, project):
     return existing is None
 
 
-def merged_settings(current, env, choices, group):
+def result_hook(hooks, template, *, detach=False):
+    """Only own the exact Bash result hook. Never change a personal hook's scope."""
+    groups = hooks.get('PostToolUse', [])
+    require(isinstance(groups, list), 'PostToolUse 应为数组。')
+    found = None
+    for group in groups:
+        require(isinstance(group, dict) and isinstance(group.get('hooks'), list), 'PostToolUse 格式错误。')
+        for item in group['hooks']:
+            require(isinstance(item, dict), 'PostToolUse Hook 格式错误。')
+            if 'route-bash-to-mac.py' not in str(item.get('command', '')):
+                continue
+            require(found is None and group.get('matcher') == template['matcher'] and item == template['hooks'][0],
+                    'Bash 返回脱敏 Hook 重复或配置冲突，请核对 PostToolUse。')
+            found = group
+    if found is None:
+        if not detach:
+            hooks.setdefault('PostToolUse', []).append(copy.deepcopy(template))
+        return False
+    if detach:
+        found['hooks'].remove(template['hooks'][0])
+        if not found['hooks']:
+            groups.remove(found)
+        if not groups:
+            del hooks['PostToolUse']
+    return True
+
+
+def merged_settings(current, env, choices, group, post):
     require(isinstance(current, dict), 'settings.json 顶层必须是对象。')
     result = copy.deepcopy(current)
     require(not (result.get('disableAllHooks') or result.get('allowManagedHooksOnly')), '用户设置限制了 Hook。')
@@ -196,6 +223,7 @@ def merged_settings(current, env, choices, group):
                 '已有不同的 statusLine，请取消该选项或先手动合并。')
     hooks = result.setdefault('hooks', {})
     require(isinstance(hooks, dict), 'hooks 格式错误。')
+    result_hook(hooks, post)
     groups = hooks.setdefault('PreToolUse', [])
     require(isinstance(groups, list), 'PreToolUse 应为数组。')
     command = group['hooks'][0]['command']
@@ -252,7 +280,7 @@ def settings_step(action, request, facts):
     original = read_file(SETTINGS)
     current = {} if original is None else json.loads(original, object_pairs_hook=unique_keys)
     env = facts['env']
-    updated = merged_settings(current, env, request['choices'], request['group'])
+    updated = merged_settings(current, env, request['choices'], request['group'], request['post'])
     if action in ('plan', 'prepare'):
         require(facts['installed'] == request['installed'], 'CLI 安装状态已变化，请重新预检。')
     if action == 'plan':
@@ -305,8 +333,10 @@ def detach(request):
             remove.append('Bash Hook')
     if 'Bash Hook' in remove and not groups:
         del hooks['PreToolUse']
-        if not hooks:
-            del current['hooks']
+    if result_hook(hooks, request['post'], detach=True):
+        remove.append('Bash 返回脱敏 Hook')
+    if remove and not hooks:
+        del current['hooks']
     if 'statusline-zh.py' in str(current.get('statusLine', '')):
         require(current['statusLine'] == request['status'], '中文状态栏设置有变化，请核对后再卸载。')
         del current['statusLine']

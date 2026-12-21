@@ -63,7 +63,12 @@ class StateDirectory(unittest.TestCase):
                     self.assertEqual(env['MAC_PROJECT_MOUNT'], str(expected))
                     self.assertEqual(env['MAC_PROJECT_DIR'], project)
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
-                    self.assertEqual(execute.call_args[0][1][-1], '-c')
+                    args = execute.call_args[0][1]
+                    self.assertEqual(args[-1], '-c')
+                    self.assertIn('--append-system-prompt', args)
+                    self.assertIn('#vps', args[args.index('--append-system-prompt') + 1])
+                    for path in (project, str(expected), '示例盘', 'demo app'):
+                        self.assertNotIn(path, ' '.join(args))
             finally:
                 os.chdir(previous)
 
@@ -121,6 +126,23 @@ class Routing(unittest.TestCase):
         self.hook.write_text('import time; time.sleep(5)')
         with self.assertRaises(subprocess.TimeoutExpired):
             claude_mac.check_hook_script(self.hook, 0.2)
+
+    def test_result_hook_registration_and_legacy_launch(self):
+        settings = json.loads(self.template)
+        self.assertTrue(claude_mac.result_hook_ready(settings, self.hook))
+        post = settings['hooks'].pop('PostToolUse')[0]
+        for groups in ([post, post], [dict(post, matcher='.*')], [{}], None,
+                       [dict(post, hooks=[dict(post['hooks'][0], **{'if': 'Bash(pwd)'})])]):
+            self.assertFalse(claude_mac.result_hook_ready({'hooks': {'PostToolUse': groups}}, self.hook))
+        self.settings.write_text(json.dumps(settings))
+        with self.assertRaisesRegex(RuntimeError, 'PostToolUse'):
+            claude_mac.check_routing('cli', diagnostic=True)
+        cli = self.home / 'test-cli'
+        cli.write_text('#!/bin/sh\necho "2.1.314 (Claude Code)"\n')
+        cli.chmod(0o700)
+        with mock.patch.dict(os.environ, HOME=str(self.home)), mock.patch('sys.stderr', new_callable=io.StringIO) as err:
+            self.assertEqual(claude_mac.check_routing(str(cli)), 'Bash|Monitor')
+            self.assertIn('PostToolUse', err.getvalue())
 
     def test_monitor_preflight_and_legacy_matcher(self):
         cli = self.home / 'test-cli'
@@ -274,6 +296,15 @@ class CacheOutdated(unittest.TestCase):
 class SessionEnv(unittest.TestCase):
     wrappers = '/home/claude/.local/libexec/claude-mac'
     base = {'PATH': '/home/claude/.local/bin:/usr/bin', 'HOME': '/home/claude'}
+
+    def test_cli_does_not_inherit_client_ssh_details_or_forwarded_agent(self):
+        keys = ('SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SSH_AUTH_SOCK')
+        base = dict(self.base, **dict.fromkeys(keys, 'test-only'))
+        env = claude_mac.session_env(base, self.wrappers, '/project', '/mount')
+        self.assertFalse(set(env).intersection(keys))
+        self.assertTrue(all(base[k] == 'test-only' for k in keys))
+        self.assertIn('Monitor', claude_mac.project_args('Bash|Monitor')[-1])
+        self.assertNotIn('Monitor', claude_mac.project_args('Bash')[-1])
 
     def test_mac_project_sessions_get_project_variables_and_the_git_wrapper(self):
         env = claude_mac.session_env(dict(self.base, CVM_REQUIRE_MAC_ROUTE='1'), self.wrappers,
