@@ -4,7 +4,8 @@
       "matcher": "Bash|Monitor",
       "hooks": [{
         "type": "command",
-        "command": "/usr/bin/python3 /home/claude/.claude/hooks/route-bash-to-mac.py",
+        "command": "/usr/bin/python3",
+        "args": ["-I", "-S", "/home/claude/.claude/hooks/route-bash-to-mac.py"],
         "timeout": 10,
         "onFailure": "block"
       }]
@@ -13,7 +14,8 @@
       "matcher": "Bash",
       "hooks": [{
         "type": "command",
-        "command": "/usr/bin/python3 -I -S /home/claude/.claude/hooks/route-bash-to-mac.py",
+        "command": "/usr/bin/python3",
+        "args": ["-I", "-S", "/home/claude/.claude/hooks/route-bash-to-mac.py"],
         "timeout": 10
       }]
     }]

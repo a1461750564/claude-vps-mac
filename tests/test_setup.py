@@ -240,10 +240,31 @@ class Settings(unittest.TestCase):
             with self.subTest(groups=groups), self.assertRaises(ValueError):
                 server.merged_settings({'hooks': {'PostToolUse': groups}}, ENV, self.choices, GROUP, POST)
 
+    def test_shell_to_direct_migration_preserves_personal_python_hooks(self):
+        old = json.loads(json.dumps(HOOKS))
+        personal = dict(type='command', command='/usr/bin/python3', args=['/tmp/other.py'])
+        for stage, extra in [('PreToolUse', ''), ('PostToolUse', '-I -S ')]:
+            entries = old[stage][0]['hooks']
+            item = entries[0]
+            item['command'] += ' ' + extra + item.pop('args')[-1]
+            entries.append(personal)
+        result = server.merged_settings({'hooks': old}, ENV, self.choices, GROUP, POST)
+        for stage in old:
+            self.assertEqual(result['hooks'][stage][0]['hooks'], HOOKS[stage][0]['hooks'] + [personal])
+        self.assertNotIn('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', result['env'])
+        self.assertEqual(server.merged_settings(result, ENV, self.choices, GROUP, POST), result)
+        for stage in old:
+            for item in (old[stage][0]['hooks'][0], dict(HOOKS[stage][0]['hooks'][0], args=['-c', 'route-bash-to-mac.py'])):
+                mixed = json.loads(json.dumps(HOOKS))
+                mixed[stage][0]['hooks'].append(item)
+                with self.assertRaisesRegex(ValueError, '冲突'):
+                    server.merged_settings({'hooks': mixed}, ENV, self.choices, GROUP, POST)
+
     def test_conflicts_never_return_contents_or_replace_files(self):
         cases = [{'env': {'TZ': 'sensitive'}}, {'statusLine': {'command': 'sensitive'}},
                  {'hooks': {'PreToolUse': [GROUP, GROUP]}}, {'hooks': {'PreToolUse': {}}},
                  {'env': {'CLAUDE_CODE_SIMPLE': '1'}}, {'allowManagedHooksOnly': True},
+                 {'env': {'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS': '0'}},
                  {'disableAllHooks': True}, {'env': {'DISABLE_TELEMETRY': '0'}}]
         server.SETTINGS.parent.mkdir()
         for case in cases:

@@ -87,6 +87,8 @@ if len(sys.argv) == 3:
             try:
                 settings = json.loads(path.read_text())
                 env = settings.get('env', {})
+                if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
+                    sys.exit('%s 的 env 与关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % name)
                 if settings.get('disableAllHooks') or any(
                         str(env.get(key, '')).lower() in ('1', 'true', 'yes', 'on')
                         for key in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE')):

@@ -105,6 +105,32 @@ class Plan(unittest.TestCase):
 
 
 class Shell(unittest.TestCase):
+    def test_project_session_leaves_author_and_committer_to_git(self):
+        launcher = load('scripts/vps/claude-mac.py', 'identity_launcher')
+        with tempfile.TemporaryDirectory() as folder:
+            local = dict(PATH=os.environ['PATH'], HOME=folder, GIT_CONFIG_NOSYSTEM='1')
+            base = {'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS': '0'}
+            session = launcher.session_env(base, '/wrappers', folder, MOUNT)
+            self.assertEqual(session['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'], '1')
+            self.assertEqual(base, {'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS': '0'})
+
+            def routed(*args, **extra):
+                target, line, _ = plan(args, project=folder, env=dict(session, **extra))
+                return subprocess.run(['/bin/bash', '-c', line], cwd=target, env=local, text=True,
+                                      capture_output=True, check=True, timeout=10).stdout.strip()
+
+            routed('init', '-q', '--template=')
+            routed('config', '--local', 'user.name', 'Test Committer')
+            routed('config', '--local', 'user.email', 'committer@example.invalid')
+            config = Path(folder, '.git/config').read_bytes()
+            self.assertEqual(routed('config', 'user.name'), 'Test Committer')
+            tree = routed('write-tree')
+            commit = routed('commit-tree', tree, '-m', 'sample', GIT_AUTHOR_NAME='Test Author',
+                            GIT_AUTHOR_EMAIL='author@example.invalid')
+            self.assertEqual(routed('log', '-1', '--format=%an <%ae> %cn <%ce>', commit),
+                             'Test Author <author@example.invalid> Test Committer <committer@example.invalid>')
+            self.assertEqual(Path(folder, '.git/config').read_bytes(), config)
+
     def test_arguments_reach_git_unchanged_through_bash(self):
         args = CLI + ['log', '--format=%H %s', '--', 'a b/文件.txt', "it's", '$HOME', '`x`', '*.py']
         _, line, _ = plan(args, env={'GIT_OPTIONAL_LOCKS': '0'})

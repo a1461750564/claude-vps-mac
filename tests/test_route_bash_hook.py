@@ -158,6 +158,7 @@ class BashResult(unittest.TestCase):
     env = dict(MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=mount)
     mail = 'tester+git@host.invalid'
     author = 'Author: Tester <' + mail + '>'
+    masked_author = 'Author: [name] <[email]>'
     sample = author + '\n' + project + '/demo.py\nEXAMPLE_TOKEN=sample\n'
 
     def event(self, command, stdout, stderr='', **extra):
@@ -193,41 +194,68 @@ class BashResult(unittest.TestCase):
         self.assertNotIn('tester', run.stdout + run.stderr)
 
     def test_history_and_config_across_wrappers(self):
-        for cmd in ('git log -1', 'git -C sub show --format=%ae HEAD', 'command git log --format="%an <%ae>" | head -n 1',
-                    'env LANG=C git shortlog -se', 'git var GIT_AUTHOR_IDENT', 'git log --format=%ce'):
-            with self.subTest(cmd=cmd):
-                self.assertEqual(self.displayed(cmd, self.author + '\r\n' + self.mail)[0],
-                                 'Author: Tester <[email]>\r\n[email]')
+        self.assertEqual(self.displayed('git log -1', self.author + '\r\n')[0], self.masked_author + '\r\n')
+        colored = '\033[1mAuthor:\033[m Test Name <' + self.mail + '>'
+        self.assertEqual(self.displayed('git log --color=always', colored)[0], self.masked_author)
+        names = 'user.name=Tester\nGIT_AUTHOR_IDENT=Tester <' + self.mail + '> 123 +0000\n'
+        self.assertEqual(self.displayed('git var -l', names)[0],
+                         'user.name=[name]\nGIT_AUTHOR_IDENT=[name] <[email]> 123 +0000\n')
+        for cmd in ('git -C sub show --format=%ae HEAD', 'git log --format=%ce'):
+            self.assertEqual(self.displayed(cmd, self.mail)[0], '[email]')
+        for cmd in ('command git log --format="%an <%ae>" | head -n 1', 'git log --pretty=format:%cN',
+                    'git show -s --format=%an HEAD'):
+            self.assertEqual(self.displayed(cmd, 'Test Name\r\n')[0], '[identity]\r\n')
+        for cmd in ('git var GIT_AUTHOR_IDENT', 'git var GIT_COMMITTER_IDENT'):
+            self.assertEqual(self.displayed(cmd, 'Test Name <' + self.mail + '> 123 +0000')[0],
+                             '[name] <[email]> 123 +0000')
+        for cmd in ('git config user.name', 'git config --global --get user.name', 'git config get author.name',
+                    'git config committer.name', 'git config user.name && git config user.email'):
+            self.assertEqual(self.displayed(cmd, 'Test Name\n')[0], '[redacted]\n')
+        listing = 'file:/Users/tester/.gitconfig\tuser.name=Test Name\nuser.email=' + self.mail + '\n'
+        self.assertEqual(self.displayed('git config --list --show-origin', listing)[0],
+                         'file:~/.gitconfig\tuser.name=[name]\nuser.email=[email]\n')
+        combined = 'user.name=Tester\n' + self.author
+        self.assertEqual(self.displayed('git config --list && git log -1', combined)[0],
+                         'user.name=[name]\n' + self.masked_author)
+        self.assertEqual(self.displayed('git config user.name && git log -1', 'Tester\n' + self.author)[0],
+                         '[redacted]')
         self.assertEqual(self.displayed('git config user.email', self.mail)[0], '[email]')
         self.assertEqual(self.displayed('git config --get http.extraHeader', 'Bearer example')[0], '[redacted]')
-        self.assertEqual(self.displayed('git shortlog -sne', '     9\t' + self.author)[0],
-                         '     9\tAuthor: Tester <[email]>')
+        self.assertEqual(self.displayed('env LANG=C git shortlog -sne', '     9\tTester <' + self.mail + '>')[0],
+                         '     9\t[name] <[email]>')
+        self.assertEqual(self.displayed('git shortlog -s', '     9\tTester')[0], '     9\t[name]')
         self.assertEqual(self.displayed('git log --format=%ae | sort -u', self.mail)[0], '[email]')
         self.assertIsNone(hook.result_output(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
 
     def test_preserve_commit_message_and_patch_including_secret_lookalikes(self):
         source = '    ' + self.author + '\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n+' + self.sample
         header = 'commit abcdef123\n' + self.author + '\n'
-        self.assertEqual(self.displayed('git log -p', header + source + header)[0],
-                         header.replace(self.mail, '[email]') + source + header.replace(self.mail, '[email]'))
+        masked = header.replace(self.author, self.masked_author)
+        self.assertEqual(self.displayed('git log -p', header + source + header)[0], masked + source + masked)
         self.assertIsNone(hook.result_output(self.event('git show HEAD', source), self.env))
         colored = header + '\033[1mdiff --git a/demo b/demo\033[m\n+' + self.sample
         self.assertEqual(self.displayed('git show --color=always HEAD', colored)[0],
-                         colored.replace(self.mail, '[email]', 1))
+                         colored.replace(self.author, self.masked_author, 1))
         self.assertIsNone(hook.result_output(self.event('git show a0b1c2d', self.sample), self.env))
-        for cmd in ('git log -p | grep Author', 'git log --patch | sort', 'git show HEAD | rg Author'):
+        self.assertEqual(self.displayed('git show --format=%an HEAD', 'Tester\n' + source[source.index('diff '):])[0],
+                         '[identity]\n' + source[source.index('diff '):])
+        for cmd in ('git log -p | grep Author', 'git log --patch | sort', 'git show HEAD | rg Author',
+                    'git show --format=%an HEAD | grep Author', 'git log -p --format=%an | tail -1'):
             self.assertIsNone(hook.result_output(self.event(cmd, '+' + self.sample), self.env))
 
     def test_actual_git_output_and_redirect_stay_byte_exact(self):
         with tempfile.TemporaryDirectory() as folder:
-            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', GIT_CONFIG_NOSYSTEM='1',
-                       GIT_AUTHOR_NAME='Tester', GIT_COMMITTER_NAME='Tester',
-                       GIT_AUTHOR_EMAIL=self.mail, GIT_COMMITTER_EMAIL=self.mail)
+            env = dict(PATH=os.environ['PATH'], HOME=folder, LC_ALL='C', GIT_CONFIG_NOSYSTEM='1')
 
             def run(*args):
                 return subprocess.run(args, cwd=folder, env=env, capture_output=True, check=True, timeout=10).stdout
 
             run('git', 'init', '-q', '--template=')
+            run('git', 'config', '--local', 'user.name', 'Tester')
+            run('git', 'config', '--local', 'user.email', self.mail)
+            config = Path(folder, '.git/config').read_bytes()
+            self.assertEqual(self.displayed('git config user.name', run('git', 'config', 'user.name').decode())[0],
+                             '[redacted]\n')
             source = (self.sample + 'print("original")\n').encode()
             project = Path(folder)
             (project / 'sample.py').write_bytes(source)
@@ -239,14 +267,43 @@ class BashResult(unittest.TestCase):
             self.assertIn(self.mail.encode(), raw)
             displayed = self.displayed(command, raw.decode())[0].encode()
             before, patch = raw.split(b'diff --git ', 1)
-            self.assertEqual(displayed, before.replace(self.mail.encode(), b'[email]') + b'diff --git ' + patch)
+            self.assertEqual(displayed, before.replace(self.author.encode(), self.masked_author.encode())
+                             + b'diff --git ' + patch)
+            identity = run('git', 'log', '-1', '--format=%an <%ae> %cn <%ce>', commit).decode()
+            self.assertEqual(identity, f'Tester <{self.mail}> Tester <{self.mail}>\n')
+            self.assertEqual(self.displayed('git log -1 --format="%an <%ae> %cn <%ce>" ' + commit, identity)[0],
+                             '[identity]\n')
+            self.assertEqual(Path(folder, '.git/config').read_bytes(), config)
             self.assertEqual((project / 'saved.patch').read_bytes(), raw)
             self.assertEqual((project / 'sample.py').read_bytes(), source)
             blob = run('git', 'show', commit + ':sample.py').decode()
             self.assertIsNone(hook.result_output(self.event('git show ' + commit + ':sample.py', blob), self.env))
+            blob_id = run('git', 'rev-parse', commit + ':sample.py').decode().strip()
+            for cmd in ('git show -s --format=%an ' + blob_id,
+                        'git show --format=%an ' + commit + ' | grep Author',
+                        'git log -p --format=%an ' + commit + ' | tail -2'):
+                raw = run('/bin/bash', '-c', cmd).decode()
+                self.assertTrue(raw)
+                self.assertIsNone(hook.result_output(self.event(cmd, raw), self.env))
+            blame = run('git', 'blame', commit, '--', 'sample.py').decode()
+            masked = self.displayed('git blame ' + commit + ' -- sample.py', blame)[0]
+            self.assertEqual(masked, blame.replace('(Tester ', '([name] '))
+            (project / 'sample.py').write_bytes(source + b'last line')
+            run('git', 'add', 'sample.py')
+            other = run('git', 'commit-tree', run('git', 'write-tree').decode().strip(),
+                        '-p', commit, '-m', 'second').decode().strip()
+            command = 'git log -p --format=%an ' + other
+            raw = run('/bin/bash', '-c', command).decode()
+            self.assertEqual(raw.splitlines().count('Tester'), 2)
+            self.assertEqual(self.displayed(command, raw)[0], raw.replace('Tester\n', '[identity]\n'))
 
     def test_blame_only_attribution_is_changed(self):
         code = 'print("' + self.mail + '", "' + self.project + '")'
+        line = '^ab124a3 (Test Name    2026-01-01 12:01:02 +0000  1) ' + code
+        self.assertEqual(self.displayed('git blame script.py', line)[0], line.replace('Test Name', '[name]'))
+        line = 'author Test Name\ncommitter Tester\n\tauthor Test Name'
+        self.assertEqual(self.displayed('git blame --porcelain script.py', line)[0],
+                         'author [name]\ncommitter [name]\n\tauthor Test Name')
         line = 'ab124a3 (<' + self.mail + '> 2026-01-01 1) ' + code
         self.assertEqual(self.displayed('git blame -e script.py', line)[0], line.replace(self.mail, '[email]', 1))
         line = 'author-mail <' + self.mail + '>\n\t' + code

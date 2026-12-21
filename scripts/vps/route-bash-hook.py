@@ -276,13 +276,23 @@ def producer(args):
                 return 'source'  # git show REV:path
             if not any(arg.startswith(('--format', '--pretty')) for arg in args):
                 return 'show'  # A bare object ID can also refer to a blob.
+            if any(re.fullmatch('[a-fA-F0-9]{4,64}', arg) for arg in args):
+                # Even with --format and -s, a blob's contents are emitted verbatim.
+                return 'source'
         if sub == 'blame':
             return 'blame'
         if sub == 'shortlog':
             return 'shortlog'
+        if sub == 'var' and args in (['-l'], ['--list']):
+            return 'config'
         if sub in ('log', 'show', 'reflog', 'var', 'whatchanged'):
-            return 'history'
+            # A custom format can place a name anywhere in the record.
+            if any(re.search(r'%[acg][nN]', arg) for arg in args if arg.startswith(('--format=', '--pretty='))):
+                return 'named-patch' if sub == 'show' else 'named-history'
+            return 'patch' if sub == 'show' else 'history'
         if sub == 'config':
+            if any(arg.lower() in ('user.name', 'author.name', 'committer.name') for arg in args):
+                return 'private'
             if any(re.search(r'(?i)\.(?:extraheader|password|token|secret|helper)$', arg) for arg in args):
                 return 'private'
             return 'config'
@@ -344,37 +354,68 @@ def output_kind(command):
         if not args:
             continue
         if piped and '<' not in args:
-            if args[0] in ('head', 'tail') and re.fullmatch(r'(?:-n ?\d+|-\d+)?', ' '.join(args[1:])):
+            if (args[0] in ('head', 'tail') and re.fullmatch(r'(?:-n ?\d+|-\d+)?', ' '.join(args[1:]))
+                    and not (args[0] == 'tail' and kinds.intersection(('show', 'patch', 'named-patch')))):
                 continue
             if args[0] == 'tee':
                 continue
             # Sorting/filtering a patch can discard hunk boundaries. Only filter
             # metadata that cannot include a patch or a blamed source line.
-            if not kinds.intersection(('show', 'blame', 'patch')):
+            if not kinds.intersection(('show', 'blame', 'patch', 'named-patch')):
                 if args == ['uniq'] or args in (['sort'], ['sort', '-u']):
                     continue
                 if (args[0] in ('grep', 'rg') and len(args) >= 2
                         and all(re.fullmatch('-[EiFiv]+', arg) for arg in args[1:-1])):
                     continue
         kind = producer(args)
-        if kind == 'history' and any(re.fullmatch('-[A-Za-z]*[pu][A-Za-z]*', arg)
-                                     or arg.startswith(('--patch', '--diff-merges', '-L')) for arg in args):
-            kind = 'patch'
+        if kind in ('history', 'named-history') and any(
+                re.fullmatch('-[A-Za-z]*[pu][A-Za-z]*', arg) or arg.startswith(('--patch', '--diff-merges', '-L'))
+                for arg in args):
+            kind = 'patch' if kind == 'history' else 'named-patch'
         if kind == 'source':
             return kind  # A compound command can include arbitrary source text.
         if kind:
             kinds.add(kind)
     if kinds == {'patch'}:
         return 'history'
+    if kinds == {'named-patch'}:
+        return 'named-history'
     if len(kinds) == 1:
         return kinds.pop()
-    if 'private' in kinds and kinds <= {'paths', 'private', 'network'}:
+    if 'private' in kinds and kinds <= {'paths', 'private', 'network', 'config', 'history', 'named-history'}:
         return 'private'
     if 'environment' in kinds and kinds <= {'paths', 'environment', 'private'}:
         return 'environment'
+    if kinds == {'config', 'paths'}:
+        return 'config'
     if kinds and kinds <= {'history', 'paths', 'config'}:
         return 'history'
     return 'source'
+
+
+def git_identity(line, kind):
+    """Only process metadata lines. Never search the source column of blame."""
+    if kind == 'blame':
+        if line.startswith(('author ', 'committer ')):
+            return re.sub(r'(?<= )[^\r\n]+', '[name]', line, count=1)
+        if line.startswith(('author-mail ', 'committer-mail ')):
+            return re.sub(r'<[^>]*>', '<[email]>', line, count=1)
+        if re.match(r'^\^?[a-f0-9]+ +\(<', line):
+            return re.sub(r'(?<=\()<[^>]*>', '<[email]>', line, count=1)
+        return re.sub(r'^(\^?[a-f0-9]+ +\().+?((?<! ) +\d{4}-\d\d-\d\d (?:\d\d:\d\d:\d\d [+-]\d{4} )? *\d+\))',
+                      r'\1[name]\2', line, count=1)
+    if kind == 'config' or line.startswith(('GIT_AUTHOR_IDENT=', 'GIT_COMMITTER_IDENT=')):
+        line = re.sub(r'^(GIT_(?:AUTHOR|COMMITTER)_IDENT=)[^<\r\n]+(?=<)', r'\1[name] ', line)
+    if kind == 'config' or (kind == 'history' and '.name' in line.lower()):
+        line = re.sub(r'(?i)(\b(?:user|author|committer)\.name[=\t ]+)[^\r\n]+', r'\1[name]', line)
+        if kind == 'config':
+            return line
+    # Standard, fuller, raw and git var identity headers.
+    if kind == 'shortlog':
+        return re.sub(r'^([ \t]*\d+\t|(?=\S))[^<\r\n]+?(?= <| \(\d+\):|[\r\n]*$)', r'\1[name]', line)
+    if line.startswith(('Author:', 'Commit:', 'Committer:', 'Tagger:', 'author ', 'committer ', 'tagger ')):
+        return re.sub(r'^(\w+:?[ \t]+)[^<\r\n]+(?=<)', r'\1[name] ', line)
+    return re.sub(r'^[^<\r\n]+(?= <[^<>]*> \d+ [+-]\d{4}[\r\n]*$)', '[name]', line)
 
 
 def display_text(text, environ, kind):
@@ -386,6 +427,15 @@ def display_text(text, environ, kind):
     if kind == 'network':
         # Interface dumps include IPv6, hardware addresses and device identifiers.
         return '[local network]' + text[len(text.rstrip('\r\n')):]
+    if kind == 'paths':
+        # pwd and rev-parse are frequent single-line results. Keep the
+        # general matcher for normalization, subdirectories and diagnostics.
+        value = text.rstrip('\r\n')
+        for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
+            if value == environ[key].rstrip('/'):
+                return '$' + key + text[len(value):]
+    if kind == 'history' and re.fullmatch(r'[\w.+-]+@[\w.-]+[\r\n]*', text):
+        return '[email]' + text[len(text.rstrip('\r\n')):]
     color = re.compile(r'\x1b\[[0-9;]*m')
     if kind == 'show':
         if not re.match(r'^(?:commit [a-f0-9]{7,64}\b|tag \S+)', color.sub('', text.partition('\n')[0])):
@@ -417,23 +467,40 @@ def display_text(text, environ, kind):
                             r'(?:file:///|/Users/|/Volumes/|/(?:private/)?var/folders/).+:\d+)')
     lines = []
     patch = False
+    hunk = 0
     for line in text.splitlines(keepends=True):
-        if kind == 'history':
+        if kind in ('history', 'named-history'):
             plain = color.sub('', line) if '\x1b' in line else line
-            if re.match(r'^commit [a-f0-9]{7,64}\b', plain):
-                patch = False
-            if plain.startswith(('diff --git ', 'diff --cc ', 'diff --combined ', '@@ ', '--- ')):
-                patch = True
-            if patch or plain.startswith(('    ', '\t')):
+            # Custom pretty formats can omit the "commit HASH" delimiter.
+            # Count both sides of a unified hunk before treating the next
+            # record as metadata, including when its name starts with + or -.
+            if hunk > 0:
+                if plain.startswith((' ', '-', '+')):
+                    hunk -= 2 if plain.startswith(' ') else 1
+                    patch = hunk > 0
                 lines.append(line)
                 continue
+            if re.match(r'^commit [a-f0-9]{7,64}\b', plain):
+                patch = False
+            if kind == 'named-history' and plain.startswith('@@ '):
+                header = re.match(r'^@@ -\d+(?:,(\d+))? \+\d+(?:,(\d+))? @@', plain)
+                if header:
+                    hunk = sum(int(n or 1) for n in header.groups())
+            if kind == 'named-history' and plain.startswith('\\ '):
+                lines.append(line)
+                continue
+            if plain.startswith(('diff --git ', 'diff --cc ', 'diff --combined ', '@@ ', '--- ')):
+                patch = True
+            if patch or (kind == 'history' and plain.startswith(('    ', '\t'))):
+                lines.append(line)
+                continue
+            if kind == 'named-history' and plain.strip():
+                lines.append('[identity]' + line[len(line.rstrip('\r\n')):])
+                continue
+            if plain.startswith(('Author:', 'Commit:', 'Committer:', 'Tagger:')):
+                line = plain
         if kind == 'blame':
-            # Only the attribution column, never a blamed source line.
-            if line.startswith(('author-mail ', 'committer-mail ')):
-                line = mail.sub('[email]', line)
-            elif re.match(r'^\^?[a-f0-9]+\s+[^(]*\(<', line):
-                line = mail.sub('[email]', line, count=1)
-            lines.append(line)
+            lines.append(git_identity(line, kind))
             continue
         if kind == 'environment':
             field = re.match(r'^(?:(?:export|declare -x) )?(\w+)=(.*)', line)
@@ -457,8 +524,10 @@ def display_text(text, environ, kind):
         if kind == 'paths':
             line = re.sub(r'^([bcdlps-][rwxStTs-]{9}[@+.]?\s+\d+\s+)\S+(\s+)\S+(?=\s+\d+)',
                           r'\1[owner]\2[group]', line)
-        if kind in ('history', 'shortlog', 'config') and '@' in line:
-            line = mail.sub('[email]', line)
+        if kind in ('history', 'shortlog', 'config'):
+            line = git_identity(line, kind)
+            if '@' in line:
+                line = mail.sub('[email]', line)
         lines.append(line)
     return ''.join(lines)
 

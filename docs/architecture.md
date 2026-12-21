@@ -56,7 +56,8 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示改用相对路径或 `"$MAC_PROJECT_DIR"`。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - 开发版的 `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`，通过原 SSH 命令传给守护程序。登录 Zsh 初始化后，守护程序只把核验过的 `HOME`、登录 `PATH` 和这四项交给 Bash，不增加日常 SSH 往返或子进程。Bash 自行设置工作目录等变量，`mac-run` 仍导出两个项目路径变量。Git 包装会按命令传入 Git 所需的参数与变量。会话外的手动调用和安装预检沿用登录环境。
-- CLI 自身的 git 调用（会话开头的 status/log、diff、worktree）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
+- 开发版只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。
+- CLI 自身的 git 调用（如 diff、worktree 和旧版的启动快照）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)
 - 命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
 - 命令首行或末行末尾的 `#vps`、单独 cd 不走 Mac 包装。单独 cd 用来保存原生 Bash 的 cwd；export 不跨调用保存。

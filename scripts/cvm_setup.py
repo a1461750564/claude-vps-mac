@@ -181,7 +181,8 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     plan = remote('plan')
     request['digest'] = plan['digest']
     print('VPS settings.json', '将按键合并并备份已有文件。' if plan['changed'] else '内容已符合。')
-    print('包括时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook，已有 Bash 注册会一并迁移。所选偏好',
+    print('项目会话关闭 Git 快照及内置提交和 PR 提示，保留实际提交身份。')
+    print('合并时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook。只迁移本项目的两条命令，改为直接执行 Python。所选偏好',
           json.dumps(choices, indent=2, ensure_ascii=False))
     if plan['bypass']:
         print('注意：合并后该账号默认启用 bypassPermissions，包括已有设置。')

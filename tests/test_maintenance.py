@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import runpy
 import shlex
 import shutil
 import subprocess
@@ -382,6 +383,17 @@ class Detach(Temporary):
         self.user['hooks']['PostToolUse'] = [dict(post, hooks=[personal])]
         self.assertEqual(files.read(self.settings), self.user)
 
+    def test_detach_recognizes_previous_shell_registrations(self):
+        settings = json.loads(json.dumps(self.combined))
+        settings['hooks']['PostToolUse'] = [json.loads(json.dumps(self.request['post']))]
+        for stage, flags in [('PreToolUse', ''), ('PostToolUse', '-I -S ')]:
+            entry = settings['hooks'][stage][0]['hooks'][-1]
+            entry['command'] += ' ' + flags + entry.pop('args')[-1]
+        self.settings.write_text(json.dumps(settings))
+        plan = server.detach(self.request)
+        server.detach(dict(self.request, dry_run=False, digest=plan['digest']))
+        self.assertEqual(files.read(self.settings), self.user)
+
     def test_two_host_upgrade_interruption_retry_rollback_and_uninstall(self):
         real_payload = cvm.payload
         version = 'old'
@@ -652,12 +664,16 @@ class Commands(Temporary):
             self.assertEqual(sentinel.stat().st_size, 0)
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000],
+                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3},
                     'privacy': {'separate': False, 'admin': False, 'bypass': True}}
 
         with mock.patch.object(cvm, 'query', side_effect=remote), mock.patch('os.kill', side_effect=ProcessLookupError):
             cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', pwd.getpwuid(os.getuid()).pw_name, ENV)
         self.assertFalse(visited[0].exists())
         self.assertIn('Mac 工具时区', self.output.getvalue())
+        self.assertIn('PreToolUse', self.output.getvalue())
+        self.assertIn('PostToolUse', self.output.getvalue())
+        self.assertIn('27.2 27.2 27.2', self.output.getvalue())
 
     @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACLs')
     def test_separate_login_access_rules_apply_only_to_temporary_project(self):
@@ -668,6 +684,7 @@ class Commands(Temporary):
             self.assertIn('inherited allow read', rules)
             (project / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 456, 'memory': [1000, 4000],
+                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3},
                     'privacy': {'separate': True, 'admin': False, 'bypass': False}}
 
         # Exercise actual chmod and inheritance on a throwaway directory with the current user only.
@@ -682,19 +699,23 @@ class Commands(Temporary):
         request = {'project': '/tmp/cvm-check-' + token, 'token': token, 'checksums': {},
                    'peer': 'a' * 64, 'cli': 'old', 'environment': ENV}
         mount = mock.Mock()
-        launcher = {'mount_project': mount, 'mounts': lambda: {},
-                    'project_args': lambda _: ['--append-system-prompt', 'relative paths']}
+        launcher = runpy.run_path(str(ROOT / 'scripts/vps/claude-mac.py'))
+        launcher.update(mount_project=mount, mounts=lambda: {})
+        (self.root / '.claude').mkdir()
+        shutil.copyfile(ROOT / 'examples/claude-settings.json', self.root / '.claude/settings.json')
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         with mock.patch.multiple(checks, HOME=self.root, verified=lambda *_: True), \
                 mock.patch.object(checks, 'invoke', side_effect=[
                     'c' * 64, 'a' * 64, 'new', 'a' * 64, 'old', 'Bash onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
-                mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {})), \
+                mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
             with mock.patch.dict(launcher, project_args=lambda _: ['--append-system-prompt', request['project']]):
                 with self.assertRaisesRegex(ValueError, '追加提示'):
                     checks.deep(request)
+            with mock.patch.dict(launcher, session_env=lambda *_: {}), self.assertRaisesRegex(ValueError, 'Git 快照'):
+                checks.deep(request)
             with self.assertRaisesRegex(ValueError, '回连身份已变化'):
                 checks.deep(request)
             mount.assert_not_called()
@@ -725,17 +746,19 @@ class Commands(Temporary):
                 with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, detail):
                     checks.check_tool_environment({}, expected)
 
-    @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_rejects_missing_redaction_or_modified_source(self):
         env = dict(MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/mount')
-        with mock.patch.object(checks, 'invoke', return_value=''), self.assertRaisesRegex(ValueError, '脱敏自检'):
-            checks.check_result_hook(env)
-        expected = dict(stdout='Author: Test <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
+        with self.assertRaisesRegex(ValueError, '脱敏自检'):
+            checks.check_result_hook(env, lambda _: '')
+        expected = dict(stdout='Author: [name] <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
                         stderr='Authorization: [redacted]', interrupted=False, isImage=False)
         reply = json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}})
-        with mock.patch.object(checks, 'invoke', return_value=reply), self.assertRaisesRegex(ValueError, '改写了源码'):
-            checks.check_result_hook(env)
+        with self.assertRaisesRegex(ValueError, '改写了源码'):
+            checks.check_result_hook(env, lambda _: reply)
+        with self.assertRaisesRegex(ValueError, 'Git 用户名'):
+            checks.check_result_hook(env, mock.Mock(side_effect=[reply, '', '']))
 
+    @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
         # Local transport replaces the SSH hop. Distinct directories make a VPS fallback fail.
         project, mount = self.root / 'project', self.root / 'mount'
@@ -780,13 +803,16 @@ class Commands(Temporary):
         with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.multiple(
                 checks, HOOK=str(ROOT / 'scripts/vps/route-bash-hook.py'), RUN=str(runner),
                 WRAPPERS=wrappers, invoke=invoke), mock.patch.object(checks, 'disconnect', return_value=42):
+            commands = {stage: ['/usr/bin/python3', '-I', '-S', checks.HOOK] for stage in ('PreToolUse', 'PostToolUse')}
             shared = False
             with self.assertRaisesRegex(ValueError, '未读到最新内容'):
-                checks.exercise(str(project), mount, 'p', token, simulated)
+                checks.exercise(str(project), mount, 'p', token, simulated, commands)
             for path in (project, mount):
                 (path / 'reply.txt').unlink()
             shared = True
-            pid, privacy = checks.exercise(str(project), mount, 'p', token, simulated)
+            pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 5, 'PostToolUse': 3})
+            self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertFalse(privacy['separate'])
             # Even valid Git/rg results from the mount must fail if a wrapper

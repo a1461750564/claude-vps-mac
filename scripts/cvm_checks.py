@@ -13,6 +13,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from zoneinfo import ZoneInfo
 
 HOME = Path('/home/claude')
@@ -216,7 +217,7 @@ def check_tool_environment(env, expected):
     return {'separate': actual['separate'], 'admin': actual['admin']}
 
 
-def check_result_hook(env):
+def check_result_hook(env, run_hook):
     """Exercise the installed hook with synthetic data, without a model request."""
     sample = 'Author: Test <author@example.invalid>\n' + env['MAC_PROJECT_DIR'] + '/source.txt\n'
     response = dict(stdout=sample, stderr='Authorization: Bearer example', interrupted=False, isImage=False)
@@ -224,19 +225,34 @@ def check_result_hook(env):
     def simulate(command):
         event = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_response=response,
                      tool_input={'command': shlex.join([RUN, command])})
-        return invoke(['/usr/bin/python3', '-I', '-S', HOOK], env=env, stdin=json.dumps(event))
+        return run_hook(event)
 
-    expected = dict(response, stdout='Author: Test <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
+    expected = dict(response, stdout='Author: [name] <[email]>\n$MAC_PROJECT_DIR/source.txt\n',
                     stderr='Authorization: [redacted]')
     output = simulate('git log -1')
     check(output and json.loads(output) == {'hookSpecificOutput': {
         'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}, 'Bash 返回脱敏自检失败。')
     check(not simulate('cat source.txt'), 'Bash 返回脱敏改写了源码样例。')
+    response.update(stdout='Test Person', stderr='')
+    output = simulate('git config --get user.name')
+    check(output and json.loads(output) == {'hookSpecificOutput': {
+        'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout='[redacted]')}},
+        'Git 用户名脱敏自检失败。')
 
 
-def exercise(project, session, peer, token, environment):
+def exercise(project, session, peer, token, environment, hook_commands):
     env = dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session), MAC_PROJECT_PEER=peer,
                USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
+    timings = {'PreToolUse': [], 'PostToolUse': []}
+
+    def run_hook(event):
+        stage = event.setdefault('hook_event_name', 'PreToolUse')
+        data = json.dumps(event)
+        start = time.monotonic()
+        output = invoke(hook_commands[stage], env=env, stdin=data)
+        timings[stage].append(round((time.monotonic() - start) * 1000, 1))
+        return output
+
     check(Path('source.txt').read_text() == token, 'SSHFS 读取结果不匹配。')
     reply = Path('reply.txt')
     original = '-' * len(token)
@@ -247,7 +263,7 @@ def exercise(project, session, peer, token, environment):
     for tool in ('Bash', 'Monitor'):
         for mode, decision in (('bypassPermissions', 'allow'), ('default', 'ask')):
             event = {'tool_name': tool, 'permission_mode': mode, 'tool_input': {'command': command}}
-            result = invoke(['/usr/bin/python3', HOOK], env=env, stdin=json.dumps(event))
+            result = run_hook(event)
             routed = json.loads(result)['hookSpecificOutput']
             argv = shlex.split(routed['updatedInput']['command'])
             check(routed.get('permissionDecision') == decision and argv == [RUN, command],
@@ -259,13 +275,12 @@ def exercise(project, session, peer, token, environment):
               + ' && printf %s ' + shlex.quote(token[::-1]) + ' > reply.txt')
     invoke([RUN, update], env=env)
     check(reply.read_text() == token[::-1], 'Mac 等长改写后，SSHFS 未读到最新内容。')
-    local = invoke(['/usr/bin/python3', HOOK], env=env,
-                   stdin=json.dumps({'tool_input': {'command': 'uname -s #vps'}}))
+    local = run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'uname -s #vps'}})
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
     privacy = check_tool_environment(env, environment)
-    check_result_hook(env)
+    check_result_hook(env, run_hook)
     check_project_tools(session, token, env)
-    return disconnect(project, env), privacy
+    return disconnect(project, env), privacy, timings
 
 
 def deep(request):
@@ -281,6 +296,15 @@ def deep(request):
     args = launcher['project_args']('Bash|Monitor')
     check('--append-system-prompt' in args and all(project not in arg and str(session) not in arg for arg in args),
           '启动器追加提示包含真实项目路径或挂载路径。')
+    env = launcher['session_env']({}, str(WRAPPERS), project, str(session))
+    check(env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS') == '1', '项目启动环境未关闭 Git 快照。')
+    settings = json.loads((HOME / '.claude/settings.json').read_bytes())
+    hook_commands = {}
+    for stage in ('PreToolUse', 'PostToolUse'):
+        [(_, item)] = launcher['hook_entries'](settings, stage, Path(HOOK))
+        post = stage == 'PostToolUse'
+        check(launcher['command_matches'](item, Path(HOOK), post), 'Hook 命令与模板不匹配。')
+        hook_commands[stage] = launcher['hook_argv'](Path(HOOK), 'args' in item, post)
     peer = invoke([BRIDGE, 'check', project])
     check(re.fullmatch('[0-9a-f]{64}', peer) and peer == request['peer'],
           'Mac 回连身份已变化，请重新体检。')
@@ -289,7 +313,7 @@ def deep(request):
     try:
         launcher['mount_project'](project, session, peer)
         sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=peer))
-        pid, privacy = exercise(project, session, peer, token, request['environment'])
+        pid, privacy, timings = exercise(project, session, peer, token, request['environment'], hook_commands)
     finally:
         os.chdir(HOME)
         cleanup(launcher, control, session, source)
@@ -300,7 +324,7 @@ def deep(request):
     permissions = settings.get('permissions', {})
     check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
     privacy['bypass'] = permissions.get('defaultMode') == 'bypassPermissions'
-    return {'pid': pid, 'memory': sample, 'privacy': privacy}
+    return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings}
 
 
 def cleanup(launcher, control, session, source):

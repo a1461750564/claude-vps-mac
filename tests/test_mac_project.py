@@ -208,6 +208,10 @@ class Guard(unittest.TestCase):
             blocked = invoke(mac_project.CHECK, 'peer')
             self.assertNotEqual(blocked.returncode, 0)
             self.assertIn('禁用', blocked.stderr)
+        settings.write_text('{"env":{"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS":"0"}}')
+        self.assertIn('Git 快照', invoke(mac_project.CHECK, 'peer').stderr)
+        settings.write_text('{"includeGitInstructions":true}')
+        self.assertEqual(invoke(mac_project.CHECK, 'peer').stdout, 'peer\n')
 
     def wait_gone(self, pid):
         deadline = time.monotonic() + 6

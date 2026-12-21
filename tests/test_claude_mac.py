@@ -63,6 +63,7 @@ class StateDirectory(unittest.TestCase):
                     self.assertEqual(env['MAC_PROJECT_MOUNT'], str(expected))
                     self.assertEqual(env['MAC_PROJECT_DIR'], project)
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
+                    self.assertEqual(env['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'], '1')
                     args = execute.call_args[0][1]
                     self.assertEqual(args[-1], '-c')
                     self.assertIn('--append-system-prompt', args)
@@ -163,6 +164,22 @@ class Routing(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Monitor 路由脚本自检失败'):
                 claude_mac.check_routing(str(cli))
 
+    def test_previous_shell_and_direct_hooks_cannot_both_run(self):
+        settings = json.loads(self.template)
+        for stage, extra in [('PreToolUse', ''), ('PostToolUse', '-I -S ')]:
+            entry = settings['hooks'][stage][0]['hooks'][0]
+            entry['command'] += ' ' + extra + entry.pop('args')[-1]
+        self.settings.write_text(json.dumps(settings))
+        cli = self.home / 'test-cli'
+        cli.write_text('#!/bin/sh\necho "2.1.353 (Claude Code)"\n')
+        cli.chmod(0o700)
+        with mock.patch.dict(os.environ, HOME=str(self.home)):
+            self.assertEqual(claude_mac.check_routing(str(cli), diagnostic=True), 'Bash|Monitor')
+        settings['hooks']['PreToolUse'].extend(json.loads(self.template)['hooks']['PreToolUse'])
+        self.settings.write_text(json.dumps(settings))
+        with self.assertRaisesRegex(RuntimeError, '唯一'):
+            claude_mac.check_routing(str(cli))
+
     def test_legacy_unconditional_approval_cannot_pass_preflight(self):
         self.hook.write_text(self.hook.read_text().replace("else 'ask'", "else 'allow'"))
         with mock.patch.dict(os.environ, HOME=str(self.home)), self.assertRaisesRegex(RuntimeError, '自检失败'):
@@ -170,7 +187,7 @@ class Routing(unittest.TestCase):
 
     def test_missing_script_and_unsafe_hook_configurations_stop_before_launch(self):
         for changes in ({'onFailure': 'continue'}, {'onFailure': None}, {'async': True}, {'if': 'Bash(ls)'},
-                        {'command': 'echo ignored'}):
+                        {'command': 'echo ignored'}, {'args': ['-c', 'print(0)']}, {'args': []}):
             data = json.loads(self.template)
             data['hooks']['PreToolUse'][0]['hooks'][0].update(changes)
             self.settings.write_text(json.dumps(data))
@@ -189,6 +206,8 @@ class Routing(unittest.TestCase):
 
     def test_overrides_cannot_turn_off_routing(self):
         self.settings.write_text('{"disableAllHooks":true}')
+        with self.assertRaisesRegex(RuntimeError, 'Git 快照'):
+            claude_mac.check_overrides(['--settings', '{"env":{"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS":"0"}}'])
         for args in (['--safe-mode'], ['--bare'], ['--settings', str(self.settings)],
                      ['--settings={"disableAllHooks":true}'], ['--setting-sources', 'project,local']):
             with self.subTest(args=args), self.assertRaises(RuntimeError):
@@ -314,6 +333,9 @@ class SessionEnv(unittest.TestCase):
         self.assertEqual(env['PATH'], self.wrappers + ':/home/claude/.local/bin:/usr/bin')
         self.assertEqual(env['HOME'], '/home/claude')
         self.assertEqual(env['USE_BUILTIN_RIPGREP'], '0')
+        self.assertEqual(env['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'], '1')
+        self.assertNotIn('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', self.base)
+        self.assertFalse(any(k.startswith('GIT_') for k in env))
 
     def test_other_sessions_drop_both_even_when_inherited(self):
         inherited = dict(self.base, CVM_SESSION_ID='123', MAC_PROJECT_DIR='/x', MAC_PROJECT_MOUNT='/y', USE_BUILTIN_RIPGREP='0',
@@ -323,6 +345,7 @@ class SessionEnv(unittest.TestCase):
         self.assertNotIn('CVM_SESSION_ID', env)
         self.assertNotIn('MAC_PROJECT_MOUNT', env)
         self.assertNotIn('USE_BUILTIN_RIPGREP', env)
+        self.assertNotIn('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', env)
         self.assertEqual(env['PATH'], self.base['PATH'])
 
 

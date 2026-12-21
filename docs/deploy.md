@@ -15,7 +15,7 @@
 
 每套部署配对一台 Mac 和一台 VPS。用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
-**开发版新增，v1.0.0 不含这些改动。** 启动器不再把项目和挂载路径写入追加提示。Mac 项目命令从登录环境仅继承 `HOME` 和 `PATH`，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，用开发账号核对 Git、rg、构建与测试依赖。开发版向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
+**开发版新增，v1.0.0 不含这些改动。** 启动器不再把项目和挂载路径写入追加提示。Mac 项目命令从登录环境仅继承 `HOME` 和 `PATH`，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，用开发账号核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
 
 从 v0.4.0 起要求官方 Claude Code 2.1.295 或更新版本，以支持 Bash Hook 的 [`onFailure` 故障阻断](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)。Claude Code 2.1.314 起，旧的 `Bash` 匹配方式无法改写 Monitor 命令，须迁移本项目的 Hook。已有部署先按[升级步骤](operations.md#升级部署)检查回连登记、Hook 和旧挂载，避免新旧脚本混用。
 
@@ -80,7 +80,7 @@ Mac 启动器仍装在当前用户下，只有 VPS 回连使用开发账号。�
    ```
 
 4. **验证 VPS 到 Mac 的回连。** 按 [回连配置](setup-vps.md#4-vps-到-mac-的-ssh) 建立专用密钥、固定 Mac 主机密钥，核对 `mac-connection.json` 与 `ssh -G mac-project` 的用户名和地址。在 VPS 以 `claude` 用户运行 `mac-project check`，应返回 `Darwin`、预期的 Mac 用户和主目录。管理 VPS 的认证与这个回连密钥相互独立。
-5. **合并 CLI 配置。** 按 [CLI 设置](setup-vps.md#5-cli-设置与全局规则) 单独注册 `Bash|Monitor` 路由 Hook，确保 `PreToolUse` 命令上有 `"onFailure": "block"`。开发版还需按同版模板合并 `PostToolUse`，再用 VPS 普通用户运行 `~/.local/bin/claude-mac --check-routing`。保留第 1 步固定的时区和语言。可按需合并 `examples/claude-preferences.json` 的模型、压缩窗口、缓存和隐私偏好，也可 [启用中文状态栏](setup-vps.md#7-可选中文状态栏)。已有的用户配置按键保留。
+5. **合并 CLI 配置。** 按 [CLI 设置](setup-vps.md#5-cli-设置与全局规则) 单独注册 `Bash|Monitor` 路由 Hook，确保 `PreToolUse` 命令上有 `"onFailure": "block"`。开发版还需合并仅匹配 `Bash` 的 `PostToolUse`。按同版模板把两条命令改为 `command` 和 `args` 直接执行，替换旧项，保留个人 Hook。再用 VPS 普通用户运行 `~/.local/bin/claude-mac --check-routing`。保留第 1 步固定的时区和语言。可按需合并 `examples/claude-preferences.json` 的模型、压缩窗口、缓存和隐私偏好，也可 [启用中文状态栏](setup-vps.md#7-可选中文状态栏)。已有的用户配置按键保留。
 6. **在临时项目完成验收。** 按 [首次验收](operations.md#首次验收) 核对实际终端入口、Mac 回连读写和 `cvm doctor`。先用 `claude-ssh` 验证挂载、实际运行环境和真实工具调用；配置 Mosh 后，再用 `claude` 复验。`doctor` 会复查 VPS 时钟同步、系统时区和语言与 Claude 用户配置的一致性，实际出口和会话内的环境仍须人工验证。
 
 分步流程中的 `cvm install` 管理桥接脚本、启动器、链接和安装记录。官方 CLI 的安装与登录、SSH 授权、连接放行和用户设置由上面的步骤完成。已有部署先核对现状，保留原文件；替换时按安装清单与备份逐项回退。
@@ -94,7 +94,7 @@ scripts/cvm status
 scripts/cvm doctor --deep
 ```
 
-深检要求两端的安装清单完整、版本一致，文件内容、链接目标、属主和权限符合仓库要求，且没有未完成的操作。先核对日常登录、双向 SSH 和 `Bash|Monitor` 路由注册。深检会在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。开发版额外模拟两次 Bash 返回，检查元数据脱敏和源码保真。完成后再运行 `scripts/cvm status`，查看本次深检的 UTC 时间。
+深检要求两端的安装清单完整、版本一致，文件内容、链接目标、属主和权限符合仓库要求，且没有未完成的操作。先核对日常登录、双向 SSH 和 `Bash|Monitor` 路由注册。深检会在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。开发版还会检查 Git 快照开关，模拟三次 Bash 返回，核对用户名、提交头、路径脱敏和源码保真。两类 Hook 各自打印毫秒数，只反映模拟调用。另用全新的临时会话[检查实际注入内容](operations.md#自动注入的上下文)。完成后再运行 `scripts/cvm status`，查看本次深检的 UTC 时间。
 
 更换回连账号、重装桥接、更新 CLI 或调整系统时区与语言后要重新深检。若 CLI 在检查中自动更新，等版本稳定后重跑。最后按[更新后复检](operations.md#cli-更新后复检)验证真实 Claude 工具和 SSH、Mosh 会话。多开终端前用 [`scripts/cvm sessions`](operations.md#多会话与容量) 查看使用中的项目和内存。
 

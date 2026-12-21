@@ -92,10 +92,11 @@ claude-mosh     # 临时尝试 Mosh
 
 以下改动尚未包含在 v1.0.0。
 
-- 启动器不再把 Mac 项目绝对路径和 VPS 挂载路径写进追加提示。开发版还会对成功返回的部分 Bash 结果做[展示脱敏](docs/operations.md#bash-返回脱敏)。例如，模型看到的 `pwd` 可用 `$MAC_PROJECT_DIR` 表示，`git log` 里的作者邮箱显示为 `[email]`。
+- Mac 项目会话关闭 Claude 自动附带的 [Git 快照](docs/operations.md#自动注入的上下文)，避免启动时带入 Git 用户名、分支和近期提交。Claude 内置的提交和 PR 工作流提示也随之关闭。仍可按需查 Git 状态，提交继续使用原来的身份。
+- 追加提示不含项目和挂载绝对路径。部分 Bash 成功结果会做[展示脱敏](docs/operations.md#bash-返回脱敏)。例如 `pwd` 显示 `$MAC_PROJECT_DIR`，`git config user.name` 显示 `[redacted]`，常见提交头显示 `Author: [name] <[email]>`。Claude 账号邮箱、项目规则和既有会话另行核对。
 - 文件、管道和重定向内容保持原样。读源码、搜索命中、补丁正文以及失败回显仍可能含有个人信息。每次 Bash 成功返回时多运行一次 VPS 本地 Python，不增加 SSH 往返。
 - 路由回 Mac 的命令只从登录环境保留经核验的 `HOME` 和工具搜索路径 `PATH`，时区和语言取自 VPS 的 Claude 用户设置。普通终端、桌面应用和系统设置保持原样。依赖个人环境变量的工具需在开发账号下单独验收。
-- `scripts/cvm doctor --deep` [检查追加提示、环境变量、账号权限和返回样例](docs/operations.md#隐私隔离检查)。共用日常账号或默认自动批准时会提示风险。深检通过不代表所有个人文件都已隔离。
+- `scripts/cvm doctor --deep` [检查快照开关、追加提示、环境变量、账号权限和返回样例](docs/operations.md#隐私隔离检查)，分别显示两类 Hook 的模拟耗时。共用日常账号或默认自动批准时会提示风险。深检通过不代表所有个人文件都已隔离。
 
 [架构与路由细节](docs/architecture.md) · [组件安装位置](docs/architecture.md#组件) · [多会话使用](docs/operations.md#多会话与容量)
 
@@ -113,7 +114,7 @@ claude-mosh     # 临时尝试 Mosh
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**从旧版升级前**，先退出会话并备份设置。`upgrade` 和 `install` 只更新桥接文件。还要用 `setup` 或[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)注册 `Bash|Monitor` 的 `PreToolUse` 路由，设置 `onFailure` 为 `block`。使用开发版时，还要按同版模板注册 `Bash` 的 `PostToolUse`。详见[升级、回退与中断恢复](docs/operations.md#维护命令)。
+**从旧版升级前**，先退出会话并备份设置。`upgrade` 和 `install` 只更新桥接文件。还要用 `setup` 或[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)注册 `Bash|Monitor` 的 `PreToolUse` 路由，设置 `onFailure` 为 `block`。开发版还需注册 `Bash` 的 `PostToolUse`，并按同版模板将两个 Hook 迁移为直接运行 Python，省去中间 shell。详见[升级、回退与中断恢复](docs/operations.md#维护命令)。
 
 ## 实测效果
 

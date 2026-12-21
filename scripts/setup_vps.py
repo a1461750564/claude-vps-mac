@@ -176,30 +176,46 @@ def verify_peer(source, proposed, project):
     return existing is None
 
 
+def project_hook(item):
+    return any('route-bash-to-mac.py' in str(item.get(k, '')) for k in ('command', 'args'))
+
+
+def legacy_hook(template, *, post=False):
+    old = dict(template)
+    path = old.pop('args')[-1]
+    old['command'] += (' -I -S ' if post else ' ') + path
+    return old
+
+
 def result_hook(hooks, template, *, detach=False):
     """Only own the exact Bash result hook. Never change a personal hook's scope."""
     groups = hooks.get('PostToolUse', [])
     require(isinstance(groups, list), 'PostToolUse 应为数组。')
     found = None
+    expected = template['hooks'][0]
     for group in groups:
         require(isinstance(group, dict) and isinstance(group.get('hooks'), list), 'PostToolUse 格式错误。')
         for item in group['hooks']:
             require(isinstance(item, dict), 'PostToolUse Hook 格式错误。')
-            if 'route-bash-to-mac.py' not in str(item.get('command', '')):
+            if not project_hook(item):
                 continue
-            require(found is None and group.get('matcher') == template['matcher'] and item == template['hooks'][0],
+            require(found is None and group.get('matcher') == template['matcher']
+                    and item in (expected, legacy_hook(expected, post=True)),
                     'Bash 返回脱敏 Hook 重复或配置冲突，请核对 PostToolUse。')
-            found = group
+            found = group, item
     if found is None:
         if not detach:
             hooks.setdefault('PostToolUse', []).append(copy.deepcopy(template))
         return False
+    entry, item = found
     if detach:
-        found['hooks'].remove(template['hooks'][0])
-        if not found['hooks']:
-            groups.remove(found)
+        entry['hooks'].remove(item)
+        if not entry['hooks']:
+            groups.remove(entry)
         if not groups:
             del hooks['PostToolUse']
+    else:
+        item.update(copy.deepcopy(expected))
     return True
 
 
@@ -209,6 +225,8 @@ def merged_settings(current, env, choices, group, post):
     require(not (result.get('disableAllHooks') or result.get('allowManagedHooksOnly')), '用户设置限制了 Hook。')
     values = result.setdefault('env', {})
     require(isinstance(values, dict), 'env 格式错误。')
+    require(values.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') == '1',
+            'env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS 与项目会话设置冲突，未修改。')
     require(isinstance(result.get('permissions', {}), dict), 'permissions 格式错误。')
     for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
         require(str(values.get(name, '')).lower() not in ('1', 'true', 'on', 'yes'), name + ' 会禁用 Hook。')
@@ -226,18 +244,21 @@ def merged_settings(current, env, choices, group, post):
     result_hook(hooks, post)
     groups = hooks.setdefault('PreToolUse', [])
     require(isinstance(groups, list), 'PreToolUse 应为数组。')
-    command = group['hooks'][0]['command']
+    expected = group['hooks'][0]
     found = None
     for index, entry in enumerate(groups):
         require(isinstance(entry, dict) and isinstance(entry.get('hooks'), list), 'PreToolUse 格式错误。')
         for hook in entry['hooks']:
             require(isinstance(hook, dict), 'PreToolUse Hook 格式错误。')
-            if 'route-bash-to-mac.py' not in str(hook.get('command', '')):
+            if not project_hook(hook):
                 continue
-            require(found is None and hook.get('command') == command and entry.get('matcher') in ('Bash', 'Bash|Monitor')
+            command = {k: hook[k] for k in ('command', 'args') if k in hook}
+            require(found is None and entry.get('matcher') in ('Bash', 'Bash|Monitor')
+                    and command in ({'command': expected['command'], 'args': expected['args']},
+                                    {'command': legacy_hook(expected)['command']})
                     and hook.get('type') == 'command'
                     and not hook.get('async') and not hook.get('asyncRewake') and 'if' not in hook
-                    and 'args' not in hook and hook.setdefault('onFailure', 'block') == 'block'
+                    and 'shell' not in hook and hook.setdefault('onFailure', 'block') == 'block'
                     and type(hook.get('timeout', 10)) in (int, float) and 0 < hook.get('timeout', 10) < float('inf'),
                     '已有 Bash 路由 Hook 重复或配置冲突，请按 docs/setup-vps.md 第 5 节核对。')
             found = index, entry, hook
@@ -245,6 +266,7 @@ def merged_settings(current, env, choices, group, post):
         groups.append(group)
     else:
         index, entry, hook = found
+        hook.update(command=expected['command'], args=list(expected['args']))
         if entry['matcher'] == 'Bash':
             if len(entry['hooks']) == 1:
                 entry['matcher'] = group['matcher']
@@ -323,9 +345,10 @@ def detach(request):
         require(isinstance(group, dict) and isinstance(group.get('hooks'), list), '请先核对 PreToolUse。')
         for hook in list(group['hooks']):
             require(isinstance(hook, dict), '请先核对 PreToolUse。')
-            if 'route-bash-to-mac.py' not in str(hook.get('command', '')):
+            if not project_hook(hook):
                 continue
-            require(group.get('matcher') in ('Bash', 'Bash|Monitor') and hook == template and 'Bash Hook' not in remove,
+            require(group.get('matcher') in ('Bash', 'Bash|Monitor')
+                    and hook in (template, legacy_hook(template)) and 'Bash Hook' not in remove,
                     '存在改动过或重复的路由 Hook，请手动核对后再卸载。')
             group['hooks'].remove(hook)
             if not group['hooks']:

@@ -168,7 +168,7 @@ install -o claude -g claude -m 700 scripts/vps/mac-git.py /home/claude/.local/li
 install -o claude -g claude -m 700 scripts/vps/mac-rg.py /home/claude/.local/libexec/claude-mac/rg
 ```
 
-claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 最前，CLI 自身的 git 调用随之在 Mac 执行。缺少该文件时 CLI 回到 VPS git，经挂载执行，新会话首条回复前会多等 git status 的时间。
+claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 最前，CLI 自身的 git 调用随之在 Mac 执行。缺少该文件时 CLI 回到 VPS git，经挂载执行，查询大型仓库会变慢。开发版另行关闭启动时的 Git 快照，仍保留内部 Git 路由。
 
 同一目录的 rg 包装负责 Glob/Grep，启动器仅在 Mac 项目会话设置 `USE_BUILTIN_RIPGREP=0`。Mac 的登录环境需已有 rg，VPS 的 `/usr/bin/rg` 负责本机配置、插件等目录的搜索；保留两端正常配置和真实权限。
 
@@ -234,9 +234,20 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 `Bash|Monitor` PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**开发版的返回脱敏**　安装同版 `route-bash-to-mac.py` 后，再按模板合并 `hooks.PostToolUse` 中单独匹配 `Bash` 的组。使用 `/usr/bin/python3 -I -S /home/claude/.claude/hooks/route-bash-to-mac.py`，超时 10 秒，保持同步、无条件执行。仅路由的 `PreToolUse` 配 `onFailure`。向导会同时处理两项注册，发现本项目的重复或冲突项会停下。使用 v1.0.0 的旧脚本时不要注册这个新事件。[覆盖范围与限制](operations.md#bash-返回脱敏)
+**开发版的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
-**旧版升级** 时先备份设置。用 `scripts/cvm setup` 可以迁移旧注册。手工操作时，找到执行 `route-bash-to-mac.py` 的那一项，单独放进 `"matcher": "Bash|Monitor"` 的组内，保留原命令和超时，在命令对象中补 `"onFailure": "block"`。删除原组中这条重复注册。原组还有其他 Hook 时保留它们的 `Bash` 匹配范围。路由命令须同步、无条件执行。
+```json
+{
+  "command": "/usr/bin/python3",
+  "args": ["-I", "-S", "/home/claude/.claude/hooks/route-bash-to-mac.py"]
+}
+```
+
+**开发版的 Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
+
+无需写入全局设置或修改 Git 身份。用户、项目、受管设置或 `--settings` 的 `env` 若显式把该变量设为其他值，项目入口会提示冲突并停止。核对报错指向的配置来源，保留其他个人设置。
+
+**旧版升级**　先退出会话并备份设置。开发版 `scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
 
 Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。这个版本及更高版本遇到旧注册会在启动前停止。更早版本仍能使用原 Bash 入口，并提示迁移。深度体检要求新注册。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
 

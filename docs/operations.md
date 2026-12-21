@@ -57,8 +57,9 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 | 检查 | 如何看结果 |
 | --- | --- |
-| 启动参数 | 检查启动器生成的追加提示。出现测试项目或挂载绝对路径时失败。不检查用户自行追加的内容或旧的会话历史。 |
-| Bash 返回 | 通过已安装脚本模拟两次 `PostToolUse`。`git log` 样例应替换项目根、虚构作者邮箱和认证头，`cat` 的同一份样例必须原样保留。失败时不记录通过。 |
+| 启动参数与环境 | 追加提示包含测试项目或挂载绝对路径，或项目启动环境未设置关闭 Git 快照时失败。不会读取账号邮箱或历史会话。 |
+| Bash 返回 | 通过已安装脚本模拟三次 `PostToolUse`。`git log` 样例应替换项目根、虚构姓名、邮箱和认证头，`cat` 的同一份样例必须原样保留，`git config --get user.name` 应返回 `[redacted]`。失败时不记录通过。 |
+| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。五次 `PreToolUse`、三次 `PostToolUse` 各打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 在 Mac 的 Bash 内核对导出变量，除 `HOME`、`PATH`、四项时区语言、Bash 自身和桥接路径变量外，有额外导出项就失败。不返回私人变量的名称和值。 |
 | 账号与文件权限 | 在临时项目旁创建仅发起账号可读写的空文件。独立账号必须无法打开它，检查异常不记录通过。共用日常账号或独立账号属于管理员组会显示 `WARN`。仍要在实际项目盘用临时文件复验。 |
 | 自动批准 | VPS 用户配置默认使用 `bypassPermissions` 时显示 `WARN`，不会更改设置。实际会话模式另行核对。 |
@@ -67,6 +68,18 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 需要隔离个人文件时，先按[独立开发账号](setup-mac.md#独立开发账号)完成授权。登录 Zsh 仍会初始化工具路径。不要让登录脚本输出敏感内容。工具仍能读取账号可访问的文件。深检不扫描私人文件，不验证外部网络出口或模型实际收到的内容。
 
+### 自动注入的上下文
+
+启动时，Claude Code 可在第一次 Bash 调用前把 Git 用户名、分支、工作区状态和近期提交放入 `gitStatus`。返回 Hook 在这一步尚未运行。开发版由项目启动器设置 [`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`](https://code.claude.com/docs/en/env-vars)，同时关掉 Git 快照和内置的提交、PR 工作流提示。需要时仍能运行 `git status`、提交或创建 PR。Git 包装器继续使用原来的账号、作者和提交者，不写入替代身份。
+
+| 来源 | 仍需注意的内容 |
+| --- | --- |
+| 项目启动器 | 追加提示保留 Mac、SSHFS、macOS、Bash 版本和 `#vps` 路由规则，方便选择正确命令。不含真实项目与挂载路径。 |
+| 官方 CLI | 仍可能提供 Linux 环境、VPS 工作目录和日期。账号邮箱 `userEmail` 与 Git 姓名、邮箱来源不同，关闭 Git 快照不处理账号信息。[官方更新日志](https://code.claude.com/docs/en/changelog) |
+| 用户或项目配置 | 检查 `CLAUDE.md`、自动记忆、技能、其他 Hook、MCP 和插件提供的说明或附加内容。只保留工作必要的信息。项目不能替第三方组件过滤这些输入。 |
+
+**部署后验收**　使用只有虚构作者、邮箱和提交的临时仓库，新建会话，避免恢复旧记录。只在 VPS 内核对新会话记录中可见的 `session_context`，检查 `gitStatus` 里是否仍有测试身份或提交，单独核对 `userEmail` 和工作目录的来源。不要外传完整记录。缺少对应字段时标为未验证。已有会话不会回写，日志也不能证明完整的网络请求内容。
+
 ### Bash 返回脱敏
 
 仅开发版提供。Mac 项目会话中，VPS 上的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 收到 Bash 成功返回的文本后，按命令类型处理模型看到的结果。它不改执行的命令、磁盘、管道、重定向、Git 身份或历史。每次触发多启动一个 VPS 本地 Python 进程，不新增网络请求。
@@ -74,7 +87,8 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 常见命令 | 模型看到的结果 |
 | --- | --- |
 | `pwd`、`realpath`、`git rev-parse --show-toplevel` | 项目根显示为 `$MAC_PROJECT_DIR`，挂载根显示为 `$MAC_PROJECT_MOUNT`。保留相对路径和行号，常见用户主目录前缀显示为 `~`。后续操作优先用相对路径。 |
-| `git log`、`git show` 提交头、`git blame -e`、`git config user.email` | 常见作者和提交者邮箱显示为 `[email]`。保留作者名称、提交号和补丁正文。`git log -p` 经 `grep` 等筛选可能丢失补丁边界，此时保留原文。 |
+| `git config user.name`、`git config user.email` | 直接查询姓名显示 `[redacted]`，常见邮箱显示 `[email]`。配置列表的姓名值显示 `[name]`。 |
+| `git log`、`git show` 提交头、`git var`、`git shortlog`、`git blame` | 常见姓名和邮箱显示为 `[name]`、`[email]`，保留标准提交号、补丁和 blame 源码列。指定 `%an`、`%cn` 等姓名格式时，整行元数据可能显示为 `[identity]`。带补丁的结果经筛选可能丢失边界，`git show --format=…` 后的对象哈希也可能指向文件内容。这些情况优先保留原文。 |
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
 | Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
 
@@ -82,7 +96,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 返回 Hook 可能被中断、超时或被其他设置影响。[官方说明](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)指出，遥测等可在它运行前取得原文，替换结构不匹配时模型也可能拿到原文。[失败事件](https://code.claude.com/docs/en/hooks#posttoolusefailure-decision-control)不能依此替换错误。历史会话和外部日志不会被清理。
 
-真实验收只用临时项目和虚构身份。先按[首次验收](#首次验收)确认路由，再分别让 Claude 调用 Bash 执行 `pwd`、`git log -1` 和 `cat sample.txt`，要求它复述结果。前两项应隐藏根路径和测试邮箱，最后一项应保留文件中同样的测试邮箱。用 Mac 终端核对文件及 Git 记录未变。
+真实验收只用临时项目和虚构身份。先按[首次验收](#首次验收)确认路由，再分别让 Claude 调用 Bash 执行 `pwd`、`git config user.name`、`git log -1` 和 `cat sample.txt`，要求它复述结果。前三项应分别隐藏根路径、姓名和提交头中的身份，最后一项保留文件中的同样字符。用 Mac 终端核对文件、Git 姓名、提交作者和提交者未变。
 
 ### CLI 更新后复检
 
@@ -195,7 +209,7 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
 3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
-4. 新会话首条回复前等待很久时，先核对 `command -v git #vps`：CLI 要等 git status 返回才发第一个请求。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
+4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。开发版已关闭快照，若会话记录显示 Hook 慢，先对照深检的独立耗时，再排查并发负载、其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
 ## 故障处理
@@ -240,7 +254,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
-**升级到含返回脱敏的开发版**　退出会话并备份用户设置。用同一版本的 `setup` 合并，或先更新脚本，再按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)追加 `Bash` 的 `PostToolUse`，核对 `--check-routing` 和 `doctor --deep`。`upgrade` 和 `install` 不修改用户设置。回退到旧脚本前先单独撤销这项返回注册，保留路由及个人 Hook。
+**升级到含返回脱敏的开发版**　退出会话并备份用户设置。用同一版本的 `setup` 合并，或先更新脚本，再按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)补齐 `Bash` 的 `PostToolUse`，把本项目两条注册迁移为直接执行 Python，再核对 `--check-routing` 和 `doctor --deep`。`upgrade` 和 `install` 不修改用户设置。回退前按目标版本恢复原命令，若目标不支持返回 Hook 则移除该项，保留个人 Hook。
 
 **升级到 v1.0.0**　先退出会话，备份并核对设置。`scripts/cvm setup` 可在确认后迁移本项目的路由注册。若只用 `upgrade` 或 `install`，还需按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)将路由单独放入 `Bash|Monitor` 组，保留同组其他 Bash Hook 的原范围。CLI 2.1.314 及以上遇到旧注册时会阻止启动。核对 `claude-mac --check-routing` 后再做深检。旧版本启动器可能只认 `Bash`，回退时按目标版本恢复对应注册。
 

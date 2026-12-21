@@ -25,6 +25,8 @@ def check_settings(settings, source):
     env = settings.get('env', {})
     if not isinstance(env, dict):
         raise RuntimeError('%s 的 env 必须为 JSON 对象。' % source)
+    if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
+        raise RuntimeError('%s 的 env 与项目会话关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % source)
     for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
         if str(env.get(name, '')).lower() in ('1', 'true', 'yes', 'on'):
             raise RuntimeError('%s 的 %s 会禁用路由 Hook。' % (source, name))
@@ -56,14 +58,21 @@ def check_overrides(args):
             check_settings(json.loads(value), '--settings')
 
 
-def check_hook_script(script, timeout):
+def hook_argv(script, direct, post=False):
+    """Use only the two known launch forms, never execute arbitrary settings text."""
+    if direct:
+        return ['/usr/bin/python3', '-I', '-S', str(script)]
+    return ['/bin/sh', '-c', ('/usr/bin/python3 -I -S ' if post else '/usr/bin/python3 ') + shlex.quote(str(script))]
+
+
+def check_hook_script(script, timeout, direct=True):
     """Run the hook without executing its rewritten command. Reject silent success."""
     if type(timeout) not in (int, float) or not 0 < timeout < float('inf'):
         raise RuntimeError('Bash 路由 Hook 的 timeout 必须为正数。')
     for tool in ('Bash', 'Monitor'):
         event = {'tool_name': tool, 'permission_mode': 'default', 'tool_input': {'command': 'uname -s'}}
         probe = subprocess.run(
-            ['/usr/bin/python3', str(script)], input=json.dumps(event),
+            hook_argv(script, direct), input=json.dumps(event),
             env=dict(os.environ, MAC_PROJECT_DIR='/doctor/project', MAC_PROJECT_MOUNT='/doctor/mount'),
             capture_output=True, text=True, timeout=min(timeout, 10),
         )
@@ -79,14 +88,27 @@ def check_hook_script(script, timeout):
         raise RuntimeError('%s 路由脚本自检失败，请核对脚本版本和输出。' % tool)
 
 
+def hook_entries(settings, event, script):
+    return [(group.get('matcher'), item) for group in settings.get('hooks', {}).get(event, [])
+            for item in group['hooks']
+            if script.name in str(item.get('command', '')) or script.name in str(item.get('args', ''))]
+
+
+def command_matches(item, script, post=False):
+    argv = hook_argv(script, True)
+    if 'args' in item:
+        return item.get('command') == argv[0] and item['args'] == argv[1:]
+    # The original template stored a literal command, without shell quoting.
+    return item.get('command') == ' '.join(argv if post else [argv[0], argv[-1]])
+
+
 def result_hook_ready(settings, script):
     try:
-        entries = [(group.get('matcher'), item) for group in settings.get('hooks', {}).get('PostToolUse', [])
-                   for item in group['hooks'] if script.name in str(item.get('command', ''))]
-    except (AttributeError, TypeError, KeyError):
+        [(matcher, item)] = hook_entries(settings, 'PostToolUse', script)
+    except (AttributeError, TypeError, KeyError, ValueError):
         return False
-    return entries == [('Bash', {'type': 'command', 'command': '/usr/bin/python3 -I -S ' + str(script),
-                                'timeout': 10})]
+    return (matcher == 'Bash' and command_matches(item, script, post=True)
+            and {k: v for k, v in item.items() if k not in ('command', 'args')} == {'type': 'command', 'timeout': 10})
 
 
 def check_routing(cli, *, diagnostic=False):
@@ -102,25 +124,25 @@ def check_routing(cli, *, diagnostic=False):
         if diagnostic:
             raise RuntimeError(detail)
         print('WARN  ' + detail, file=sys.stderr)
-    command = '/usr/bin/python3 ' + str(script)
     try:
-        entries = [(group.get('matcher'), item) for group in settings.get('hooks', {}).get('PreToolUse', [])
-                   for item in group['hooks'] if script.name in str(item.get('command', ''))]
+        entries = hook_entries(settings, 'PreToolUse', script)
     except (AttributeError, TypeError, KeyError) as error:
         raise RuntimeError('PreToolUse 配置格式错误') from error
     if len(entries) != 1 or entries[0][0] not in ('Bash', 'Bash|Monitor'):
         raise RuntimeError('请按 examples/claude-settings.json 注册唯一的 Bash|Monitor 路由 Hook。')
     matcher, hook = entries[0]
-    if (hook.get('command') != command or hook.get('type') != 'command'
+    if (not command_matches(hook, script) or hook.get('type') != 'command'
             or hook.get('onFailure') != 'block' or hook.get('async') or hook.get('asyncRewake')
-            or 'if' in hook or 'args' in hook):
+            or 'if' in hook or 'shell' in hook):
         raise RuntimeError('Bash 路由 Hook 必须同步、无条件，并设置 onFailure 为 block。')
-    check_settings({'env': dict(os.environ)}, '启动环境')
+    # session_env overrides the inherited Git flag before exec. Settings
+    # files, unlike the parent shell, can reintroduce a conflicting value.
+    check_settings({'env': dict(os.environ, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS='1')}, '启动环境')
     managed = Path('/etc/claude-code')
     for path in [managed / 'managed-settings.json', *(managed / 'managed-settings.d').glob('*.json')]:
         if path.is_file():
             check_settings(json.loads(path.read_text()), path)
-    check_hook_script(script, hook.get('timeout', 10))
+    check_hook_script(script, hook.get('timeout', 10), 'args' in hook)
     version = subprocess.run([cli, '--version'], stdin=subprocess.DEVNULL, text=True,
                              capture_output=True, timeout=10)
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', version.stdout.strip())
@@ -296,6 +318,9 @@ def session_env(environ, wrappers, project=None, mount=None):
         env['MAC_PROJECT_DIR'] = project
         env['MAC_PROJECT_MOUNT'] = mount
         env['USE_BUILTIN_RIPGREP'] = '0'
+        # Suppress the CLI's automatic gitStatus context, including Git user.
+        # Never change Git's own config, author or committer environment.
+        env['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'] = '1'
         # Native git and Glob/Grep calls resolve the Mac wrappers through PATH.
         path.insert(0, wrappers)
     env['PATH'] = ':'.join(path)

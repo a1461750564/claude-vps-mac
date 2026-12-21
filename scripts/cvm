@@ -477,7 +477,13 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
         print('OK    追加提示未带项目和挂载路径，Mac 工具环境符合白名单')
-        print('OK    Bash 返回脱敏与源码保真（模拟 PostToolUse 事件）')
+        print('OK    项目启动环境已设置关闭 Git 快照，Git 用户名、邮箱脱敏与源码保真样例通过')
+        for stage, count in (('PreToolUse', 5), ('PostToolUse', 3)):
+            samples = result['hook_ms'][stage]
+            if (not isinstance(samples, list) or len(samples) != count
+                    or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):
+                raise ValueError(stage + ' 模拟耗时无效。')
+            print('INFO  VPS 独立模拟 %s，含进程启动，不含 CLI 调度或工具执行，耗时 ms' % stage, *samples)
         print('OK    SSHFS 挂载期间两个 SSH 命令通道同时可用')
         show_memory(result['memory'])
         pid = result['pid']
