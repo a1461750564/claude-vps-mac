@@ -120,7 +120,7 @@ chmod 600 ~/.claude/settings.json
 
 还需核对项目、项目本地、受管设置和 `--settings` 是否覆盖了这四个环境变量；存在冲突时按真实生效来源修正，不能只验证用户文件。出口变化后，应同时重新核对系统设置和 CLI 的这四个值，再新开会话验收。
 
-开发版的 `mac-project exec` 在 Claude 项目会话里每次从上述用户文件读取这四项，忽略 SSH 传入及项目设置里的同名值。不要在项目中再定义一套环境。字段缺失、格式不符或 Mac 不支持对应的时区或语言时，相关命令会停止。运行 `scripts/cvm doctor --deep` 核对实际回连结果，详见[运行环境验收](operations.md#运行环境验收)。
+`mac-project exec` 在 Claude 项目会话里每次从上述用户文件读取这四项，忽略 SSH 传入及项目设置里的同名值。不要在项目中再定义一套环境。字段缺失、格式不符或 Mac 不支持对应的时区或语言时，相关命令会停止。运行 `scripts/cvm doctor --deep` 核对实际回连结果，详见[运行环境验收](operations.md#运行环境验收)。
 
 ### 安装和登录
 
@@ -168,7 +168,7 @@ install -o claude -g claude -m 700 scripts/vps/mac-git.py /home/claude/.local/li
 install -o claude -g claude -m 700 scripts/vps/mac-rg.py /home/claude/.local/libexec/claude-mac/rg
 ```
 
-claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 最前，CLI 自身的 git 调用随之在 Mac 执行。缺少该文件时 CLI 回到 VPS git，经挂载执行，查询大型仓库会变慢。开发版另行关闭启动时的 Git 快照，仍保留内部 Git 路由。
+claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 最前，CLI 自身的 git 调用随之在 Mac 执行。缺少该文件时 CLI 回到 VPS git，经挂载执行，查询大型仓库会变慢。项目启动器关闭自动 Git 快照，仍保留内部 Git 路由。
 
 同一目录的 rg 包装负责 Glob/Grep，启动器仅在 Mac 项目会话设置 `USE_BUILTIN_RIPGREP=0`。Mac 的登录环境需已有 rg，VPS 的 `/usr/bin/rg` 负责本机配置、插件等目录的搜索；保留两端正常配置和真实权限。
 
@@ -228,13 +228,13 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
 
-在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。开发版在 Claude 项目会话内对这条命令只返回 `system: Darwin`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
+在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。在 Claude 项目会话内，这条命令只返回 `system: Darwin`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
 
 ## 5. CLI 设置与全局规则
 
-将 [`examples/claude-settings.json`](../examples/claude-settings.json) 的 `Bash|Monitor` PreToolUse Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+将 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的 `PreToolUse` 和 `PostToolUse` 两项 Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**开发版的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
+**v1.1.0 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
 ```json
 {
@@ -243,13 +243,13 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 }
 ```
 
-**开发版的提交时间**　返回 Hook 与 Mac 命令共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。Hook 在需要处理时间时读取 VPS 用户的 `~/.claude/settings.json`，按每次提交的时刻确定 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
+**提交时间**　返回 Hook 与 Mac 命令共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。Hook 在需要处理时间时读取 VPS 用户的 `~/.claude/settings.json`，按每次提交的时刻确定 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
 
-**开发版的 Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
+**Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
 
 无需写入全局设置或修改 Git 身份。用户、项目、受管设置或 `--settings` 的 `env` 若显式把该变量设为其他值，项目入口会提示冲突并停止。核对报错指向的配置来源，保留其他个人设置。
 
-**旧版升级**　先退出会话并备份设置。开发版 `scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
+**旧版升级**　先退出会话并备份设置。v1.1.0 的 `scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
 
 Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。这个版本及更高版本遇到旧注册会在启动前停止。更早版本仍能使用原 Bash 入口，并提示迁移。深度体检要求新注册。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
 
@@ -259,7 +259,7 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 ~/.local/bin/claude-mac --check-routing
 ```
 
-输出应同时包含 `Bash|Monitor` 和 `onFailure=block`，开发版还应有 `Bash PostToolUse 已注册`。开发版普通项目启动时未确认返回 Hook 会显示警告，`--check-routing` 和 `doctor` 会报错。自检会模拟 Bash 和 Monitor 分别向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。该保护只针对调用前的路由，无法保证返回脱敏。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
+输出应同时包含 `Bash|Monitor`、`onFailure=block` 和 `Bash PostToolUse 已注册`。普通项目启动时未确认返回 Hook 会显示警告，`--check-routing` 和 `doctor` 会报错。自检会模拟 Bash 和 Monitor 分别向 Hook 输入 `uname -s`，只检查改写结果，不执行改写出的命令。根据[官方故障处理说明](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)，已加载的 Hook 无法启动、异常退出或超时时，CLI 会阻止工具调用。该保护只针对调用前的路由，无法保证返回脱敏。若 Hook 被禁用或未加载，该字段不能提供保护。项目入口不支持 [`--bare`、`--safe-mode`、排除 `user` 的 `--setting-sources`](https://code.claude.com/docs/en/cli-reference) 或禁用 Hook 的设置。检查项目和受管策略，按[首次验收](operations.md#首次验收)验证真实 Bash 运行位置。
 
 **普通确认**　路由 Hook 按 Claude Code 传来的 `permission_mode` 决定是否请求确认。普通模式下改写命令后返回 `ask`，检查提示里的 `mac-run` 和实际参数再决定是否执行。缺少模式或模式未知也请求确认。在无人应答的非交互调用中，命令可能被拒绝。`#vps` 等无需改写的调用仍由 CLI 处理。参见[官方 PreToolUse 决策说明](https://code.claude.com/docs/en/hooks#pretooluse-decision-control)。
 

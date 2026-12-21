@@ -12,6 +12,8 @@
 
 > **权限与隐私**　建议让 VPS 回连[独立的 Mac 标准账号](docs/setup-mac.md#独立开发账号)，只授权需要的项目。日常账号继续使用原来的终端和启动器。共用账号时，Bash 也能访问该账号可读的其他文件。文件内容和命令输出可能进入会话记录及模型上下文。
 
+**[v1.1.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.1.0)**　Claude 调用 Mac 工具时，时区和语言默认跟随 VPS，日常终端保持原样。常见 Bash 返回会隐藏本机身份，中文状态栏改为紧凑双行。[查看更新](CHANGELOG.md#110--2026-12-21) · [从旧版升级](docs/operations.md#升级部署)
+
 ## 快速开始
 
 已有部署请先看[升级步骤](docs/operations.md#升级部署)。第一次安装按下面三步进行。每套部署连接一台 Mac 和一台 VPS。
@@ -29,10 +31,10 @@
 
 ### 2. 在 Mac 下载并预览
 
-在 Mac 终端用 Git 获取[稳定版 v1.0.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.0.0)。安装器需要 Git 版本记录，请保留 `.git` 目录。
+在 Mac 终端用 Git 获取[稳定版 v1.1.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.1.0)。安装器需要 Git 版本记录，请保留 `.git` 目录。
 
 ```bash
-git clone --branch v1.0.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.1.0 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -88,16 +90,19 @@ claude-mosh     # 临时尝试 Mosh
 | 登录、模型请求、会话记录 | VPS 上的官方 Claude Code |
 | 项目 Hook、MCP、插件 | 取决于各自配置，需单独核对 |
 
-### 开发版的隐私与环境检查
+### Claude 在项目会话里能看到什么
 
-以下改动尚未包含在 v1.0.0。
+回到 Mac 的命令及其子进程默认使用 VPS 的时区和语言。桥接只从 Mac 登录环境保留 `HOME` 和 `PATH`。Mac 系统设置、普通终端和桌面应用保持原样。依赖其他个人环境变量的构建工具需要单独验证。
 
-- Mac 项目会话关闭 Claude 自动附带的 [Git 快照](docs/operations.md#自动注入的上下文)，避免启动时带入 Git 用户名、分支和近期提交。Claude 内置的提交和 PR 工作流提示也随之关闭。仍可按需查 Git 状态，提交继续使用原来的身份。
-- 追加提示不含项目和挂载绝对路径。部分 Bash 成功结果会做[展示脱敏](docs/operations.md#bash-返回脱敏)。例如 `pwd` 显示 `$MAC_PROJECT_DIR`，`git config user.name` 显示 `[redacted]`，常见提交头显示 `Author: [name] <[email]>`。Claude 账号邮箱、项目规则和既有会话另行核对。
-- `git log`、`git show` 的常见提交时间和 `git blame` 默认时间按 VPS 的 `TZ` 显示，按提交当日换算夏令时。只改 Claude 看到的 Bash 返回，保留提交对象和原始时区。见[示例与范围](docs/operations.md#bash-返回脱敏)。
-- 文件、管道和重定向内容保持原样。读源码、搜索命中、补丁正文以及失败回显仍可能含有个人信息。每次 Bash 成功返回时多运行一次 VPS 本地 Python，不增加 SSH 往返。
-- 路由回 Mac 的命令只从登录环境保留经核验的 `HOME` 和工具搜索路径 `PATH`，时区和语言取自 VPS 的 Claude 用户设置。普通终端、桌面应用和系统设置保持原样。依赖个人环境变量的工具需在开发账号下单独验收。
-- `scripts/cvm doctor --deep` [检查快照开关、追加提示、环境变量、账号权限和返回样例](docs/operations.md#隐私隔离检查)，验证冬夏两次提交的时间换算，分列[单独与并发 Hook 耗时](docs/operations.md#hook-耗时排查)。共用日常账号或默认自动批准时会提示风险。深检通过不代表所有个人文件都已隔离。
+| 场景 | Claude 看到的内容 |
+| --- | --- |
+| 打开项目 | 启动器不在追加提示中写入绝对路径，并关闭[自动 Git 快照](docs/operations.md#自动注入的上下文)。内置提交和 PR 提示也随之关闭，仍可按需运行 Git |
+| 用 Bash 查询路径和身份 | `pwd` 在项目根目录显示 `$MAC_PROJECT_DIR`。用户名和主机名显示 `[redacted]`，常见 Git 提交头显示 `Author: [name] <[email]>` |
+| 用 Bash 查看 Git 历史 | `git log`、`git show` 的常见日期头和 `git blame` 默认时间按 VPS 时区显示，按提交时刻处理夏令时。原始提交、作者身份和时间戳保持不变 |
+
+[返回脱敏](docs/operations.md#bash-返回脱敏)只处理能识别的 Bash 成功结果。文件、管道和重定向保留原文。源码、补丁、搜索命中和失败回显仍可能包含个人信息，直接查询 macOS 系统偏好也能看到本机地区。账号邮箱、项目规则及已有会话需要另行核对。
+
+`scripts/cvm doctor --deep` 会[检查工具环境与隐私设置](docs/operations.md#隐私隔离检查)，包括 1 月和 7 月的 UTC 偏移、Git 时间换算和源码对照。共用日常 Mac 账号或默认自动批准时会提示风险。
 
 [架构与路由细节](docs/architecture.md) · [组件安装位置](docs/architecture.md#组件) · [多会话使用](docs/operations.md#多会话与容量)
 
@@ -115,7 +120,7 @@ claude-mosh     # 临时尝试 Mosh
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**从旧版升级前**，先退出会话并备份设置。`upgrade` 和 `install` 只更新桥接文件。还要用 `setup` 或[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)注册 `Bash|Monitor` 的 `PreToolUse` 路由，设置 `onFailure` 为 `block`。开发版还需注册 `Bash` 的 `PostToolUse`，并按同版模板将两个 Hook 迁移为直接运行 Python，省去中间 shell。详见[升级、回退与中断恢复](docs/operations.md#维护命令)。
+**从 v1.0.0 升到 v1.1.0**　退出项目会话并备份 VPS 用户设置。在 v1.1.0 仓库中先用 `scripts/cvm setup --dry-run` 预览，再用 `scripts/cvm setup` 合并两项 Hook。独立回连账号沿用原来的 `--mac-user` 参数。也可按[手动迁移步骤](docs/setup-vps.md#5-cli-设置与全局规则)操作。单独执行 `upgrade` 或 `install` 只更新桥接文件，缺少 `PostToolUse` 时不会启用返回脱敏。最后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。[完整升级步骤](docs/operations.md#升级部署) · [回退与中断恢复](docs/operations.md#维护命令)
 
 ## 实测效果
 

@@ -45,7 +45,7 @@
 
 深检在 Mac 系统临时目录创建独立 Git 项目。VPS 以 `claude` 用户核对回连登记并挂载，读取随机内容，写入测试文件。Mac 通过 `mac-run` 核对文件并等长改写，VPS 立即重新打开，必须读到新内容。发起者也会从 Mac 读回复核。还会模拟 Bash 和 Monitor 两种 Hook 事件，核对普通与自动批准模式、Darwin 与 `#vps` 的 Linux 输出，并查并发回连和断连清理。
 
-开发版深检还通过 `mac-run` 读取 Mac 命令子进程的四个环境变量、实际语言和字符集。它比较两端在当年 1 月和 7 月相同 UTC 时刻的时区偏移，兼顾夏令时和全年固定偏移的地区。不匹配时不记录深检通过。先核对 VPS 用户设置，再查 [Mac 时区库和语言支持](setup-mac.md#1-私网与远程登录)。
+深检还通过 `mac-run` 读取 Mac 命令子进程的四个环境变量、实际语言和字符集。它比较两端在当年 1 月和 7 月相同 UTC 时刻的时区偏移，兼顾夏令时和全年固定偏移的地区。不匹配时不记录深检通过。先核对 VPS 用户设置，再查 [Mac 时区库和语言支持](setup-mac.md#1-私网与远程登录)。
 
 Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PATH 上的项目包装。仅在这些检查中禁止包装回退到 VPS。遇到 `GIT_CONFIG_GLOBAL` 等指向 VPS 文件的变量或 `RIPGREP_CONFIG_PATH` 导致搜索留在 VPS 时，先检查环境来源。日常命令仍按参数和环境选择执行位置。
 
@@ -53,7 +53,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 ### 隐私隔离检查
 
-开发版的 `scripts/cvm doctor --deep` 使用同一次临时项目验收，不向模型发消息。按下表区分命令运行成功与账号隔离情况。
+`scripts/cvm doctor --deep` 使用同一次临时项目验收，不向模型发消息。按下表区分命令运行成功与账号隔离情况。
 
 | 检查 | 如何看结果 |
 | --- | --- |
@@ -70,7 +70,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 ### 自动注入的上下文
 
-启动时，Claude Code 可在第一次 Bash 调用前把 Git 用户名、分支、工作区状态和近期提交放入 `gitStatus`。返回 Hook 在这一步尚未运行。开发版由项目启动器设置 [`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`](https://code.claude.com/docs/en/env-vars)，同时关掉 Git 快照和内置的提交、PR 工作流提示。需要时仍能运行 `git status`、提交或创建 PR。Git 包装器继续使用原来的账号、作者和提交者，不写入替代身份。
+启动时，Claude Code 可在第一次 Bash 调用前把 Git 用户名、分支、工作区状态和近期提交放入 `gitStatus`。返回 Hook 在这一步尚未运行。从 v1.1.0 起，项目启动器设置 [`CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`](https://code.claude.com/docs/en/env-vars)，同时关掉 Git 快照和内置的提交、PR 工作流提示。需要时仍能运行 `git status`、提交或创建 PR。Git 包装器继续使用原来的账号、作者和提交者，不写入替代身份。
 
 | 来源 | 仍需注意的内容 |
 | --- | --- |
@@ -82,7 +82,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 ### Bash 返回脱敏
 
-仅开发版提供。Mac 项目会话中，VPS 上的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 收到 Bash 成功返回的文本后，按命令类型处理模型看到的结果。它不改执行的命令、磁盘、管道、重定向、Git 身份或历史。每次触发多启动一个 VPS 本地 Python 进程，不新增网络请求。
+从 v1.1.0 起，Mac 项目会话中，VPS 上的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 收到 Bash 成功返回的文本后，按命令类型处理模型看到的结果。它不改执行的命令、磁盘、管道、重定向、Git 身份或历史。每次触发多启动一个 VPS 本地 Python 进程，不新增网络请求。
 
 | 常见命令 | 模型看到的结果 |
 | --- | --- |
@@ -180,7 +180,7 @@ id -un; uname -s; date '+%F %T %Z %z'; locale; locale charmap #vps
 
 `#vps` 必须保留，否则默认测到的是 Mac。两次都应返回 `claude`、`Linux`、符合出口地区的时间与偏移，以及预期的语言和 `UTF-8` 字符集。例如洛杉矶示例应使用 `en_US.UTF-8`，时间偏移随夏令时变化。Mosh 可能因未安装或端口占满回退 SSH；只有实际进入 Mosh 并确认 `mosh-server` 监听对应 Tailscale 地址时，才记录为 Mosh 验收通过。
 
-**开发版的 Mac 回连验收**　在同一会话的 Bash 工具里另执行以下命令，这次不加 `#vps`。
+**Mac 回连验收**　在同一会话的 Bash 工具里另执行以下命令，这次不加 `#vps`。
 
 ```bash
 uname -s; date '+%Z %z'; printf '%s\n' "$TZ" "$LANG" "$LC_ALL" "$LANGUAGE"; locale charmap
@@ -227,7 +227,7 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
 3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
-4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。开发版已关闭快照，若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
+4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。v1.1.0 已关闭快照，若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
 ## 故障处理
@@ -272,13 +272,32 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
-**升级到含返回脱敏的开发版**　退出会话并备份用户设置。用同一版本的 `setup` 合并，或先更新脚本，再按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)补齐 `Bash` 的 `PostToolUse`，把本项目两条注册迁移为直接执行 Python，再核对 `--check-routing` 和 `doctor --deep`。`upgrade` 和 `install` 不修改用户设置。回退前按目标版本恢复原命令，若目标不支持返回 Hook 则移除该项，保留个人 Hook。
+### 从 v1.0.0 升到 v1.1.0
+
+1. 在 Mac 上运行 `scripts/cvm sessions`，退出相关会话和后台任务。备份 VPS 普通用户的 `~/.claude/settings.json`，保留现有连接配置与两端安装记录。
+2. 准备一份干净的 [v1.1.0 仓库](deploy.md#安装与验收)，在这个目录逐条运行以下命令，先核对预览再确认写入。沿用原回连账号。原来使用独立账号的，两条 `setup` 命令都加上 `--mac-user` 和原账号短名。
+
+   ```bash
+   scripts/cvm setup --dry-run
+   scripts/cvm setup
+   scripts/cvm doctor --deep
+   scripts/cvm status
+   ```
+
+3. 向导将本项目的 `PreToolUse` 路由迁移为直接运行 Python，并为 `Bash` 注册 `PostToolUse`。若选择分步安装，先更新脚本，再按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)合并两条注册。`upgrade` 和 `install` 都不改用户设置。
+4. 核对 `status` 显示两端版本一致且有本次深检通过记录。在新的临时项目中按[运行环境验收](#运行环境验收)检查时区、语言和项目依赖，再按[返回脱敏](#bash-返回脱敏)核对 Git 显示。若回退到 v1.0.0，先恢复旧版的路由命令，移除本项目的返回 Hook，保留其他个人 Hook。
+
+### 更早版本的升级记录
 
 **升级到 v1.0.0**　先退出会话，备份并核对设置。`scripts/cvm setup` 可在确认后迁移本项目的路由注册。若只用 `upgrade` 或 `install`，还需按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)将路由单独放入 `Bash|Monitor` 组，保留同组其他 Bash Hook 的原范围。CLI 2.1.314 及以上遇到旧注册时会阻止启动。核对 `claude-mac --check-routing` 后再做深检。旧版本启动器可能只认 `Bash`，回退时按目标版本恢复对应注册。
 
 **升级到 v0.7.0** 时先退出旧会话，成套升级启动器、VPS 脚本和 Hook。普通模式开始请求确认改写的命令，已有自动批准设置会保留。旧版 `launcher.json` 仍兼容。先按[日常 SSH 入口](setup-mac.md#日常-ssh-入口)验证独立登录，再给原 JSON 增加 `"session_ssh_alias": "CLAUDE-SESSION"`，其余键保留。用 `doctor --deep`、`claude-ssh --version` 和 `sessions` 复验。回退旧版启动器会重新走管理别名，旧 Hook 也会直接放行改写的命令，回退前核对权限影响。
 
 **仅适用于从 v0.3.x 或旧版 main 升到 v0.4.0 的历史步骤**　先确认 VPS 普通用户的官方 CLI 至少为 2.1.295，保留原登记、SSH 别名和会话路径。退出会话后，沿用 v0.4.0 模板的 `Bash` 匹配范围，在原路由 Hook 补 `"onFailure": "block"`，核对 [Mac 登记](setup-vps.md#4-vps-到-mac-的-ssh)。升级到 v1.0.0 请看上面的升级步骤。单独执行 `cvm install` 不会代改设置。更新后先运行 `~/.local/bin/claude-mac --check-routing` 和 `mac-project check`，再从 Mac 体检。首次启动会更换旧版空闲挂载的来源标识，原会话目录不变。回退到旧代码前也要普通卸载新格式的挂载。
+
+### 只更新桥接文件
+
+如果已按目标版本注册 Hook，或者计划另行手动迁移，可以使用下列方式。它们保留 VPS 用户设置。
 
 **只更新 Mac** 时，先核对旧 VPS 支持现有的 `--mac-project` 入口和同一套 SSH 登录方式。先运行 `scripts/cvm install mac --dry-run`，确认预览只涉及预期入口后再运行 `scripts/cvm install mac`。在已有项目目录用 `claude-ssh --version` 检查连接。此操作保留 VPS 上的脚本与 Hook，Monitor 路由等服务端能力要等 VPS 升级后才能使用。两端版本不一致期间 `status` 会提示异常，无法通过完整深检。
 
@@ -293,7 +312,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 完整撤除桥接部署
 
-使用 `scripts/cvm uninstall` 时，先做下方第 1、2 步。它检查本项目挂载是否已解除，再代做第 3、4 步中能明确归属的部分。仅撤销与模板一致的 `Bash` 或 `Bash|Monitor` 路由 Hook、开发版的 `Bash` 返回 Hook 和中文状态栏，修改前备份用户设置。其他 Hook、个人偏好和全局规则保留。卸载时先撤销设置，再按 VPS、Mac 顺序处理桥接文件。清单中记录了接管前文件或链接的，核对原备份后恢复。旧版清单没有原始信息时，只备份并移出与安装记录一致的桥接文件，按第 4 步核实并恢复旧原生入口。
+使用 `scripts/cvm uninstall` 时，先做下方第 1、2 步。它检查本项目挂载是否已解除，再代做第 3、4 步中能明确归属的部分。仅撤销与模板一致的 `Bash` 或 `Bash|Monitor` 路由 Hook、`Bash` 返回 Hook 和中文状态栏，修改前备份用户设置。其他 Hook、个人偏好和全局规则保留。卸载时先撤销设置，再按 VPS、Mac 顺序处理桥接文件。清单中记录了接管前文件或链接的，核对原备份后恢复。旧版清单没有原始信息时，只备份并移出与安装记录一致的桥接文件，按第 4 步核实并恢复旧原生入口。
 
 **卸载命令不会撤销双向 SSH 权限。** 需要彻底断开时，还要按第 5、6 步撤销专用授权和连接配置。使用独立日常入口时，另行核对并关闭该入口的私网和公网复用连接，仅从 VPS 普通账号的 `authorized_keys` 移除本项目的日常公钥。不要先删除管理 SSH 或启动器配置，否则无法继续用向导检查远端。
 

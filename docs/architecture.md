@@ -44,19 +44,19 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
-开发版只在追加提示中解释相对路径和工具路由，不再写入 Mac 项目路径或 VPS 挂载点。CLI 进程环境仍保留两项路径供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。已有会话历史不会重写。
+启动器在追加提示中解释相对路径和工具路由，不再写入 Mac 项目路径或 VPS 挂载点。CLI 进程环境仍保留两项路径供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。已有会话历史不会重写。
 
 状态目录默认是 `~/claude-vps-mac`。启动器解析符号链接后，以实际路径确定挂载点；已有部署可将这个名称链接到原状态目录，保留会话身份。不要直接搬移正在使用的挂载目录，升级步骤见[操作手册](operations.md#已有部署的状态目录)。
 
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
-- 开发版在 VPS 上用同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
+- VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示改用相对路径或 `"$MAC_PROJECT_DIR"`。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
-- 开发版的 `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`，通过原 SSH 命令传给守护程序。登录 Zsh 初始化后，守护程序只把核验过的 `HOME`、登录 `PATH` 和这四项交给 Bash，不增加日常 SSH 往返或子进程。Bash 自行设置工作目录等变量，`mac-run` 仍导出两个项目路径变量。Git 包装会按命令传入 Git 所需的参数与变量。会话外的手动调用和安装预检沿用登录环境。
-- 开发版只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。
+- `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`，通过原 SSH 命令传给守护程序。登录 Zsh 初始化后，守护程序只把核验过的 `HOME`、登录 `PATH` 和这四项交给 Bash，不增加日常 SSH 往返或子进程。Bash 自行设置工作目录等变量，`mac-run` 仍导出两个项目路径变量。Git 包装会按命令传入 Git 所需的参数与变量。会话外的手动调用和安装预检沿用登录环境。
+- 启动器只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。
 - CLI 自身的 git 调用（如 diff、worktree 和旧版的启动快照）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)
 - 命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
@@ -76,7 +76,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 | [Mac 启动器](../scripts/mac/claude) | Mac 的 `~/.local/bin/claude` | 传入项目路径，选择对话通道。`claude-ssh` 和 `claude-mosh` 是同目录的链接 |
 | [claude-mac-root.sh](../scripts/vps/claude-mac-root.sh) | `/root/.local/bin/claude-mac` | 兼容旧版管理入口。root 通过 `runuser` 切换到 `claude` |
 | [claude-mac.py](../scripts/vps/claude-mac.py) | `~claude/.local/bin/claude-mac` | 预检、挂载项目、启动 CLI |
-| [route-bash-hook.py](../scripts/vps/route-bash-hook.py) | `~claude/.claude/hooks/route-bash-to-mac.py` | 判断 Bash 和 Monitor 的命令在哪一端执行，开发版还处理 Bash 返回脱敏 |
+| [route-bash-hook.py](../scripts/vps/route-bash-hook.py) | `~claude/.claude/hooks/route-bash-to-mac.py` | 判断 Bash 和 Monitor 的命令在哪一端执行，并处理 Bash 返回脱敏 |
 | [mac-run.py](../scripts/vps/mac-run.py) | `~claude/.local/bin/mac-run` | 转换当前工作目录与命令中的挂载路径 |
 | [mac-project.py](../scripts/vps/mac-project.py) | `/usr/local/bin/mac-project` | 通过 SSH 在 Mac 启动进程组，断连时清理子进程 |
 | [mac-git.py](../scripts/vps/mac-git.py) | `~claude/.local/libexec/claude-mac/git` | 在 Mac 执行 CLI 的项目 Git 操作 |
