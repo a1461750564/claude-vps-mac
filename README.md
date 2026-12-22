@@ -12,7 +12,7 @@
 
 > **权限与隐私**　建议让 VPS 回连[独立的 Mac 标准账号](docs/setup-mac.md#独立开发账号)，只授权需要的项目。日常账号继续使用原来的终端和启动器。共用账号时，Bash 也能访问该账号可读的其他文件。文件内容和命令输出可能进入会话记录及模型上下文。
 
-**[v1.1.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.1.0)**　Claude 调用 Mac 工具时，时区和语言默认跟随 VPS，日常终端保持原样。常见 Bash 返回会隐藏本机身份，中文状态栏改为紧凑双行。[查看更新](CHANGELOG.md#110--2026-12-21) · [从旧版升级](docs/operations.md#升级部署)
+**[v1.1.1](CHANGELOG.md#111--2026-12-22)**　升级后继续聊同一个项目时，启动器让 Claude Code 沿用会话保存的系统提示，减少因提示变化而丢失历史思考的风险。[续接说明](docs/operations.md#续接旧会话) · [从旧版升级](docs/operations.md#升级部署)
 
 ## 快速开始
 
@@ -31,10 +31,10 @@
 
 ### 2. 在 Mac 下载并预览
 
-在 Mac 终端用 Git 获取[稳定版 v1.1.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.1.0)。安装器需要 Git 版本记录，请保留 `.git` 目录。
+在 [GitHub 发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认目标标签后，在 Mac 终端用 Git 下载对应版本。以下命令以 `v1.1.1` 为例。安装器需要 Git 版本记录，请保留 `.git` 目录。
 
 ```bash
-git clone --branch v1.1.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.1.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -54,6 +54,8 @@ scripts/cvm setup --mac-user dev
 
 向导默认启用[中文状态栏](docs/operations.md#中文状态栏)并[关闭可选遥测](docs/setup-vps.md#5-cli-设置与全局规则)。272K 自动压缩窗口、1 小时提示词缓存、跳过工具权限询问均需单独选择。已有个人设置会保留，遇到冲突时向导会停下。
 
+[模型配置示例](examples/claude-preferences.json)使用 `opus` 别名，Opus 5.6 的推理等级示例为 `medium`。向导不会写入模型和推理等级。选用 Opus 5.6 时，Claude Code 需为 [2.1.354 或更高版本](https://code.claude.com/docs/en/model-config)。
+
 安装完成后，在仓库里运行深度体检并查看结果。
 
 ```bash
@@ -70,11 +72,14 @@ scripts/cvm status
 ```bash
 claude          # 开始对话
 claude -c       # 继续这个项目最近的会话
+claude --resume # 选择一条旧会话
 claude-ssh      # 指定使用 SSH
 claude-mosh     # 临时尝试 Mosh
 ```
 
 `claude` 按配置使用 Mosh 或 SSH。退出会话用 `/exit`。
+
+**续接旧会话**　已有系统提示快照的会话会沿用原说明，直到下次压缩。想立即用上新版桥接说明，可以新开会话。工具定义或更早的消息变化仍可能影响历史思考的复用。
 
 [中文状态栏](docs/operations.md#中文状态栏)第一行紧凑显示模型、英文推理等级（如 `xhigh`）、缓存剩余时间、命中率和输出速度（`t/s`），省去项目目录和 Git 分支。第二行用一长两短的进度条显示**上下文、5 小时额度和 7 天额度的已用比例**。上下文用量和窗口上限以 `k` 显示，例如 `108k/272k`。56 列窄窗仍保留三条进度和两项额度的重置倒计时。
 
@@ -120,7 +125,12 @@ claude-mosh     # 临时尝试 Mosh
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**从 v1.0.0 升到 v1.1.0**　退出项目会话并备份 VPS 用户设置。在 v1.1.0 仓库中先用 `scripts/cvm setup --dry-run` 预览，再用 `scripts/cvm setup` 合并两项 Hook。独立回连账号沿用原来的 `--mac-user` 参数。也可按[手动迁移步骤](docs/setup-vps.md#5-cli-设置与全局规则)操作。单独执行 `upgrade` 或 `install` 只更新桥接文件，缺少 `PostToolUse` 时不会启用返回脱敏。最后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。[完整升级步骤](docs/operations.md#升级部署) · [回退与中断恢复](docs/operations.md#维护命令)
+**升级到 v1.1.1**　退出项目会话并备份个人设置，按[完整升级步骤](docs/operations.md#升级部署)操作。
+
+- 已使用 v1.1.0 的两项 Hook，先用 `scripts/cvm upgrade --dry-run` 预览。此次只需更新桥接文件，不用重新配置模型或 Hook。
+- 从 v1.0.0 升级，先用 `scripts/cvm setup --dry-run` 预览，再用 `scripts/cvm setup` 合并两项 Hook。独立回连账号沿用原来的 `--mac-user` 参数。也可[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)。
+
+升级后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。遇到文件冲突时先核对[安装记录与备份](docs/operations.md#维护命令)。
 
 ## 实测效果
 

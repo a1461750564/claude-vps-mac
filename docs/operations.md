@@ -10,6 +10,7 @@
 | --- | --- | --- |
 | 开始会话 | Mac 终端 | `claude` |
 | 继续当前项目最近的会话 | Mac 终端 | `claude -c` |
+| 选择当前项目的旧会话 | Mac 终端 | `claude --resume` |
 | 强制使用 SSH | Mac 终端 | `claude-ssh` |
 | 临时尝试 Mosh | Mac 终端 | `claude-mosh` |
 | 查看命令在哪台机器运行 | 让 Claude 用 Bash 执行 | `uname -s` |
@@ -18,9 +19,17 @@
 
 `uname -s` 正常返回 `Darwin`。需要在 VPS 执行时，把 `#vps` 加在命令首行或末行的末尾，例如 `uname -s #vps` 会返回 `Linux`。macOS 使用 bash 3.2 与 BSD 工具；export 不跨调用持久保存。持续开发服务应以前台进程配合 run_in_background，`command &` 后立即退出会被 Mac 进程守护清理。
 
-项目路径带空格、引号或括号时，优先用相对路径，或写成 `cat "$MAC_PROJECT_DIR/README.md"`。需要命令替换、heredoc 或嵌套脚本时，不要把挂载绝对路径直接拼进代码。`mac-project check` 与 `env CI=1 pnpm test` 分成两条调用，后者才能按项目命令路由到 Mac。
+Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README.md"`。Read、Edit、Write 等原生文件工具使用 VPS 挂载目录下的绝对路径。需要命令替换、heredoc 或嵌套脚本时，不要把挂载绝对路径直接拼进代码。`mac-project check` 与 `env CI=1 pnpm test` 分成两条调用，后者才能按项目命令路由到 Mac。
 
 关闭 Mosh 窗口可能保留 VPS 会话，失联 4 小时后结束。用 `/exit` 正常退出。四个 UDP 端口只表示终端端口池大小。
+
+### 续接旧会话
+
+从 v1.1.1 起，启动器保留 `--append-system-prompt`，不再传入 `--system-prompt-snapshot off`。在默认模式下，Claude Code 首次请求时保存系统提示，之后用 `claude -c`、`claude --continue` 或 `claude --resume` 续接时复用已保存的内容。手动指定的 CLI 选项仍会传给 Claude Code。[官方续接规则](https://code.claude.com/docs/en/cli-reference#system-prompt-flags-in-resumed-conversations)
+
+- 桥接脚本更新后，已运行的进程仍用原启动参数。正常退出再打开即可使用新启动器。已有快照的会话会在下一次压缩后采用新的追加说明，新会话可立即使用。
+- 更改工具定义、系统提示或先前消息都可能使后续思考块失效。快照可减少其中一类变化，无法找回已丢弃的内容。详见[历史思考的前缀检查](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。
+- 系统提示快照与[自动 Git 快照](#自动注入的上下文)用途不同。后者仍然关闭。Bash 返回中的占位符和换算日期只用于显示，具体范围见[返回脱敏](#bash-返回脱敏)。
 
 ### 多会话与容量
 
@@ -227,7 +236,7 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
 3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
-4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版启动快照可能等待 `git status`。v1.1.0 已关闭快照，若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照；文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
+4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版自动 Git 快照可能等待 `git status`。从 v1.1.0 起，项目会话已关闭自动 Git 快照。若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照，文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
 ## 故障处理
@@ -272,10 +281,16 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
-### 从 v1.0.0 升到 v1.1.0
+### 从 v1.1.0 升到 v1.1.1
+
+两项 Hook 已注册时，无需重新运行向导或合并模型示例。正常退出会话和后台任务，备份个人设置，在干净的目标版本仓库中运行 `scripts/cvm upgrade --dry-run`。核对两端预览后运行 `scripts/cvm upgrade`，再用 `scripts/cvm doctor --deep` 和 `scripts/cvm status` 验证两端。
+
+如果曾手动替换启动器，`upgrade` 可能报告 `modified`。先按[分步更新](#只更新桥接文件)比对现有脚本、安装清单与目标文件。若 `scripts/cvm install vps --dry-run` 显示所有文件均为 `same`，可用 `scripts/cvm install vps` 更新安装记录，随后重新预览两端升级。不要手改清单或强制接管有差异的文件。
+
+### 从 v1.0.0 升到 v1.1.1
 
 1. 在 Mac 上运行 `scripts/cvm sessions`，退出相关会话和后台任务。备份 VPS 普通用户的 `~/.claude/settings.json`，保留现有连接配置与两端安装记录。
-2. 准备一份干净的 [v1.1.0 仓库](deploy.md#安装与验收)，在这个目录逐条运行以下命令，先核对预览再确认写入。沿用原回连账号。原来使用独立账号的，两条 `setup` 命令都加上 `--mac-user` 和原账号短名。
+2. 准备一份干净的[目标版本仓库](deploy.md#安装与验收)，在这个目录逐条运行以下命令，先核对预览再确认写入。沿用原回连账号。原来使用独立账号的，两条 `setup` 命令都加上 `--mac-user` 和原账号短名。
 
    ```bash
    scripts/cvm setup --dry-run

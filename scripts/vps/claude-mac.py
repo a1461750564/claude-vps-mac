@@ -291,13 +291,15 @@ def mount_project(project, session, peer):
 def project_args(matcher):
     """Keep local paths in the routing layer, out of the appended prompt."""
     tools = 'Bash 和 Monitor' if matcher == 'Bash|Monitor' else 'Bash'
-    return ['--system-prompt-snapshot', 'off', '--append-system-prompt',
+    return ['--append-system-prompt',
             '当前目录是用户所选 Mac 项目的 SSHFS 实时读写挂载。原生文件工具直接操作当前目录，'
-            '文件立即写回 Mac。请优先使用项目相对路径。'
+            '文件立即写回 Mac。命令中优先使用项目相对路径，原生文件工具使用绝对路径。'
             + tools + ' 的 shell 命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
             'BSD 命令行工具，可用 rg；命令中的挂载路径会换成 Mac 路径），不必再写 mac-project。'
             '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
-            'export 等 shell 状态不跨命令保留。通用操作规则见 ~/.claude/CLAUDE.md。']
+            'export 等 shell 状态不跨命令保留。Bash 输出中的本机用户名、项目路径和 Git 姓名邮箱会替换为 '
+            '[redacted]、$MAC_PROJECT_DIR、[name]、[email] 等占位符，Git 时间换算为 VPS 时区，'
+            '这些不是原文，不要据此改写文件。通用操作规则见 ~/.claude/CLAUDE.md。']
 
 
 def session_env(environ, wrappers, project=None, mount=None):

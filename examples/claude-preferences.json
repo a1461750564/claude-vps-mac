@@ -1,8 +1,9 @@
 {
   "model": "opus",
   "modelSettings": {
+    "claude-opus-5-6": {"effortLevel": "medium"},
     "claude-opus-5-5": {"effortLevel": "xhigh"},
-    "claude-opus-4-8": {"effortLevel": "medium"}
+    "claude-sonnet-5-5": {"effortLevel": "xhigh"}
   },
   "env": {
     "CLAUDE_CODE_PROMPT_CACHE_TTL": "1h",

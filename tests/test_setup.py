@@ -207,6 +207,16 @@ class Settings(unittest.TestCase):
             self.assertEqual(merged[key], current[key])
         self.assertNotIn('onFailure', old['hooks'][0])
 
+    def test_model_example_is_optional_and_preserves_personal_effort(self):
+        template = json.loads((EXAMPLES / 'claude-preferences.json').read_text())
+        self.assertEqual(template['model'], 'opus')
+        self.assertEqual(template['modelSettings']['claude-opus-5-6']['effortLevel'], 'medium')
+        personal = {'model': 'sonnet', 'modelSettings': {'claude-opus-5-6': {'effortLevel': 'high'}}}
+        for current in ({}, personal):
+            with self.subTest(current=current):
+                merged = server.merged_settings(current, ENV, self.choices, GROUP, POST)
+                self.assertEqual({k: merged[k] for k in ('model', 'modelSettings') if k in merged}, current)
+
     def test_migration_moves_only_our_legacy_bash_hook_and_is_idempotent(self):
         personal = {'type': 'command', 'command': 'my-bash-only-hook'}
         old = dict(GROUP['hooks'][0], timeout=15)

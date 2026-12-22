@@ -15,16 +15,18 @@
 
 每套部署配对一台 Mac 和一台 VPS。用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
-**v1.1.0 的项目环境**　启动器不再把项目和挂载路径写入追加提示。Mac 项目命令从登录环境仅继承 `HOME` 和 `PATH`，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，用开发账号核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。常见 Git 提交时间按 VPS 用户设置中的 `env.TZ` 换算，不用改 Git 配置或 Mac 系统时区。若两项 Hook 已按当前模板注册，升级脚本即可，无需重复注册。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
+**项目环境**　启动器不把项目和挂载路径写入追加提示。Mac 项目命令从登录环境仅继承 `HOME` 和 `PATH`，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，用开发账号核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。常见 Git 提交时间按 VPS 用户设置中的 `env.TZ` 换算，不用改 Git 配置或 Mac 系统时区。若两项 Hook 已按当前模板注册，升级脚本即可，无需重复注册。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
+
+**续接会话**　v1.1.1 恢复 Claude Code 默认的[系统提示快照](operations.md#续接旧会话)。它与 Git 快照相互独立，无需修改用户设置。
 
 从 v0.4.0 起要求官方 Claude Code 2.1.295 或更新版本，以支持 Bash Hook 的 [`onFailure` 故障阻断](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)。Claude Code 2.1.314 起，旧的 `Bash` 匹配方式无法改写 Monitor 命令，须迁移本项目的 Hook。已有部署先按[升级步骤](operations.md#升级部署)检查回连登记、Hook 和旧挂载，避免新旧脚本混用。
 
 ## 安装与验收
 
-在 Mac 上用 Git 获取 v1.1.0。安装器依赖 `.git` 读取版本和检查本地修改，请保留仓库元数据。
+在 Mac 上用 Git 获取目标版本。以下命令以 v1.1.1 为例，使用前请在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认标签。安装器依赖 `.git` 读取版本和检查本地修改，请保留仓库元数据。
 
 ```bash
-git clone --branch v1.1.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.1.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 

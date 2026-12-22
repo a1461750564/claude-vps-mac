@@ -234,7 +234,7 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 将 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的 `PreToolUse` 和 `PostToolUse` 两项 Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**v1.1.0 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
+**v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
 ```json
 {
@@ -249,7 +249,7 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 无需写入全局设置或修改 Git 身份。用户、项目、受管设置或 `--settings` 的 `env` 若显式把该变量设为其他值，项目入口会提示冲突并停止。核对报错指向的配置来源，保留其他个人设置。
 
-**旧版升级**　先退出会话并备份设置。v1.1.0 的 `scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
+**旧版升级**　先退出会话并备份设置。从 v1.1.0 起，`scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
 
 Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。这个版本及更高版本遇到旧注册会在启动前停止。更早版本仍能使用原 Bash 入口，并提示迁移。深度体检要求新注册。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
 
@@ -265,7 +265,10 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 
 **自动批准（可选，风险高）**　仅当当前模式是 `bypassPermissions`，Hook 才对成功改写的命令返回 `allow`。无法正确路由时仍拒绝。此设置已从通用偏好移到[独立模板](../examples/claude-auto-approve.json)，默认不选。若用户设置里已有 `permissions.defaultMode`，升级和不勾选都不会重置它。需要恢复普通确认时核对并单独调整该键，也可在 Mac 用 `claude-ssh --permission-mode default` 试用。生效范围还受 CLI 参数和管理策略影响，验收时核对当前模式。
 
-[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选的实装偏好示例。想复用这组偏好时，选择所需的键合并，保留已有 `env`、模型、权限和插件设置。示例包含 Opus、对应的思考强度、`272000` 自动压缩窗口、主会话 `1h` 缓存设置。为了兼容较早版本，示例使用完整 token 数。Claude Code 2.1.304 起可以写 `272k` 或 `1M`。压缩窗口的下限为 100,000，最高不超过模型上下文。用 `/autocompact` 核对会话实际设置。[官方窗口规则](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window) · [环境变量](https://code.claude.com/docs/en/env-vars)
+[`examples/claude-preferences.json`](../examples/claude-preferences.json) 是可选偏好示例。手动合并时只选需要的键，保留已有 `env`、模型、权限和插件设置。
+
+- **模型与推理等级**　`model` 使用 `opus` 别名，具体版本取决于账号及 CLI。`modelSettings` 按版本举例，Opus 5.6 为 `medium`，Opus 5.5 和 Sonnet 5.5 为 `xhigh`。使用 Opus 5.6 需要 Claude Code 2.1.354 或更高版本。向导不写入这两项，升级桥接也无需切换模型。[官方模型配置](https://code.claude.com/docs/en/model-config)
+- **压缩窗口与缓存**　示例使用 `272000` 自动压缩窗口、主会话 `1h` 缓存设置。为了兼容较早版本，示例使用完整 token 数。Claude Code 2.1.304 起可以写 `272k` 或 `1M`。压缩窗口的下限为 100,000，最高不超过模型上下文。用 `/autocompact` 核对会话实际设置。[官方窗口规则](https://code.claude.com/docs/en/model-config#set-the-auto-compact-window) · [环境变量](https://code.claude.com/docs/en/env-vars)
 
 遥测字段为原部署选择；不使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 总开关。遥测关闭可能影响部分远程功能开关，应按实际版本验证。
 

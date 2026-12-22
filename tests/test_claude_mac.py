@@ -28,7 +28,7 @@ class TooBroad(unittest.TestCase):
 
 
 class StateDirectory(unittest.TestCase):
-    def run_project_session(self, linked):
+    def run_project_session(self, linked, *cli_args):
         project = '/Volumes/示例盘/示例项目/demo app'
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as temporary:
@@ -44,8 +44,8 @@ class StateDirectory(unittest.TestCase):
             try:
                 with mock.patch.object(claude_mac.Path, 'home', return_value=home), \
                         mock.patch.object(claude_mac.os, 'geteuid', return_value=1000), \
-                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--', '-c']), \
-                        mock.patch.object(claude_mac, 'check_routing'), \
+                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--', *cli_args]), \
+                        mock.patch.object(claude_mac, 'check_routing', return_value='Bash|Monitor'), \
                         mock.patch.object(claude_mac, 'active_sessions', return_value=[]), \
                         mock.patch.object(claude_mac.subprocess, 'run',
                                           return_value=subprocess.CompletedProcess([], 0, PEER, '')), \
@@ -65,9 +65,10 @@ class StateDirectory(unittest.TestCase):
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
                     self.assertEqual(env['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'], '1')
                     args = execute.call_args[0][1]
-                    self.assertEqual(args[-1], '-c')
-                    self.assertIn('--append-system-prompt', args)
-                    self.assertIn('#vps', args[args.index('--append-system-prompt') + 1])
+                    prompt = args[args.index('--append-system-prompt') + 1]
+                    # Leave snapshot policy to Claude Code, including on resume.
+                    self.assertEqual(args[1:], ['--append-system-prompt', prompt, *cli_args])
+                    self.assertIn('#vps', prompt)
                     for path in (project, str(expected), '示例盘', 'demo app'):
                         self.assertNotIn(path, ' '.join(args))
             finally:
@@ -77,7 +78,13 @@ class StateDirectory(unittest.TestCase):
         self.run_project_session(linked=False)
 
     def test_state_alias_preserves_actual_mount_and_session_paths(self):
-        self.run_project_session(linked=True)
+        self.run_project_session(True, '-c')
+
+    def test_resume_keeps_cli_snapshot_default_and_respects_explicit_override(self):
+        for options in [('--continue',), ('--resume', 'example-session'),
+                        ('--resume', 'example-session', '--system-prompt-snapshot', 'off')]:
+            with self.subTest(options=options):
+                self.run_project_session(False, *options)
 
     def test_failed_or_ambiguous_peer_check_never_mounts_or_starts_cli(self):
         for result in [subprocess.CompletedProcess([], 255, '', 'auth failed'),
@@ -316,14 +323,22 @@ class SessionEnv(unittest.TestCase):
     wrappers = '/home/claude/.local/libexec/claude-mac'
     base = {'PATH': '/home/claude/.local/bin:/usr/bin', 'HOME': '/home/claude'}
 
+    def test_prompt_distinguishes_paths_and_describes_display_only_metadata(self):
+        for matcher in ('Bash', 'Bash|Monitor'):
+            with self.subTest(matcher=matcher):
+                prompt = claude_mac.project_args(matcher)[-1]
+                self.assertEqual('Monitor' in prompt, matcher == 'Bash|Monitor')
+                self.assertIn('命令中优先使用项目相对路径', prompt)
+                self.assertIn('原生文件工具使用绝对路径', prompt)
+                for marker in ('$MAC_PROJECT_DIR', '[redacted]', '[name]', '[email]', 'VPS 时区', '不要据此改写文件'):
+                    self.assertIn(marker, prompt)
+
     def test_cli_does_not_inherit_client_ssh_details_or_forwarded_agent(self):
         keys = ('SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SSH_AUTH_SOCK')
         base = dict(self.base, **dict.fromkeys(keys, 'test-only'))
         env = claude_mac.session_env(base, self.wrappers, '/project', '/mount')
         self.assertFalse(set(env).intersection(keys))
         self.assertTrue(all(base[k] == 'test-only' for k in keys))
-        self.assertIn('Monitor', claude_mac.project_args('Bash|Monitor')[-1])
-        self.assertNotIn('Monitor', claude_mac.project_args('Bash')[-1])
 
     def test_mac_project_sessions_get_project_variables_and_the_git_wrapper(self):
         env = claude_mac.session_env(dict(self.base, CVM_REQUIRE_MAC_ROUTE='1'), self.wrappers,
