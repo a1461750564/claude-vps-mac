@@ -721,8 +721,15 @@ class Commands(Temporary):
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
-            with mock.patch.dict(launcher, project_args=lambda _: ['--append-system-prompt', request['project']]):
+            with mock.patch.dict(launcher, project_command=lambda cli, _: [cli, '--append-system-prompt', 'extra']):
                 with self.assertRaisesRegex(ValueError, '追加提示'):
+                    checks.deep(request)
+            real_command = launcher['project_command']
+            with mock.patch.dict(launcher, project_command=lambda cli, args: real_command(cli, args) + (['extra'] if args else [])):
+                with self.assertRaisesRegex(ValueError, '追加提示'):
+                    checks.deep(request)
+            with mock.patch.dict(launcher, project_binding=lambda *_: 'a-' + 'f' * 64):
+                with self.assertRaisesRegex(ValueError, '设备标签'):
                     checks.deep(request)
             with mock.patch.dict(launcher, session_env=lambda *_: {}), self.assertRaisesRegex(ValueError, 'Git 快照'):
                 checks.deep(request)
@@ -761,7 +768,7 @@ class Commands(Temporary):
         with self.assertRaisesRegex(ValueError, '脱敏自检'):
             checks.check_result_hook(env, lambda _: '', 'UTC')
         expected = dict(stdout='Author: [name] <[email]>\nAuthorDate: 2026-01-15 08:00:00 +0000\n'
-                               'CommitDate: 2026-07-15 08:00:00 +0000\n$MAC_PROJECT_DIR/source.txt\n',
+                               'CommitDate: 2026-07-15 08:00:00 +0000\n[project]/source.txt\n',
                         stderr='Authorization: [redacted]', interrupted=False, isImage=False)
         reply = json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}})
         with self.assertRaisesRegex(ValueError, '改写了源码'):

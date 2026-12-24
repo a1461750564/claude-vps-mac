@@ -41,10 +41,10 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 2. 通过 Tailscale 私网预检 OpenSSH 连接。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
 3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
 4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
-5. 先按设备选择状态目录，再按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
+5. 用设备登记和项目路径确定稳定挂载点。SSH 固定公钥验证主机。每次执行命令或双机重连时，桥接会核对登记、实际 SSH 目标和项目绑定。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
-启动器在追加提示中解释相对路径和工具路由，不再写入 Mac 项目路径或 VPS 挂载点。CLI 进程环境仍保留两项路径供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。已有会话历史不会重写。
+启动器默认只追加一句 macOS 命令环境说明，不描述设备、网络和回连机制。路由由 Hook、命令包装和挂载完成。CLI 进程环境仍保留两项路径和项目绑定供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。进程可见的变量与模型收到的文本是两回事。已有会话历史不会重写。
 
 状态目录默认是 `~/claude-vps-mac`。启动器解析符号链接后，以实际路径确定挂载点；已有部署可将这个名称链接到原状态目录，保留会话身份。不要直接搬移正在使用的挂载目录，升级步骤见[操作手册](operations.md#已有部署的状态目录)。
 
@@ -54,11 +54,12 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 | 项目 | Mac A | Mac B |
 | --- | --- | --- |
-| 设备身份 `MAC_PROJECT_PEER` | `a-<摘要>` | `b-<摘要>` |
-| 状态目录（相对原目录） | `.`，原有 cwd 保留 | `devices/b-<摘要>/` |
+| 维护命令核验的登记身份 | `a-<摘要>` | `b-<摘要>` |
+| CLI 工作目录 | `projects/<路径摘要>`，保留原路径 | `projects/<项目绑定与路径的摘要>` |
+| 会话登记与启动锁目录 | `.` | `devices/b-<摘要>/` |
 | SSH 连接复用路径 | `~/.ssh/cvm-a-%C` | `~/.ssh/cvm-b-%C` |
 
-项目挂载、锁、活跃会话和空闲挂载清理都限定在各自的状态目录。工具从会话继承身份，并核对项目路径和挂载目录。双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一身份。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
+双机模式下，`MAC_PROJECT_PEER` 存放按设备身份和项目路径计算的摘要。工作目录、挂载来源和传入 CLI 的绑定值均不含 A/B 标签。两个同路径项目有不同的目录和挂载锁。清理空闲挂载时按来源核对归属。双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一绑定。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
 
 启动器和维护命令使用直连 SSH，以免把跳板当成发起机器。排查不同版本的行为时可对照 [Mosh 服务端的 SSH 来源与子进程启动](https://github.com/mobile-shell/mosh/blob/master/src/frontend/mosh-server.cc) 和 [SSHFS 3.7.3 的 ssh_command 处理](https://github.com/libfuse/sshfs/blob/sshfs-3.7.3/sshfs.c#L3680-L3698)。
 
@@ -67,7 +68,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
 - VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
-- mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示改用相对路径或 `"$MAC_PROJECT_DIR"`。
+- mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示回到项目目录或改用相对路径。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`，通过原 SSH 命令传给守护程序。登录 Zsh 初始化后，守护程序只把核验过的 `HOME`、登录 `PATH` 和这四项交给 Bash，不增加日常 SSH 往返或子进程。Bash 自行设置工作目录等变量，`mac-run` 仍导出两个项目路径变量。Git 包装会按命令传入 Git 所需的参数与变量。会话外的手动调用和安装预检沿用登录环境。
 - 启动器只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。

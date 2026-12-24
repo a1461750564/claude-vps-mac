@@ -57,9 +57,9 @@ class TwoMacs(unittest.TestCase):
             return bridge.registration()[2]
 
     def session(self, peer):
-        control = launcher.device_control(self.control, peer)
-        mount = control / 'projects' / hashlib.sha256(PROJECT.encode()).hexdigest()
-        return dict(MAC_PROJECT_PEER=peer, MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_MOUNT=str(mount))
+        mount = launcher.project_mount(self.control, PROJECT.encode(), peer)
+        return dict(MAC_PROJECT_PEER=launcher.project_binding(PROJECT.encode(), peer),
+                    MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_MOUNT=str(mount))
 
     def execute(self, *args):
         with mock.patch('sys.argv', ['mac-project', *args]), mock.patch('os.execv', side_effect=Exec) as run:
@@ -122,17 +122,45 @@ class TwoMacs(unittest.TestCase):
         with self.assertRaises(SystemExit):
             self.execute('exec', PROJECT, 'pwd')
 
+    def test_project_binding_cannot_be_reused_for_another_project_or_a_legacy_reconnect(self):
+        for i in range(2):
+            peer = self.bind(i)
+            original = self.session(peer)
+            other = PROJECT + '/different'
+            binding = launcher.project_binding(other.encode(), peer)
+            self.assertNotEqual(original['MAC_PROJECT_PEER'], binding)
+            mount = launcher.project_mount(self.control, other.encode(), peer)
+            with mock.patch.dict(os.environ, dict(original, MAC_PROJECT_DIR=other, MAC_PROJECT_MOUNT=str(mount))):
+                with self.assertRaisesRegex(SystemExit, '挂载不匹配'):
+                    self.execute('sftp')
+                os.environ['MAC_PROJECT_PEER'] = binding
+                self.assertEqual(self.execute('sftp')[-2], ALIASES[i])
+            with mock.patch.dict(os.environ, dict(original, MAC_PROJECT_PEER=peer)), self.assertRaises(SystemExit):
+                self.execute('sftp')
+
+    def test_idle_cleanup_releases_only_the_callers_own_mounts(self):
+        peers = [self.bind(i) for i in range(2)]
+        mounts = {}
+        (self.control / 'mounts').mkdir()
+        for peer in peers:
+            point = launcher.project_mount(self.control, PROJECT.encode(), peer)
+            mounts[point] = ('fuse.sshfs', launcher.mount_source(point.name, peer))
+        for peer, own in zip(peers, mounts):
+            with mock.patch.object(launcher, 'mounts', return_value=mounts), mock.patch('subprocess.run') as run:
+                launcher.release_idle_mounts(self.control, None, peer)
+                self.assertEqual([call.args[0][-1] for call in run.call_args_list], [str(own)])
+
     def test_mixed_session_variables_and_settings_overrides_fail_before_ssh(self):
         a, b = self.bind(0), self.bind(1)
         for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_PEER', 'SSH_CONNECTION'):
             with self.assertRaisesRegex(RuntimeError, '路由变量'):
                 launcher.check_overrides(['--settings', json.dumps({'env': {key: 'other'}})])
         for old, other in [(a, b), (b, a)]:
-            with mock.patch.dict(os.environ, self.session(old)), mock.patch('subprocess.run') as run:
-                os.environ['MAC_PROJECT_PEER'] = other
+            with mock.patch.dict(os.environ, self.session(old)), mock.patch('os.execv') as run:
+                os.environ['MAC_PROJECT_PEER'] = self.session(other)['MAC_PROJECT_PEER']
                 for args in [('sftp',), ('exec', PROJECT, 'pwd')]:
-                    with self.assertRaisesRegex(SystemExit, '挂载不匹配'):
-                        self.execute(*args)
+                    with mock.patch('sys.argv', ['mac-project', *args]), self.assertRaisesRegex(SystemExit, '挂载不匹配'):
+                        bridge.main()
                 run.assert_not_called()
 
     def test_same_path_separates_mount_locks_sessions_and_idle_cleanup(self):
@@ -142,9 +170,12 @@ class TwoMacs(unittest.TestCase):
         for i, alias in enumerate(ALIASES):
             peer = self.bind(i)
             control = launcher.device_control(self.control, peer)
-            session = control / 'projects' / key
+            session = launcher.project_mount(self.control, PROJECT.encode(), peer)
+            self.assertEqual(session.parent, self.control / 'projects')
+            self.assertRegex(session.name, '^[a-f0-9]{64}$')
             if not i:
                 self.assertEqual(control, self.control)
+                self.assertEqual(session.name, key)
             else:
                 self.assertNotEqual(control, self.control)
             self.assertNotIn(session, mounts)
@@ -152,8 +183,10 @@ class TwoMacs(unittest.TestCase):
             def mount(argv, **kwargs):
                 self.assertEqual(argv[1], alias + ':' + PROJECT)
                 self.assertIn('ssh_command=/usr/local/bin/mac-project sftp', argv[-1])
-                self.assertEqual(kwargs['env']['MAC_PROJECT_PEER'], peer)
+                self.assertEqual(kwargs['env']['MAC_PROJECT_PEER'], self.session(peer)['MAC_PROJECT_PEER'])
                 source = argv[-1].split(',')[0].split('=')[1]
+                self.assertNotIn(peer, source)
+                self.assertRegex(source, '^mac-project-[0-9a-f]{64}-[0-9a-f]{64}$')
                 mounts[session] = ('fuse.sshfs', source)
                 self.assertTrue(launcher.owned(session, mounts[session]))
                 return subprocess.CompletedProcess(argv, 0)
@@ -162,9 +195,9 @@ class TwoMacs(unittest.TestCase):
                     mock.patch.object(launcher, 'probe_mount', return_value=None), mock.patch('os.chdir'), \
                     mock.patch('subprocess.run', side_effect=mount) as run:
                 launcher.mount_project(PROJECT, session, peer)
-                launcher.release_idle_mounts(control, session)
+                launcher.release_idle_mounts(self.control, session, peer)
                 self.assertEqual(run.call_count, 1)
-            self.assertTrue((control / 'mounts' / (key + '.lock')).is_file())
+            self.assertTrue((self.control / 'mounts' / (session.name + '.lock')).is_file())
             with mock.patch('sys.argv', ['claude-mac', '--mac-project', PROJECT, '--', '-c']), \
                     mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), mock.patch('os.geteuid', return_value=1000), \
                     mock.patch.object(launcher, 'check_routing', return_value='Bash|Monitor'), \
@@ -174,19 +207,27 @@ class TwoMacs(unittest.TestCase):
                 launcher.main()
             mounted.assert_called_once_with(PROJECT, session, peer)
             root, argv, env = launch.call_args.args
-            self.assertEqual((root, argv[-1], env['MAC_PROJECT_PEER']), (control, '-c', peer))
+            self.assertEqual(root, self.control)
+            self.assertEqual(argv[1:], ['--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。', '-c'])
+            self.assertEqual(launch.call_args.kwargs, {'peer': peer})
+            self.assertEqual(env['MAC_PROJECT_PEER'], self.session(peer)['MAC_PROJECT_PEER'])
+            self.assertRegex(env['MAC_PROJECT_PEER'], '^[0-9a-f]{64}$')
+            self.assertNotIn(peer, str(env))
+            self.assertNotIn('/devices/', env['MAC_PROJECT_MOUNT'])
             self.assertNotIn('SSH_CONNECTION', env)
             pid = 401 + i
             record = str(pid) + '-' + 'e' * 32
-            (control / 'session-pids').mkdir()
+            with mock.patch('os.execve', side_effect=Exec), self.assertRaises(Exec):
+                launcher.launch_session(root, argv, env, peer=peer)
+            self.assertTrue((control / 'sessions.lock').is_file())
             (control / 'session-pids' / record).touch()
             (proc / str(pid)).mkdir(parents=True)
             fields = ['CVM_SESSION_ID=' + record, 'MAC_PROJECT_DIR=' + PROJECT,
                       'MAC_PROJECT_MOUNT=' + env['MAC_PROJECT_MOUNT']]
             (proc / str(pid) / 'environ').write_bytes(('\0'.join(fields) + '\0').encode())
         for i in range(2):
-            control = launcher.device_control(self.control, self.bind(i))
-            self.assertEqual(launcher.active_sessions(control, proc), [{'pid': 401+i, 'project': PROJECT}])
+            self.assertEqual(launcher.active_sessions(self.control, proc, peer=self.bind(i)),
+                             [{'pid': 401+i, 'project': PROJECT}])
 
     def test_status_and_sessions_only_query_the_callers_directory(self):
         for i in range(2):
@@ -199,14 +240,13 @@ class TwoMacs(unittest.TestCase):
                     mock.patch('runpy.run_path', side_effect=[vars(launcher), vars(bridge)]), \
                     mock.patch.object(launcher, 'active_sessions', return_value=[]) as sessions:
                 self.assertEqual(checks.session_report({})['sessions'], [])
-                sessions.assert_called_once_with(launcher.device_control(self.control, peer))
+                sessions.assert_called_once_with(self.control, peer=peer)
 
     def test_deep_uses_b_for_mount_parallel_commands_and_cleanup(self):
         peer = self.bind(1)
         token = 'f' * 32
         project = '/tmp/cvm-check-' + token
-        control = launcher.device_control(self.control, peer)
-        session = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
+        session = launcher.project_mount(self.control, project.encode(), peer)
         self.settings.write_text((ROOT / 'examples/claude-settings.json').read_text())
         self.addCleanup(os.chdir, os.getcwd())
 
@@ -225,8 +265,9 @@ class TwoMacs(unittest.TestCase):
                 mock.patch('runpy.run_path', return_value=vars(launcher)):
             checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='cli', environment={}))
         mount.assert_called_once_with(project, session, peer)
-        self.assertEqual(exercise.call_args.args[:3], (project, session, peer))
-        self.assertEqual(cleanup.call_args.args[1:], (control, session, ('fuse.sshfs', 'mac-project-' + session.name + '-' + peer)))
+        self.assertEqual(exercise.call_args.args[:3], (project, session, launcher.project_binding(project.encode(), peer)))
+        source = ('fuse.sshfs', launcher.mount_source(session.name, peer))
+        self.assertEqual(cleanup.call_args.args[1:], (self.control, session, source))
 
     def test_enrollment_preserves_original_and_rejects_changed_or_third_mac(self):
         original = json.dumps(self.data['primary'], indent=4).encode()

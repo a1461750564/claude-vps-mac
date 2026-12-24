@@ -73,9 +73,10 @@ class Command(unittest.TestCase):
         argv = self.run_main('check')
         self.assertIn('ForwardAgent=no', argv)
         payload = shlex.split(shlex.split(argv[-1])[3])[4]
-        self.assertEqual(payload[len(mac_project.VERIFY):], 'print("system: Darwin")')
-        self.assertEqual(shlex.split(shlex.split(self.run_main('check', PROJECT)[-1])[3])[4],
-                         mac_project.VERIFY + mac_project.CHECK)
+        self.assertEqual(payload[len(mac_project.VERIFY):], 'print("OK")')
+        check = shlex.split(shlex.split(self.run_main('check', PROJECT)[-1])[3])
+        self.assertEqual(check[4], mac_project.VERIFY + mac_project.CHECK)
+        self.assertEqual(check[-2:], [PROJECT, 'OK'])
 
     def test_project_exec_only_passes_deployed_locale_not_other_settings(self):
         os.environ.update(MAC_PROJECT_DIR=PROJECT, TZ='UTC', LC_ALL='C')

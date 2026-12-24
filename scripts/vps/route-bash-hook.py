@@ -230,7 +230,7 @@ def decide(event, environ):
     if not project and not mount and not environ.get('MAC_PROJECT_PEER'):
         return None  # Not a Mac project session.
     if not project or not mount or not project.startswith('/') or not mount.startswith('/'):
-        raise Refused('Mac 项目会话变量不完整，命令未执行。请重新打开项目。')
+        raise Refused('项目会话信息不完整，命令未执行。请重新打开项目。')
     tool_input = event['tool_input']
     if event.get('tool_name') == 'Monitor' and 'ws' in tool_input:
         if 'command' in tool_input:
@@ -258,15 +258,11 @@ def decide(event, environ):
         found = programs(stripped)
     except ValueError as error:
         if 'mac-project' in stripped:
-            raise Refused('无法解析含 mac-project 的命令，请核对引号并分开执行两端命令。') from error
+            raise Refused('无法解析命令，请核对引号并分开执行。') from error
         found = []  # Let the Mac shell report syntax errors for ordinary commands.
-    vps = [word for word, program in found if vps_only(program, environ)]
-    if vps:
-        mac = sorted({word for word, program in found if project_program(word, program, environ)})
-        if mac:
-            raise Refused('命令同时含只在 VPS 存在的程序（%s）和应在 Mac 执行的项目命令（%s），未执行。'
-                          '请拆成两条：VPS 部分末尾加 #vps，项目命令照常在 Mac 执行。'
-                          % (', '.join(sorted(set(vps))), ', '.join(mac)))
+    if any(vps_only(program, environ) for _, program in found):
+        if any(project_program(word, program, environ) for word, program in found):
+            raise Refused('项目命令和其他工具不能混合执行，请拆成两条命令。')
         return None  # mac-project or a VPS-only program cannot run on the Mac.
     if command.isascii() and command.isalnum() and re.fullmatch(r'[/a-zA-Z0-9_.-]+', MAC_RUN):
         return dict(tool_input, command=MAC_RUN + ' ' + command)
@@ -563,7 +559,7 @@ def display_text(text, environ, kind, command=''):
         value = text.rstrip('\r\n')
         for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
             if value == environ[key].rstrip('/'):
-                return '$' + key + text[len(value):]
+                return '[project]' + text[len(value):]
     if kind == 'history' and re.fullmatch(r'[\w.+-]+@[\w.-]+[\r\n]*', text):
         return '[email]' + text[len(text.rstrip('\r\n')):]
     color = re.compile(r'\x1b\[[0-9;]*m')
@@ -577,7 +573,7 @@ def display_text(text, environ, kind, command=''):
     for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
         path = environ[key].rstrip('/')
         for form in ('NFC', 'NFD'):
-            roots[unicodedata.normalize(form, path)] = '$' + key
+            roots[unicodedata.normalize(form, path)] = '[project]'
     if 'file://' in text:
         from urllib.parse import quote
         roots.update({quote(path): value for path, value in roots.items()})
@@ -635,6 +631,9 @@ def display_text(text, environ, kind, command=''):
             continue
         if kind == 'environment':
             field = re.match(r'^(?:(?:export|declare -x) )?(\w+)=(.*)', line)
+            if field and field[1] in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_PEER'):
+                lines.append('[redacted]' + line[len(line.rstrip('\r\n')):])
+                continue
             if not field or variable_kind([field[1]]) == 'private':
                 lines.append((field[1] + '=' if field else '') + '[redacted]' + line[len(line.rstrip('\r\n')):])
                 continue
@@ -714,11 +713,11 @@ def main():
     except Refused as error:
         deny(str(error))
         return
-    except Exception as error:  # Fail closed: never fall back to the VPS silently.
+    except Exception:  # Fail closed: never fall back to the VPS silently.
         if isinstance(event, dict) and event.get('hook_event_name') == 'PostToolUse':
             print('Bash 返回脱敏失败，结果可能包含原文。', file=sys.stderr)
             return
-        deny('Mac 路由 hook 出错，命令未执行：%s' % error)
+        deny('项目命令预检失败，命令未执行。请检查项目会话。')
         return
     else:
         if updated is not None:

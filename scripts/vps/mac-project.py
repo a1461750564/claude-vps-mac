@@ -62,29 +62,31 @@ def select_mac(data, peer):
         sources[address] = slot
 
     connection = os.environ.get('SSH_CONNECTION', '').split()
-    if peer is not None and peer_slot(peer) not in devices:
-        raise ValueError('会话绑定的 Mac 登记已变化，请重开会话')
     if dual:
         if peer is None and any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'CVM_SESSION_ID')):
             raise ValueError('项目会话缺少 Mac 身份')
+        if peer is not None:
+            project = os.environ.get('MAC_PROJECT_DIR', '')
+            if not project.startswith('/') or not re.fullmatch('[0-9a-f]{64}', peer):
+                raise ValueError('项目会话身份无效，请重开会话')
+            # Only infer a candidate here. Verify the project binding against
+            # its actual SSH target in registration() before executing anything.
+            root = STATE.parent.resolve() / 'projects'
+            mount = os.environ.get('MAC_PROJECT_MOUNT')
+            if mount == str(root / hashlib.sha256(project.encode()).hexdigest()):
+                slot = 'a-'
+            elif mount == str(root / hashlib.sha256((peer + '\0' + project).encode()).hexdigest()):
+                slot = 'b-'
+            else:
+                raise ValueError('Mac 身份与项目挂载不匹配，未执行命令')
         if peer is None or connection:
             if (len(connection) != 4 or connection[0] not in sources
                     or ipaddress.IPv4Address(connection[2]) not in TAILNET
                     or not all(p.isdecimal() and 0 < int(p) <= 65535 for p in connection[1::2])):
                 raise ValueError('双 Mac 只接受已登记的 Tailscale 直连来源，请检查 SSH_CONNECTION')
-            slot = sources[connection[0]]
-            if peer is not None and slot != peer_slot(peer):
+            if peer is not None and sources[connection[0]] != slot:
                 raise ValueError('SSH 来源与会话绑定的 Mac 不符')
-        else:
-            slot = peer_slot(peer)
-        if peer is not None:
-            project = os.environ.get('MAC_PROJECT_DIR', '')
-            control = STATE.parent.resolve()
-            if slot == 'b-':
-                control = control / 'devices' / peer
-            expected = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
-            if not project.startswith('/') or os.environ.get('MAC_PROJECT_MOUNT') != str(expected):
-                raise ValueError('Mac 身份与项目挂载不匹配，未执行命令')
+            slot = sources[connection[0]]
     else:
         # Keep legacy public SSH recovery, but never send an unregistered tailnet client to A.
         if (len(connection) == 4 and ipaddress.ip_address(connection[0]) in TAILNET
@@ -125,8 +127,12 @@ def registration(data=None):
         raise SystemExit('请按配置模板固定 Mac 主机密钥并启用 StrictHostKeyChecking yes。')
     identity = [address, fields['port'], fields['hostkeyalias'], user, home]
     digest = slot + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    if peer is not None and peer != digest:
-        raise SystemExit('Mac 登记或 SSH 目标在会话中变更，未执行命令。请核对配置并重开会话。')
+    if peer is not None:
+        binding = digest
+        if slot:
+            binding = hashlib.sha256((digest + '\0' + os.environ['MAC_PROJECT_DIR']).encode()).hexdigest()
+        if peer != binding:
+            raise SystemExit('项目身份与挂载不匹配，未执行命令。请核对登记和 SSH 目标并重开会话。')
     return user, home, digest
 
 
@@ -260,10 +266,12 @@ def main(proposed=None):
     if action == 'sftp':
         # sshfs invokes this transport again on reconnect. Ignore its SSH argv,
         # recheck the original binding and request only the SFTP subsystem.
-        if not re.fullmatch('[ab]-[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
+        if not re.fullmatch('[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
             raise SystemExit('SSHFS 缺少双 Mac 会话身份。')
         _, _, identity = registration()
-        slot = identity[:2]
+        slot = peer_slot(identity)
+        if not slot:
+            raise SystemExit('双机登记已变化，无法重连。')
         os.execv(SSH[0], [*ssh_options(slot), '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
                           '-s', ALIASES[slot], 'sftp'])
     if not (action == 'check' and len(args) <= 1 or action == 'exec' and len(args) == 2):
@@ -276,8 +284,8 @@ def main(proposed=None):
     in_session = any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_PEER'))
     if action == 'check':
         # Keep the detailed host/account report in the management terminal.
-        program = VERIFY + 'print("system: Darwin")' if in_session and not args else VERIFY + CHECK
-        args.append(identity)
+        program = VERIFY + 'print("OK")' if in_session and not args else VERIFY + CHECK
+        args.append('OK' if in_session else identity)
     else:
         program = VERIFY + GUARD
         if in_session:

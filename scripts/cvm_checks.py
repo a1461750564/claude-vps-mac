@@ -72,8 +72,8 @@ def session_report(checksums):
             _, _, peer = runpy.run_path(BRIDGE)['registration']()
         except SystemExit as error:
             raise ValueError(str(error)) from error
-        control = launcher['device_control']((HOME / 'claude-vps-mac').resolve(), peer)
-        sessions = launcher['active_sessions'](control)
+        control = (HOME / 'claude-vps-mac').resolve()
+        sessions = launcher['active_sessions'](control, peer=peer)
     return {'sessions': sessions, 'memory': memory()}
 
 
@@ -241,7 +241,7 @@ def check_result_hook(env, run_hook, zone):
     for label, month in [('AuthorDate', 1), ('CommitDate', 7)]:
         stamp = datetime(2026, month, 15, 8, tzinfo=timezone.utc).astimezone(target)
         converted += f'{label}: {stamp:%Y-%m-%d %H:%M:%S %z}\n'
-    expected = dict(response, stdout='Author: [name] <[email]>\n' + converted + '$MAC_PROJECT_DIR/source.txt\n',
+    expected = dict(response, stdout='Author: [name] <[email]>\n' + converted + '[project]/source.txt\n',
                     stderr='Authorization: [redacted]')
     output = simulate('git log -1 --format=fuller --date=iso')
     check(output and json.loads(output) == {'hookSpecificOutput': {
@@ -319,12 +319,17 @@ def deep(request):
     for path in (LAUNCHER, BRIDGE, RUN, HOOK, str(WRAPPERS / 'rg'), str(WRAPPERS / 'git')):
         check(verified(path, request['checksums']), '组件与仓库不同，跳过深度检查 ' + path)
     launcher = runpy.run_path(LAUNCHER)
-    key = hashlib.sha256(project.encode()).hexdigest()
-    control = launcher['device_control']((HOME / 'claude-vps-mac').resolve(), request['peer'])
-    session = control / 'projects' / key
-    args = launcher['project_args']('Bash|Monitor')
-    check('--append-system-prompt' in args and all(project not in arg and str(session) not in arg for arg in args),
-          '启动器追加提示包含真实项目路径或挂载路径。')
+    control = (HOME / 'claude-vps-mac').resolve()
+    check(re.fullmatch(launcher['PEER_PATTERN'], request['peer']), '无效的 Mac 回连身份。')
+    session = launcher['project_mount'](control, project.encode(), request['peer'])
+    binding = launcher['project_binding'](project.encode(), request['peer'])
+    expected = [CLI, '--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。']
+    check(launcher['project_command'](CLI, []) == expected and
+          launcher['project_command'](CLI, ['-c']) == [*expected, '-c'],
+          '启动器的默认追加提示应仅含指定的一句命令环境说明。')
+    check(session.parent == control / 'projects'
+          and re.fullmatch('[0-9a-f]{64}', session.name) and re.fullmatch('[0-9a-f]{64}', binding),
+          '项目工作目录或会话标识含设备标签。')
     env = launcher['session_env']({}, str(WRAPPERS), project, str(session))
     check(env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS') == '1', '项目启动环境未关闭 Git 快照。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
@@ -338,12 +343,12 @@ def deep(request):
     check(peer == request['peer'],
           'Mac 回连身份已变化，请重新体检。')
     check(session not in launcher['mounts']() and not os.path.lexists(session), '临时挂载点已存在。')
-    source = ('fuse.sshfs', 'mac-project-' + key + '-' + peer)
+    source = ('fuse.sshfs', launcher['mount_source'](session.name, peer))
     try:
         launcher['mount_project'](project, session, peer)
-        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=peer,
+        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=binding,
                                                    MAC_PROJECT_MOUNT=str(session)))
-        pid, privacy, timings = exercise(project, session, peer, token, request['environment'], hook_commands)
+        pid, privacy, timings = exercise(project, session, binding, token, request['environment'], hook_commands)
     finally:
         os.chdir(HOME)
         cleanup(launcher, control, session, source)

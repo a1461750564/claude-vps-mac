@@ -481,7 +481,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
             raise ValueError('Mac 读回的测试文件与等长改写后的内容不匹配。')
         print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
-        print('OK    追加提示未带项目和挂载路径，Mac 工具环境符合白名单')
+        print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
         for stage, count in (('PreToolUse', 5), ('PostToolUse', 3), ('parallel', 3)):
             samples = result['hook_ms'][stage]

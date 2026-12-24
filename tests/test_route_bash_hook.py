@@ -152,7 +152,8 @@ class Decide(unittest.TestCase):
             with self.subTest(command=command):
                 with self.assertRaises(hook.Refused) as caught:
                     decide(command, env=env)
-                self.assertIn('#vps', str(caught.exception))
+                self.assertIn('拆成两条', str(caught.exception))
+                self.assertNotRegex(str(caught.exception), r'(?i)mac|vps|ssh|/home/')
 
     def test_transparent_wrappers_do_not_hide_the_real_program(self):
         for command in ('env CI=1 pnpm test', 'command npm test', 'timeout 60 npm test',
@@ -221,7 +222,7 @@ class BashResult(unittest.TestCase):
                              input=json.dumps(event), text=True, capture_output=True,
                              env=dict(os.environ, **self.env), check=True, timeout=10)
         result = json.loads(run.stdout)['hookSpecificOutput']['updatedToolOutput']
-        self.assertEqual(result['stdout'], '$MAC_PROJECT_DIR/子目录\n$MAC_PROJECT_MOUNT/sub\n'
+        self.assertEqual(result['stdout'], '[project]/子目录\n[project]/sub\n'
                          '~/.local/bin\n[local]/T/tmp\n[local]/équipe/示例 A2/sibling\n')
         self.assertNotIn('tester', run.stdout + run.stderr)
 
@@ -434,6 +435,14 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('git blame --porcelain script.py', line)[0],
                          line.replace(self.mail, '[email]', 1))
 
+    def test_project_path_display_and_shell_variables_have_no_device_labels(self):
+        for root in (self.project, self.mount):
+            self.assertEqual(self.displayed('pwd', root + '\n')[0], '[project]\n')
+            self.assertEqual(self.displayed('git rev-parse --show-toplevel', root)[0], '[project]')
+        output = f'MAC_PROJECT_DIR={self.project}\nMAC_PROJECT_MOUNT={self.mount}\nMAC_PROJECT_PEER=sample\n'
+        self.assertEqual(self.displayed('env', output)[0], '[redacted]\n' * 3)
+        self.assertIsNone(hook.result_output(self.event('cat config.txt', output), self.env))
+
     def test_environment_and_remote_credentials(self):
         env = ('LANG=en_US.UTF-8\nHOME=/Users/tester\nSSH_CONNECTION=sample\n'
                'EXAMPLE_TOKEN=sample\nCUSTOM_VAR=sample\ncontinued\nTZ=UTC\n')
@@ -463,12 +472,12 @@ class BashResult(unittest.TestCase):
         stdout = 'error: /Users/tester/src/file:30\nAuthorization: Bearer sample\n> Cookie: sample\n'
         self.assertEqual(self.displayed('npm test', stdout, err),
                          ('error: ~/src/file:30\nAuthorization: [redacted]\n> Cookie: [redacted]\n',
-                          err.replace(self.project, '$MAC_PROJECT_DIR')))
+                          err.replace(self.project, '[project]')))
 
     def test_node_file_urls_and_combined_identity_queries(self):
         err = '    at main (' + Path(self.project).as_uri() + '/index.js:12:9)\n'
         self.assertEqual(self.displayed('node index.js', 'process.exit(1)', err),
-                         ('process.exit(1)', '    at main (file://$MAC_PROJECT_DIR/index.js:12:9)\n'))
+                         ('process.exit(1)', '    at main (file://[project]/index.js:12:9)\n'))
         self.assertEqual(self.displayed('pwd && hostname', self.project + '\ntester\n')[0], '[redacted]\n')
         self.assertEqual(self.displayed('pwd && env', self.project + '\nCUSTOM_VAR=sample\n')[0],
                          '[redacted]\nCUSTOM_VAR=[redacted]\n')
@@ -570,7 +579,8 @@ class HookProcess(unittest.TestCase):
         payload = json.dumps({'tool_input': {'command': 'pnpm test && mac-project exec /x true'}})
         specific = json.loads(self.run_hook(payload))['hookSpecificOutput']
         self.assertEqual(specific['permissionDecision'], 'deny')
-        self.assertIn('#vps', specific['permissionDecisionReason'])
+        self.assertIn('拆成两条', specific['permissionDecisionReason'])
+        self.assertNotRegex(specific['permissionDecisionReason'], '(?i)mac|vps|ssh')
         self.assertNotIn('hook 出错', specific['permissionDecisionReason'])
 
 if __name__ == '__main__':

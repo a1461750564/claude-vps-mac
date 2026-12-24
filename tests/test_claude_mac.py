@@ -13,6 +13,7 @@ from helpers import Exec, ROOT, load
 
 claude_mac = load('scripts/vps/claude-mac.py', 'claude_mac')
 PEER = 'a' * 64
+HINT = ['--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。']
 
 
 class TooBroad(unittest.TestCase):
@@ -28,7 +29,7 @@ class TooBroad(unittest.TestCase):
 
 
 class StateDirectory(unittest.TestCase):
-    def run_project_session(self, linked, *cli_args):
+    def run_project_session(self, linked, *cli_args, hint=True):
         project = '/Volumes/示例盘/示例项目/demo app'
         previous = os.getcwd()
         with tempfile.TemporaryDirectory() as temporary:
@@ -57,7 +58,7 @@ class StateDirectory(unittest.TestCase):
                         claude_mac.main()
                     expected = session.resolve()
                     self.assertEqual(Path.cwd(), expected)
-                    release.assert_called_once_with(actual.resolve(), expected)
+                    release.assert_called_once_with(actual.resolve(), expected, PEER)
                     mount.assert_called_once_with(project, expected, PEER)
                     env = execute.call_args[0][2]
                     self.assertEqual(env['MAC_PROJECT_MOUNT'], str(expected))
@@ -65,10 +66,7 @@ class StateDirectory(unittest.TestCase):
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
                     self.assertEqual(env['CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS'], '1')
                     args = execute.call_args[0][1]
-                    prompt = args[args.index('--append-system-prompt') + 1]
-                    # Leave snapshot policy to Claude Code, including on resume.
-                    self.assertEqual(args[1:], ['--append-system-prompt', prompt, *cli_args])
-                    self.assertIn('#vps', prompt)
+                    self.assertEqual(args[1:], (HINT if hint else []) + list(cli_args))
                     for path in (project, str(expected), '示例盘', 'demo app'):
                         self.assertNotIn(path, ' '.join(args))
             finally:
@@ -79,6 +77,16 @@ class StateDirectory(unittest.TestCase):
 
     def test_state_alias_preserves_actual_mount_and_session_paths(self):
         self.run_project_session(True, '-c')
+
+    def test_explicit_prompt_passes_through_once(self):
+        for options in [('--append-system-prompt', '只检查测试', '--resume', 'sample'),
+                        ('--system-prompt=自定义',), ('--system-prompt-file', 'rules.md'),
+                        ('-c', '--append-system-prompt-file=extra.md')]:
+            with self.subTest(options=options):
+                self.run_project_session(False, *options, hint=False)
+
+    def test_prompt_flag_after_option_terminator_is_user_text(self):
+        self.run_project_session(False, '--', '--append-system-prompt')
 
     def test_resume_keeps_cli_snapshot_default_and_respects_explicit_override(self):
         for options in [('--continue',), ('--resume', 'example-session'),
@@ -283,7 +291,7 @@ class MountHealth(unittest.TestCase):
     def test_foreign_mount_never_unmounted(self):
         foreign = {self.session: ('fuse.sshfs', 'another-source')}
         with mock.patch.object(claude_mac, 'mounts', return_value=foreign), mock.patch('subprocess.run') as run:
-            claude_mac.release_idle_mounts(self.session.parent.parent, None)
+            claude_mac.release_idle_mounts(self.session.parent.parent, None, PEER)
             with self.assertRaisesRegex(RuntimeError, '其他文件系统'):
                 claude_mac.mount_project(self.project, self.session, PEER)
         run.assert_not_called()
@@ -328,15 +336,11 @@ class SessionEnv(unittest.TestCase):
     wrappers = '/home/claude/.local/libexec/claude-mac'
     base = {'PATH': '/home/claude/.local/bin:/usr/bin', 'HOME': '/home/claude'}
 
-    def test_prompt_distinguishes_paths_and_describes_display_only_metadata(self):
-        for matcher in ('Bash', 'Bash|Monitor'):
-            with self.subTest(matcher=matcher):
-                prompt = claude_mac.project_args(matcher)[-1]
-                self.assertEqual('Monitor' in prompt, matcher == 'Bash|Monitor')
-                self.assertIn('命令中优先使用项目相对路径', prompt)
-                self.assertIn('原生文件工具使用绝对路径', prompt)
-                for marker in ('$MAC_PROJECT_DIR', '[redacted]', '[name]', '[email]', 'VPS 时区', '不要据此改写文件'):
-                    self.assertIn(marker, prompt)
+    def test_automatic_prompt_is_only_the_command_hint_and_absent_from_example(self):
+        self.assertEqual(claude_mac.project_command('claude', []), ['claude', *HINT])
+        sample = (ROOT / 'examples/CLAUDE.md').read_text().lower()
+        for marker in ('mac', 'vps', 'ssh', 'hook', '挂载', '设备'):
+            self.assertNotIn(marker, sample)
 
     def test_cli_does_not_inherit_client_ssh_details_or_forwarded_agent(self):
         keys = ('SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SSH_AUTH_SOCK')

@@ -25,9 +25,9 @@ Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README
 
 ### 续接旧会话
 
-从 v1.1.1 起，启动器保留 `--append-system-prompt`，不再传入 `--system-prompt-snapshot off`。在默认模式下，Claude Code 首次请求时保存系统提示，之后用 `claude -c`、`claude --continue` 或 `claude --resume` 续接时复用已保存的内容。手动指定的 CLI 选项仍会传给 Claude Code。[官方续接规则](https://code.claude.com/docs/en/cli-reference#system-prompt-flags-in-resumed-conversations)
+启动器默认通过 `--append-system-prompt` 追加一句命令环境说明，不关闭系统提示快照。手动指定系统提示或追加提示（含文件形式）时，启动器原样传递参数，不再加上默认说明。默认情况下，Claude Code 首次请求时保存系统提示，之后用 `claude -c`、`claude --continue` 或 `claude --resume` 续接时可能复用已保存的内容。[官方续接规则](https://code.claude.com/docs/en/cli-reference#system-prompt-flags-in-resumed-conversations)
 
-- 桥接脚本更新后，已运行的进程仍用原启动参数。正常退出再打开即可使用新启动器。已有快照的会话会在下一次压缩后采用新的追加说明，新会话可立即使用。
+- 旧进程、已有快照和聊天记录可能保留旧说明。用新会话验证启动行为，并单独核对全局和项目规则。
 - 更改工具定义、系统提示或先前消息都可能使后续思考块失效。快照可减少其中一类变化，无法找回已丢弃的内容。详见[历史思考的前缀检查](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking/prefix-checks)。
 - 系统提示快照与[自动 Git 快照](#自动注入的上下文)用途不同。后者仍然关闭。Bash 返回中的占位符和换算日期只用于显示，具体范围见[返回脱敏](#bash-返回脱敏)。
 
@@ -80,7 +80,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 | 检查 | 如何看结果 |
 | --- | --- |
-| 启动参数与环境 | 追加提示包含测试项目或挂载绝对路径，或项目启动环境未设置关闭 Git 快照时失败。不会读取账号邮箱或历史会话。 |
+| 启动参数与环境 | 检查新建和 `-c` 续聊时默认只追加指定的一句，项目工作目录和会话绑定不含设备标签，自动 Git 快照已关闭。不会读取个人规则、账号邮箱或历史会话。 |
 | Bash 返回 | 通过已安装脚本模拟三次 `PostToolUse`。`git log` 样例应替换项目根、虚构姓名、邮箱和认证头，按 VPS 时区换算 1 月的作者时间和 7 月的提交者时间，`cat` 的同一份样例必须原样保留，`git config --get user.name` 应返回 `[redacted]`。失败时不记录通过。 |
 | Hook 耗时 | 按注册的启动方式在 VPS 单独计时。五次 `PreToolUse`、三次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 在 Mac 的 Bash 内核对导出变量，除 `HOME`、`PATH`、四项时区语言、Bash 自身和桥接路径变量外，有额外导出项就失败。不返回私人变量的名称和值。 |
@@ -97,7 +97,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 | 来源 | 仍需注意的内容 |
 | --- | --- |
-| 项目启动器 | 追加提示保留 Mac、SSHFS、macOS、Bash 版本和 `#vps` 路由规则，方便选择正确命令。不含真实项目与挂载路径。 |
+| 项目启动器 | 默认只追加「当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。」命令自动路由，手动指定的 `#vps` 仍有效。CLI 进程保留桥接所需的路径与项目绑定，详见[双机工作目录](architecture.md#两台-mac-如何分开)。 |
 | 官方 CLI | 仍可能提供 Linux 环境、VPS 工作目录和日期。账号邮箱 `userEmail` 与 Git 姓名、邮箱来源不同，关闭 Git 快照不处理账号信息。[官方更新日志](https://code.claude.com/docs/en/changelog) |
 | 用户或项目配置 | 检查 `CLAUDE.md`、自动记忆、技能、其他 Hook、MCP 和插件提供的说明或附加内容。只保留工作必要的信息。项目不能替第三方组件过滤这些输入。 |
 
@@ -109,7 +109,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 | 常见命令 | 模型看到的结果 |
 | --- | --- |
-| `pwd`、`realpath`、`git rev-parse --show-toplevel` | 项目根显示为 `$MAC_PROJECT_DIR`，挂载根显示为 `$MAC_PROJECT_MOUNT`。保留相对路径和行号，常见用户主目录前缀显示为 `~`。后续操作优先用相对路径。 |
+| `pwd`、`realpath`、`git rev-parse --show-toplevel` | 项目根和挂载根统一显示为 `[project]`。保留子路径和行号，常见用户主目录前缀显示为 `~`。`[project]` 仅供显示，命令仍使用实际路径或相对路径。 |
 | `git config user.name`、`git config user.email` | 直接查询姓名显示 `[redacted]`，常见邮箱显示 `[email]`。配置列表的姓名值显示 `[name]`。 |
 | `git log`、`git show` 提交头、`git var`、`git shortlog`、`git blame` | 常见姓名和邮箱显示为 `[name]`、`[email]`，保留标准提交号、补丁和 blame 源码列。指定 `%an`、`%cn` 等姓名格式时，整行元数据可能显示为 `[identity]`。带补丁的结果经筛选可能丢失边界，`git show --format=…` 后的对象哈希也可能指向文件内容。这些情况优先保留原文。 |
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
@@ -294,6 +294,8 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 - 状态路径：保留原目录和实际挂载路径，按上节建立名称链接；不要直接改名或搬移 projects，改变 cwd 身份会影响会话恢复。
 
 ## 升级部署
+
+**减少自动提示的版本**　先退出项目会话再升级。A 和单机项目的路径不变。如果 B 已用过旧的 `devices/b-…/projects/` 挂载路径，先正常卸载其空闲挂载。新版 B 的工作目录会改变，`claude -c` 可能找不到原历史。提前记录该项目会话 ID，按需用 `claude --resume <会话ID>` 核对。升级不会移走或删除原会话。尚未接入 B 时无需迁移。
 
 ### 从 v1.1.1 升到 v1.2.0
 

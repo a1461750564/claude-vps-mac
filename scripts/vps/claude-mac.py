@@ -16,6 +16,7 @@ CACHE_OPTIONS = (
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
 )
 PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
+PROJECT_HINT = '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。'
 
 
 def check_settings(settings, source):
@@ -205,17 +206,39 @@ def owned(point, mount):
 
 
 def device_control(control, peer):
-    """Keep the original Mac's cwd for --continue. Scope B's mounts, locks and PIDs together."""
+    """Keep session PID records and the startup lock private to the selected device."""
     if not re.fullmatch(PEER_PATTERN, peer):
         raise ValueError('无效的 Mac 回连身份')
     return control / 'devices' / peer if peer.startswith('b-') else control
 
 
-def release_idle_mounts(control, current):
+def project_binding(project, peer):
+    """Only the bridge needs the device label. Scope the CLI's binding to one project."""
+    if peer.startswith(('a-', 'b-')):
+        return hashlib.sha256(peer.encode() + b'\0' + project).hexdigest()
+    return peer
+
+
+def project_mount(control, project, peer):
+    """Both devices use projects/<hash>. A keeps its original path for --continue."""
+    if peer.startswith('b-'):
+        project = project_binding(project, peer).encode() + b'\0' + project
+    return control / 'projects' / hashlib.sha256(project).hexdigest()
+
+
+def mount_source(key, peer):
+    # Keep the existing single-Mac source. Do not put A/B labels in mount tables.
+    return 'mac-project-' + key + '-' + project_binding(key.encode(), peer)
+
+
+def release_idle_mounts(control, current, peer):
     """Only normal unmounts of our own idle projects, never a lazy detach."""
     projects = control / 'projects'
     for point, mount in mounts().items():
         if point.parent != projects or point == current or not owned(point, mount):
+            continue
+        # A and B now share a parent directory. Never clean the other device's mounts.
+        if mount[1] != mount_source(point.name, peer):
             continue
         try:
             with (control / 'mounts' / (point.name + '.lock')).open('a') as lock:
@@ -246,7 +269,7 @@ def probe_mount(session):
 def mount_project(project, session, peer):
     """Keep cwd/history stable. Only the mount source changes when the peer changes."""
     key = session.name
-    source = 'mac-project-' + key + '-' + peer
+    source = mount_source(key, peer)
     expected = ('fuse.sshfs', source)
     locks = session.parent.parent / 'mounts'
     locks.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -288,7 +311,8 @@ def mount_project(project, session, peer):
             transport = {}
             if peer.startswith(('a-', 'b-')):
                 options.append('ssh_command=/usr/local/bin/mac-project sftp')
-                transport['env'] = dict(os.environ, MAC_PROJECT_PEER=peer, MAC_PROJECT_DIR=project,
+                transport['env'] = dict(os.environ, MAC_PROJECT_PEER=project_binding(project.encode(), peer),
+                                        MAC_PROJECT_DIR=project,
                                         MAC_PROJECT_MOUNT=str(session))
             alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
             mounted = subprocess.run(
@@ -306,18 +330,16 @@ def mount_project(project, session, peer):
             raise RuntimeError('项目挂载已消失或来源不一致，拒绝使用 VPS 本地目录。')
 
 
-def project_args(matcher):
-    """Keep local paths in the routing layer, out of the appended prompt."""
-    tools = 'Bash 和 Monitor' if matcher == 'Bash|Monitor' else 'Bash'
-    return ['--append-system-prompt',
-            '当前目录是用户所选 Mac 项目的 SSHFS 实时读写挂载。原生文件工具直接操作当前目录，'
-            '文件立即写回 Mac。命令中优先使用项目相对路径，原生文件工具使用绝对路径。'
-            + tools + ' 的 shell 命令由 hook 自动在 Mac 对应目录执行（macOS、/bin/bash 3.2、'
-            'BSD 命令行工具，可用 rg；命令中的挂载路径会换成 Mac 路径），不必再写 mac-project。'
-            '确需在 VPS 本地执行时在命令首行或末行末尾加 #vps。单独的 cd 在 VPS 执行以保持当前目录，'
-            'export 等 shell 状态不跨命令保留。Bash 输出中的本机用户名、项目路径和 Git 姓名邮箱会替换为 '
-            '[redacted]、$MAC_PROJECT_DIR、[name]、[email] 等占位符，Git 时间换算为 VPS 时区，'
-            '这些不是原文，不要据此改写文件。通用操作规则见 ~/.claude/CLAUDE.md。']
+def project_command(cli, args):
+    """Leave explicit prompt choices intact. Routing does not depend on this hint."""
+    check_overrides(args)
+    for arg in args:
+        if arg == '--':
+            break
+        if arg.partition('=')[0] in ('--system-prompt', '--system-prompt-file',
+                                     '--append-system-prompt', '--append-system-prompt-file'):
+            return [cli, *args]
+    return [cli, '--append-system-prompt', PROJECT_HINT, *args]
 
 
 def session_env(environ, wrappers, project=None, mount=None):
@@ -347,10 +369,10 @@ def session_env(environ, wrappers, project=None, mount=None):
     return env
 
 
-def active_sessions(control, proc=Path('/proc'), *, prune=False):
+def active_sessions(control, proc=Path('/proc'), *, prune=False, peer=''):
     """Look up only PIDs registered by our launcher. A random ID handles PID reuse."""
     sessions = []
-    directory = control / 'session-pids'
+    directory = (device_control(control, peer) if peer else control) / 'session-pids'
     try:
         records = list(directory.iterdir())
     except FileNotFoundError:
@@ -372,21 +394,23 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False):
         project = next((f.split(b'=', 1)[1] for f in fields if f.startswith(b'MAC_PROJECT_DIR=/')), None)
         if not project:
             continue
-        mount = control / 'projects' / hashlib.sha256(project).hexdigest()
+        mount = project_mount(control, project, peer)
         if b'MAC_PROJECT_MOUNT=' + os.fsencode(mount) in fields:
             sessions.append({'pid': int(process.name), 'project': os.fsdecode(project)})
     return sorted(sessions, key=lambda item: (item['project'], item['pid']))
 
 
-def launch_session(control, argv, env):
+def launch_session(control, argv, env, *, peer=''):
     # Serialize the final check through exec. Python closes the lock on exec,
     # so neither the CLI nor its children keep a lock during the conversation.
-    with (control / 'sessions.lock').open('a') as lock:
+    records = device_control(control, peer) if peer else control
+    records.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with (records / 'sessions.lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        directory = control / 'session-pids'
+        directory = records / 'session-pids'
         directory.mkdir(mode=0o700, exist_ok=True)
         try:
-            active = active_sessions(control, prune=True)
+            active = active_sessions(control, prune=True, peer=peer)
         except OSError as error:
             # The conflict check is advisory. Never present missing visibility as an idle project.
             print('提醒：无法确认其他会话，请自行核对并发写入。%s' % error, file=sys.stderr)
@@ -461,23 +485,21 @@ def main():
         peer = checked.stdout.strip()
         if checked.returncode or not re.fullmatch(PEER_PATTERN, peer):
             raise SystemExit('VPS 回连 Mac 失败，未启动 Claude。' + (checked.stderr.strip() or '身份核验未通过'))
-        control = device_control(control, peer)
-        session = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
+        session = project_mount(control, project.encode(), peer)
         try:
             mount_project(project, session, peer)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             raise SystemExit('Mac 项目挂载检查失败，未启动 Claude。%s' % error)
         try:
-            check_overrides(args)
+            command = project_command(claude_args[0], args)
         except (OSError, RuntimeError, ValueError) as error:
             raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
-        release_idle_mounts(control, session)
+        release_idle_mounts(control, session, peer)
         env = session_env(base, wrappers, project, str(session))
-        env['MAC_PROJECT_PEER'] = peer
-        claude_args += project_args(matcher)
+        env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
         if not {'--version', '-v', '--help', '-h'} & set(args):
-            return launch_session(control, claude_args + args, env)
-        os.execve(claude_args[0], claude_args + args, env)
+            return launch_session(control, command, env, peer=peer)
+        os.execve(command[0], command, env)
     finally:
         os.close(directory)
 

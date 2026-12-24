@@ -41,7 +41,7 @@ def check_nested_shell(command, mount):
             else:
                 break  # A script filename, not a string of commands.
             if unsafe:
-                raise SystemExit('mac-run: 嵌套 shell 请使用相对路径或 "$MAC_PROJECT_DIR"，未执行命令。')
+                raise SystemExit('嵌套 shell 请使用项目相对路径，命令未执行。')
 
 
 def map_paths(command, mount, project):
@@ -74,7 +74,7 @@ def map_paths(command, mount, project):
                                or not quote and command.startswith(('<<', "$'", '$"'), index)):
             # Nested shells, expansions and here-documents have separate
             # quoting rules. Never guess where a redirected write will land.
-            raise SystemExit('mac-run: 复杂 Bash 语法中的挂载路径无法安全替换，请使用相对路径或 "$MAC_PROJECT_DIR"。')
+            raise SystemExit('无法安全解析这条命令中的绝对路径，请使用项目相对路径。')
         elif char in ("'", '"') and quote in ('', char):
             quote = '' if quote else char
         elif char == '/' and prefix.match(command, index):
@@ -84,7 +84,7 @@ def map_paths(command, mount, project):
             continue
         index += 1
     if quote:
-        raise SystemExit('mac-run: 命令中的引号未闭合，未替换挂载路径。')
+        raise SystemExit('命令中的引号未闭合，请检查路径。')
     return ''.join(result) + command[start:]
 
 
@@ -92,8 +92,7 @@ def plan(project, mount, cwd, command):
     """Return the Mac directory and command for a Bash call made from cwd."""
     rel = os.path.relpath(cwd, mount)
     if rel == '..' or rel.startswith('../'):
-        raise SystemExit('mac-run: 当前目录不在 Mac 项目挂载内，命令未执行（没有回落到 VPS）。'
-                         '先 cd 回项目目录；确需在 VPS 本地执行时在命令末尾加 #vps。')
+        raise SystemExit('当前目录在项目外，命令未执行。请先回到项目目录。')
     target = project if rel == '.' else project + '/' + rel
     # Absolute paths the model sees are mount paths; they do not exist on the Mac.
     # Both variables follow the same mapping, so "$MAC_PROJECT_DIR" works there too.
@@ -106,7 +105,7 @@ def main():
     project = os.environ.get('MAC_PROJECT_DIR', '')
     mount = os.environ.get('MAC_PROJECT_MOUNT', '')
     if not project.startswith('/') or not mount.startswith('/') or len(sys.argv) != 2:
-        raise SystemExit('mac-run: 当前不是 Mac 项目会话，命令未执行。')
+        raise SystemExit('请先打开项目，命令未执行。')
     target, command = plan(project, mount, os.getcwd(), sys.argv[1])
     os.execv('/usr/local/bin/mac-project', ['/usr/local/bin/mac-project', 'exec', target, command])
 

@@ -230,7 +230,7 @@ mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short
 
 登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
 
-在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。在 Claude 项目会话内，这条命令只返回 `system: Darwin`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
+在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。在 Claude 项目会话内，这条命令通过时只返回 `OK`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
 
 ## 5. CLI 设置与全局规则
 
@@ -274,7 +274,7 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 
 遥测字段为原部署选择；不使用 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC` 总开关。遥测关闭可能影响部分远程功能开关，应按实际版本验证。
 
-把 `examples/CLAUDE.md` 中工作流段落合并到现有全局规则，不整份替换其他约定。技能按需要单独安装到 `~/.claude/skills`，本仓库不打包第三方技能。项目 AGENTS.md/CLAUDE.md 的加载行为按 CLI 版本配置，原部署用内置 instructionFiles 选项，非链路成立的前提。
+无需写入全局规则即可使用项目路由。[项目约定示例](../examples/CLAUDE.md)可按需选用。已有 `~/.claude/CLAUDE.md` 可能包含旧的设备和网络说明，升级不会替你删改。技能按需要单独安装到 `~/.claude/skills`，本仓库不打包第三方技能。项目 AGENTS.md/CLAUDE.md 的加载行为取决于 CLI 配置。
 
 ## 6. 本项目所需的端口
 
