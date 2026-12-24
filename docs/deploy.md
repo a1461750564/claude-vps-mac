@@ -1,6 +1,6 @@
 # 从准备到首次验收
 
-[文档导航](README.md) · [部署前确认](#部署前确认) · [向导开始前](#向导开始前) · [使用向导](#使用向导) · [分步安装](#分步安装) · [已有部署升级](operations.md#升级部署)
+[文档导航](README.md) · [部署前确认](#部署前确认) · [向导开始前](#向导开始前) · [使用向导](#使用向导) · [分步安装](#分步安装) · [接入第二台 Mac](#接入第二台-mac) · [已有部署升级](operations.md#升级部署)
 
 完成后，在 Mac 项目目录输入 `claude`，对话和模型请求由 VPS 上的官方 Claude Code 处理。文件、依赖、构建与测试仍使用 Mac 上原有的项目目录。
 
@@ -13,7 +13,7 @@
 | Claude 出口 | **CLI 安装前的必做项：** 核实实际出口 IP 及地区，配置匹配的服务器时区和语言（UTF-8），确认时钟同步，再固定 CLI 会话环境。未核实就不继续安装或登录。[配置步骤](setup-vps.md#配置-claude-出口的时区与语言) |
 | 连接与登录 | 两台机器加入同一 tailnet，准备双向 SSH 授权和已核对的主机公钥。Claude 由使用者在 VPS 上登录自己的账号。先准备 SSH，Mosh 可选。 |
 
-每套部署配对一台 Mac 和一台 VPS。用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
+先部署一台 Mac 和一台 VPS。v1.2.0 支持同一个人的第二台 Mac 复用这台 VPS。每台 Mac 的用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
 **项目环境**　启动器不把项目和挂载路径写入追加提示。Mac 项目命令从登录环境仅继承 `HOME` 和 `PATH`，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，用开发账号核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。常见 Git 提交时间按 VPS 用户设置中的 `env.TZ` 换算，不用改 Git 配置或 Mac 系统时区。若两项 Hook 已按当前模板注册，升级脚本即可，无需重复注册。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
 
@@ -23,7 +23,7 @@
 
 ## 安装与验收
 
-在 Mac 上用 Git 获取目标版本。以下命令以 v1.1.1 为例，使用前请在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认标签。安装器依赖 `.git` 读取版本和检查本地修改，请保留仓库元数据。
+在 Mac 上用 Git 获取目标版本。以下命令以单机版 v1.1.1 为例，使用前请在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认标签。双机需要包含 v1.2.0 功能的版本。安装器依赖 `.git` 读取版本和检查本地修改，请保留仓库元数据。
 
 ```bash
 git clone --branch v1.1.1 https://github.com/a1461750564/claude-vps-mac.git
@@ -86,6 +86,42 @@ Mac 启动器仍装在当前用户下，只有 VPS 回连使用开发账号。�
 6. **在临时项目完成验收。** 按 [首次验收](operations.md#首次验收) 核对实际终端入口、Mac 回连读写和 `cvm doctor`。先用 `claude-ssh` 验证挂载、实际运行环境和真实工具调用；配置 Mosh 后，再用 `claude` 复验。`doctor` 会复查 VPS 时钟同步、系统时区和语言与 Claude 用户配置的一致性，实际出口和会话内的环境仍须人工验证。
 
 分步流程中的 `cvm install` 管理桥接脚本、启动器、链接和安装记录。官方 CLI 的安装与登录、SSH 授权、连接放行和用户设置由上面的步骤完成。已有部署先核对现状，保留原文件；替换时按安装清单与备份逐项回退。
+
+## 接入第二台 Mac
+
+原来的 Mac 记为 A，新加入的记为 B。两台都在自己的项目目录输入 `claude`。回连目标由 VPS 根据本次 SSH 的 Tailscale 来源自动选定，启动器里只填 VPS 地址。两台共享同一个 VPS 账号、Claude 登录、全局权限设置、额度和内存。只接入你自己信任的机器。
+
+### 1. 先保留 A 的环境
+
+1. 在 A 上按[升级步骤](operations.md#升级部署)升级 A 和 VPS，完成单机体检。在 B 上准备同一版本的干净仓库。旧版 VPS 固定回连 A，接入完成前不要从 B 启动项目。
+2. A 和 B 都用各自的设备身份加入 VPS 所在的 tailnet。确认两个 Tailscale IPv4 不同。两台都要直接连 VPS 的 Tailscale IPv4，不能通过另一台 Mac 跳转。新版启动器和维护命令会禁用 SSH 跳板。若用过跳板，先核对并关闭旧的专用复用连接。Tailscale 自己使用中继不影响此要求。
+3. B 按 [Mac 准备](setup-mac.md#1-私网与远程登录)配置远程登录和工具，准备[管理和日常 SSH](setup-mac.md#3-mac-到-vps-的管理入口)。使用 B 自己的密钥，VPS 只追加对应公钥，保留 A 的授权。建议给每台的日常公钥分别加 `from="该机的 Tailscale IPv4"` 限制。不要复制私钥、账号密码或 Claude 凭据。
+4. B 已有启动器时，先核对[私有 JSON](setup-mac.md#4-准备启动器配置)和两个 SSH 别名。管理与日常入口都要指向这台 VPS，日常入口使用 `session_ssh_alias`。向导沿用已有 JSON，不会替你改掉指向旧服务器的配置。
+
+### 2. 准备 VPS 到 B 的回连
+
+保留 A 的 `Host mac-project` 和密钥。按 [VPS 回连步骤](setup-vps.md#4-vps-到-mac-的-ssh)为 B 单独准备以下内容。向导不创建 SSH 授权。
+
+| 在哪里 | 需要做什么 |
+| --- | --- |
+| VPS 的 `claude` 用户 | 如果还没有专用密钥，在该用户下运行 `ssh-keygen -t ed25519 -f ~/.ssh/claude_mac_2_ed25519 -N '' -C claude-vps-to-mac-2`。已有文件先核验，不能覆盖。 |
+| B 的项目账号 | 只把上一步的 `.pub` 公钥按[来源限制](setup-mac.md#2-授权-vps-公钥)追加给 B，允许 VPS 使用普通命令和 SFTP。 |
+| VPS 的 `claude` 用户 | 将 [第二个 Host 块](../examples/vps-ssh-second.config)合并到 `~/.ssh/config`，填写 B 的地址和回连账号。核实 B 本机的主机公钥，在 `~/.ssh/claude_mac_2_known_hosts` 中按 `claude-mac-project-2 ssh-ed25519 <已核对的公钥内容>` 登记。配置、私钥和该文件权限设为 600。 |
+
+用 `ssh -G mac-project-2` 核对生效的目标、账号和主机密钥别名。再用 `ssh -o BatchMode=yes mac-project-2 'uname -s && id -un'` 确认返回 Darwin 和 B 的预期账号。只检查 B，无需切换 A 的别名。
+
+### 3. 从 B 运行接入向导
+
+在 B 的仓库目录逐条运行。若回连使用独立开发账号，两条命令都加 `--mac-user dev`，把 `dev` 换成 B 的账号短名。
+
+```bash
+scripts/cvm setup --add-mac --dry-run
+scripts/cvm setup --add-mac
+```
+
+预览会联网核对 B 的实际来源、回连账号、仓库访问、VPS 环境、版本和脚本。正式确认前先在 A 用 `/exit` 退出项目会话，停止后台任务。向导会检查 A 的活跃会话，备份 VPS 的 `~/claude-vps-mac/mac-connection.json`，将原登记保留为 `primary`、B 加为 `secondary`，再安装 B 的本机入口。它不重装 VPS 脚本或 CLI，不重写个人偏好和 Hook。[双机登记示例](../examples/mac-connection-dual.json)
+
+若登记完成后 B 安装中断，先核对终端显示的备份和已完成步骤。相同登记可以重新预览并继续，已有 B 不会被第三台覆盖。最后在 **A、B 各自** 运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`，确认各自显示 Mac A 或 Mac B，再做[同路径并发验收](operations.md#双机验收与回退)。
 
 ## 后续维护
 

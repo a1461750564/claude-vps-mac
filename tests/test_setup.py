@@ -361,6 +361,11 @@ class Wizard(unittest.TestCase):
 
     def transport(self, config, action, data, capture):
         self.assertEqual(config, launcher.load_config(CONFIG))
+        if action == 'status':
+            self.actions.append(action)
+            return subprocess.CompletedProcess([], 0, json.dumps(dict(
+                commit=data['commit'], pending=None, files={'bridge': '正常'},
+                matches_repository=self.report.get('matches', True))), '')
         self.assertEqual(action, 'setup')
         self.actions.append(data['action'])
         if data['action'] == 'peer':
@@ -522,6 +527,32 @@ class Wizard(unittest.TestCase):
         self.assertEqual(self.run_setup(), 1)
         self.assertIn('未确认 Claude 登录', self.output)
         self.doctor.assert_called_once()
+
+    def test_add_mac_preview_and_confirmation_do_not_install_shared_files_or_settings(self):
+        self.facts['installed'] = True
+        self.report.update({'add-plan': {'new_peer': True}, 'add-mac': {'backup': 'backup'}})
+        self.answers = self.answers[:6] + ['setup']
+        self.assertEqual(self.run_setup(True, extra=['--add-mac']), 0, self.output)
+        self.assertEqual(self.actions, ['inspect', 'add-plan', 'status'])
+        self.assertFalse(self.path.exists())
+        self.actions.clear()
+        self.assertEqual(self.run_setup(extra=['--add-mac']), 0, self.output)
+        self.assertEqual(self.actions, ['inspect', 'add-plan', 'status', 'add-mac', 'auth'])
+        self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
+                         [('mac', True), ('mac', True), ('mac', False)])
+        self.doctor.assert_called_once()
+
+    def test_add_mac_stops_before_writes_for_older_vps_or_no_daily_entry(self):
+        self.facts['installed'] = True
+        self.report.update({'add-plan': {'new_peer': True}, 'matches': False})
+        self.assertEqual(self.run_setup(extra=['--add-mac']), 1, self.output)
+        self.assertIn('升级', self.output)
+        self.assertFalse(self.path.exists())
+        self.path.write_text(json.dumps(CONFIG))
+        self.assertEqual(self.run_setup(extra=['--add-mac']), 1, self.output)
+        self.assertIn('session_ssh_alias', self.output)
+        self.install.assert_not_called()
+        self.doctor.assert_not_called()
 
     def test_dedicated_mac_login_uses_actual_account_and_rejects_root(self):
         account = mock.Mock(pw_name='developer', pw_uid=503, pw_dir='/Volumes/Home/dev')

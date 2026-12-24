@@ -47,6 +47,11 @@ class Temporary(unittest.TestCase):
 
 
 class Files(Temporary):
+    def test_status_distinguishes_other_healthy_version_from_matching_repository(self):
+        self.assertEqual(self.apply(), 0)
+        self.assertTrue(files.status(self.payload())['matches_repository'])
+        self.assertFalse(files.status(self.payload('new'))['matches_repository'])
+
     def test_upgrade_rollback_and_uninstall_preserve_adopted_native_symlink(self):
         self.entry.parent.mkdir()
         self.entry.symlink_to('../native')
@@ -460,6 +465,9 @@ class Detach(Temporary):
             server.detach(self.request)
         self.mountinfo.write_text('1 2 3:4 / %s/claude-vps-mac/projects/1234 rw - fuse.sshfs x rw\n' %
                                   str(self.root).replace(' ', r'\040'))
+        with self.assertRaisesRegex(ValueError, '挂载'):
+            server.detach(self.request)
+        self.mountinfo.write_text(self.mountinfo.read_text().replace('/projects/', '/devices/b-test/projects/'))
         with self.assertRaisesRegex(ValueError, '挂载'):
             server.detach(self.request)
         self.assertEqual(files.read(self.settings), self.combined)

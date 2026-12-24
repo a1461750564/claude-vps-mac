@@ -15,6 +15,7 @@ CACHE_OPTIONS = (
     'dir_cache=yes', 'dcache_timeout=2', 'direct_io', 'sshfs_sync',
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
 )
+PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
 
 
 def check_settings(settings, source):
@@ -25,6 +26,8 @@ def check_settings(settings, source):
     env = settings.get('env', {})
     if not isinstance(env, dict):
         raise RuntimeError('%s 的 env 必须为 JSON 对象。' % source)
+    if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION')):
+        raise RuntimeError('%s 不能覆盖 Mac 路由变量。' % source)
     if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
         raise RuntimeError('%s 的 env 与项目会话关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % source)
     for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
@@ -137,7 +140,9 @@ def check_routing(cli, *, diagnostic=False):
         raise RuntimeError('Bash 路由 Hook 必须同步、无条件，并设置 onFailure 为 block。')
     # session_env overrides the inherited Git flag before exec. Settings
     # files, unlike the parent shell, can reintroduce a conflicting value.
-    check_settings({'env': dict(os.environ, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS='1')}, '启动环境')
+    inherited = dict(os.environ, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS='1')
+    inherited.pop('SSH_CONNECTION', None)  # supplied by sshd, never by settings
+    check_settings({'env': inherited}, '启动环境')
     managed = Path('/etc/claude-code')
     for path in [managed / 'managed-settings.json', *(managed / 'managed-settings.d').glob('*.json')]:
         if path.is_file():
@@ -196,7 +201,14 @@ def mounts():
 def owned(point, mount):
     key = point.name
     return (re.fullmatch('[0-9a-f]{64}', key) is not None and mount[0] == 'fuse.sshfs'
-            and re.fullmatch('mac-project-' + key + '(?:-[0-9a-f]{64})?', mount[1]) is not None)
+            and re.fullmatch('mac-project-' + key + '(?:-' + PEER_PATTERN + ')?', mount[1]) is not None)
+
+
+def device_control(control, peer):
+    """Keep the original Mac's cwd for --continue. Scope B's mounts, locks and PIDs together."""
+    if not re.fullmatch(PEER_PATTERN, peer):
+        raise ValueError('无效的 Mac 回连身份')
+    return control / 'devices' / peer if peer.startswith('b-') else control
 
 
 def release_idle_mounts(control, current):
@@ -237,7 +249,7 @@ def mount_project(project, session, peer):
     source = 'mac-project-' + key + '-' + peer
     expected = ('fuse.sshfs', source)
     locks = session.parent.parent / 'mounts'
-    locks.mkdir(mode=0o700, exist_ok=True)
+    locks.mkdir(mode=0o700, parents=True, exist_ok=True)
     with (locks / (key + '.lock')).open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         mount = mounts().get(session)
@@ -267,15 +279,21 @@ def mount_project(project, session, peer):
             session.mkdir(mode=0o700, parents=True, exist_ok=True)
             if any(session.iterdir()):
                 raise RuntimeError('项目挂载目录非空，请先核对，未覆盖文件。')
-            options = ','.join([
+            options = [
                 'fsname=' + source, 'idmap=user', 'reconnect',
                 'BatchMode=yes', 'ConnectTimeout=10',
                 'ServerAliveInterval=10', 'ServerAliveCountMax=2',
                 *CACHE_OPTIONS, 'nodev', 'nosuid',
-            ])
+            ]
+            transport = {}
+            if peer.startswith(('a-', 'b-')):
+                options.append('ssh_command=/usr/local/bin/mac-project sftp')
+                transport['env'] = dict(os.environ, MAC_PROJECT_PEER=peer, MAC_PROJECT_DIR=project,
+                                        MAC_PROJECT_MOUNT=str(session))
+            alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
             mounted = subprocess.run(
-                ['/usr/bin/sshfs', 'mac-project:' + project, str(session), '-o', options],
-                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35,
+                ['/usr/bin/sshfs', alias + ':' + project, str(session), '-o', ','.join(options)],
+                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, **transport,
             )
             if mounted.returncode:
                 raise RuntimeError('SSHFS 挂载失败：' + mounted.stderr.strip())
@@ -420,7 +438,17 @@ def main():
             return
     # The ordinary user's Claude settings choose the default permission mode.
     # Explicit flags supplied by the caller retain the native CLI's precedence.
-    if project is not None:
+    if project is None:
+        os.chdir(control)
+        os.execve(claude_args[0], claude_args + args, env)
+    # Enrollment takes an exclusive lock on the same directory. Independent
+    # launches share it only until exec, including the session PID registration.
+    try:
+        directory = os.open(control, os.O_RDONLY)
+    except OSError as error:
+        raise SystemExit('VPS 回连 Mac 失败，无法访问登记目录。%s' % error)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH)
         try:
             checked = subprocess.run(
                 ['/usr/local/bin/mac-project', 'check', project],
@@ -431,8 +459,9 @@ def main():
         except subprocess.TimeoutExpired:
             raise SystemExit('VPS 回连 Mac 超时，请检查 Mac 是否在线、SSH 和 Tailscale 是否可用。')
         peer = checked.stdout.strip()
-        if checked.returncode or not re.fullmatch('[0-9a-f]{64}', peer):
+        if checked.returncode or not re.fullmatch(PEER_PATTERN, peer):
             raise SystemExit('VPS 回连 Mac 失败，未启动 Claude。' + (checked.stderr.strip() or '身份核验未通过'))
+        control = device_control(control, peer)
         session = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
         try:
             mount_project(project, session, peer)
@@ -448,9 +477,9 @@ def main():
         claude_args += project_args(matcher)
         if not {'--version', '-v', '--help', '-h'} & set(args):
             return launch_session(control, claude_args + args, env)
-    else:
-        os.chdir(control)
-    os.execve(claude_args[0], claude_args + args, env)
+        os.execve(claude_args[0], claude_args + args, env)
+    finally:
+        os.close(directory)
 
 
 if __name__ == '__main__':

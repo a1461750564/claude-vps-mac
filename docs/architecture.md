@@ -41,12 +41,26 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 2. 通过 Tailscale 私网预检 OpenSSH 连接。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
 3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
 4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
-5. 按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
+5. 先按设备选择状态目录，再按 Mac 项目路径 SHA256 选择稳定挂载点。挂载来源另带地址、端口、主机密钥别名、账号和主目录的摘要。它用于识别登记变化，主机身份仍由 SSH 固定公钥验证。启动后续命令时复核该摘要。
 6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
 启动器在追加提示中解释相对路径和工具路由，不再写入 Mac 项目路径或 VPS 挂载点。CLI 进程环境仍保留两项路径供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。已有会话历史不会重写。
 
 状态目录默认是 `~/claude-vps-mac`。启动器解析符号链接后，以实际路径确定挂载点；已有部署可将这个名称链接到原状态目录，保留会话身份。不要直接搬移正在使用的挂载目录，升级步骤见[操作手册](operations.md#已有部署的状态目录)。
+
+### 两台 Mac 如何分开
+
+双机登记下，VPS 从启动 SSH 的 `SSH_CONNECTION` 读取来源。Mosh 也按建立会话时的 SSH 来源选择，恢复终端时不重新选设备。两台都不传目标别名。发起地址匹配 `primary` 用 `mac-project`，匹配 `secondary` 用 `mac-project-2`。缺少来源、来源未登记、地址重复、从公网进入都会停止。原单机登记仍支持公网对话回退，通过 Tailscale 连接的其他 Mac 不会自动接管它。
+
+| 项目 | Mac A | Mac B |
+| --- | --- | --- |
+| 设备身份 `MAC_PROJECT_PEER` | `a-<摘要>` | `b-<摘要>` |
+| 状态目录（相对原目录） | `.`，原有 cwd 保留 | `devices/b-<摘要>/` |
+| SSH 连接复用路径 | `~/.ssh/cvm-a-%C` | `~/.ssh/cvm-b-%C` |
+
+项目挂载、锁、活跃会话和空闲挂载清理都限定在各自的状态目录。工具从会话继承身份，并核对项目路径和挂载目录。双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一身份。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
+
+启动器和维护命令使用直连 SSH，以免把跳板当成发起机器。排查不同版本的行为时可对照 [Mosh 服务端的 SSH 来源与子进程启动](https://github.com/mobile-shell/mosh/blob/master/src/frontend/mosh-server.cc) 和 [SSHFS 3.7.3 的 ssh_command 处理](https://github.com/libfuse/sshfs/blob/sshfs-3.7.3/sshfs.c#L3680-L3698)。
 
 ## 工具如何运行
 

@@ -8,15 +8,17 @@
 
 让 Claude 修一个 Bug，改动会直接出现在 Mac 的编辑器里。它用本机已有的依赖跑测试，你可以用 `git diff` 查看结果。**项目只保留一份，无需同步。**
 
-官方 Claude Code 在 VPS 上登录、保存会话，模型请求走 VPS 的网络。Tailscale 只负责连通这两台机器，Mac 日常上网仍走原来的网络。使用期间，Mac 要保持唤醒，项目盘也要在线。
+官方 Claude Code 在 VPS 上登录、保存会话，模型请求走 VPS 的网络。Tailscale 负责连通 Mac 和 VPS，Mac 日常上网仍走原来的网络。使用期间，发起会话的 Mac 要保持唤醒，项目盘也要在线。
 
 > **权限与隐私**　建议让 VPS 回连[独立的 Mac 标准账号](docs/setup-mac.md#独立开发账号)，只授权需要的项目。日常账号继续使用原来的终端和启动器。共用账号时，Bash 也能访问该账号可读的其他文件。文件内容和命令输出可能进入会话记录及模型上下文。
 
-**[v1.1.1](CHANGELOG.md#111--2026-12-22)**　升级后继续聊同一个项目时，启动器让 Claude Code 沿用会话保存的系统提示，减少因提示变化而丢失历史思考的风险。[续接说明](docs/operations.md#续接旧会话) · [从旧版升级](docs/operations.md#升级部署)
+**v1.2.0 开发版 · [两台 Mac 共用一台 VPS](docs/deploy.md#接入第二台-mac)**　在哪台 Mac 输入 `claude`，VPS 就回连哪台。两台可以同时工作，即使项目路径完全相同，也各自读写、搜索、跑测试和续聊。无需手动切换 IP。
+
+双机只接受已登记的 Tailscale 来源。设备无法识别或回连失败时会停止，不会改连另一台。适用于同一个人的两台可信 Mac，Claude 登录、额度、全局配置和 VPS 资源共用。[使用边界与验收](docs/operations.md#双机验收与回退)
 
 ## 快速开始
 
-已有部署请先看[升级步骤](docs/operations.md#升级部署)。第一次安装按下面三步进行。每套部署连接一台 Mac 和一台 VPS。
+已有部署请先看[升级步骤](docs/operations.md#升级部署)。第一次安装先配好一台 Mac 和一台 VPS，需要时再[接入第二台](docs/deploy.md#接入第二台-mac)。
 
 ### 1. 准备两台机器
 
@@ -31,7 +33,7 @@
 
 ### 2. 在 Mac 下载并预览
 
-在 [GitHub 发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认目标标签后，在 Mac 终端用 Git 下载对应版本。以下命令以 `v1.1.1` 为例。安装器需要 Git 版本记录，请保留 `.git` 目录。
+在 [GitHub 发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认目标标签后，在 Mac 终端用 Git 下载对应版本。以下命令以单机版 `v1.1.1` 为例。双机需使用包含 v1.2.0 功能的同一份干净提交。安装器需要 Git 版本记录，请保留 `.git` 目录。
 
 ```bash
 git clone --branch v1.1.1 https://github.com/a1461750564/claude-vps-mac.git
@@ -118,14 +120,15 @@ claude-mosh     # 临时尝试 Mosh
 | 命令 | 用途 |
 | --- | --- |
 | `scripts/cvm status` | 查看双向连接、两端版本、CLI 版本和上次深检结果 |
-| `scripts/cvm sessions` | 查看活跃项目、会话和 VPS 可用内存 |
+| `scripts/cvm setup --add-mac --dry-run` | 在第二台 Mac 预检回连和本机安装，保留 VPS 现有设置 |
+| `scripts/cvm sessions` | 查看本机的活跃项目、会话和 VPS 可用内存 |
 | `scripts/cvm doctor` | 检查启动器、脚本、账号和路由设置 |
 | `scripts/cvm doctor --deep` | 在临时项目验证两端协作 |
 | `scripts/cvm upgrade --dry-run` | 预览两端脚本将如何更新 |
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**升级到 v1.1.1**　退出项目会话并备份个人设置，按[完整升级步骤](docs/operations.md#升级部署)操作。
+**升级到 v1.2.0**　从第一台 Mac 升级共享 VPS。单机用户保留原登记文件和启动方式。双机用户再从第二台 Mac 运行接入向导。[完整升级步骤](docs/operations.md#升级部署)
 
 - 已使用 v1.1.0 的两项 Hook，先用 `scripts/cvm upgrade --dry-run` 预览。此次只需更新桥接文件，不用重新配置模型或 Hook。
 - 从 v1.0.0 升级，先用 `scripts/cvm setup --dry-run` 预览，再用 `scripts/cvm setup` 合并两项 Hook。独立回连账号沿用原来的 `--mac-user` 参数。也可[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)。
@@ -152,7 +155,7 @@ claude-mosh     # 临时尝试 Mosh
 
 **终端能对话，为什么项目打不开？**
 
-对话和项目访问分别由两台机器发起。公网 SSH 只能临时接通对话，VPS 回连 Mac 仍需要 Tailscale。确认 Mac 已唤醒、项目盘在线，再看[诊断顺序](docs/operations.md#诊断顺序)。
+单机可临时用公网 SSH 接通对话，VPS 回连 Mac 仍需要 Tailscale。双机要从各自的 Tailscale 地址发起连接，公网入口无法选择设备。确认 Mac 已唤醒、项目盘在线，再看[诊断顺序](docs/operations.md#诊断顺序)。
 
 **怎么确认升级后还能正常改代码？**
 

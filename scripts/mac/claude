@@ -47,7 +47,10 @@ def load_config(config=None, *, include_mosh=False):
 
 
 def ssh_options(host_key, daily):
-    options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no']
+    # The VPS binds a project to the source of this connection. A jump host
+    # (even the other registered Mac) would become the apparent caller.
+    options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no',
+               '-o', 'ProxyCommand=none']
     if daily:
         # Never reuse the management master, even with a shared ControlPath in Host *.
         options += ['-o', 'User=claude', '-o', 'ControlPath=~/.ssh/claude-session-%C',

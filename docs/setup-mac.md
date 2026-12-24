@@ -87,6 +87,8 @@ no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 __MAC_SESSI
 
 ## 4. 准备启动器配置
 
+[两台 Mac 共用 VPS](deploy.md#接入第二台-mac)时，两份 `tailscale_host` 都填 VPS 的私网 IPv4。各自的日常 SSH 使用本机密钥。VPS 按 SSH 来源自动回连，启动器无需填写 Mac 地址或设备编号。双机模式下即使启动器尝试了公网 SSH，服务端也会拒绝从公网发起项目会话。
+
 首次使用[部署向导](deploy.md#使用向导)可跳过手动建文件，仍需用下方 SSH 命令验证管理入口。向导仅在文件缺失且确认安装时创建它。
 
 手动配置时，在本仓库目录中执行。已有 `launcher.json` 时先核对并按键更新，不整份覆盖。

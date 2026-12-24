@@ -14,6 +14,8 @@ from zoneinfo import ZoneInfo
 STATE = pathlib.Path.home() / 'claude-vps-mac/mac-connection.json'
 SETTINGS = pathlib.Path.home() / '.claude/settings.json'
 SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ForwardAgent=no']
+TAILNET = ipaddress.ip_network('100.64.0.0/10')
+ALIASES = {'': 'mac-project', 'a-': 'mac-project', 'b-': 'mac-project-2'}
 
 
 def tool_environment():
@@ -31,20 +33,85 @@ def tool_environment():
     return zone, lang, lc_all, language
 
 
+def unique_keys(pairs):
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError('登记含重复字段')
+    return data
+
+
+def peer_slot(identity):
+    return identity[:2] if identity[:2] in ALIASES else ''
+
+
+def select_mac(data, peer):
+    """Only sshd's original connection selects a new session. Tools inherit its binding."""
+    dual = 'primary' in data or 'secondary' in data
+    if dual and set(data) != {'primary', 'secondary'}:
+        raise ValueError('双 Mac 需要且仅允许 primary 和 secondary 两项登记')
+    devices = {'a-': data['primary'], 'b-': data['secondary']} if dual else {'': data}
+    sources = {}
+    for slot, device in devices.items():
+        user, home, address = device['user'], device['home'], device['tailscale_ip']
+        if not (device['transport'] == 'tailscale' and isinstance(user, str) and user
+                and isinstance(home, str) and home.startswith('/') and isinstance(address, str)
+                and ipaddress.IPv4Address(address) in TAILNET):
+            raise ValueError('需要 Tailscale 地址、用户名和绝对 home 路径')
+        if address in sources:
+            raise ValueError('两台 Mac 的 Tailscale 地址不能相同')
+        sources[address] = slot
+
+    connection = os.environ.get('SSH_CONNECTION', '').split()
+    if peer is not None and peer_slot(peer) not in devices:
+        raise ValueError('会话绑定的 Mac 登记已变化，请重开会话')
+    if dual:
+        if peer is None and any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'CVM_SESSION_ID')):
+            raise ValueError('项目会话缺少 Mac 身份')
+        if peer is None or connection:
+            if (len(connection) != 4 or connection[0] not in sources
+                    or ipaddress.IPv4Address(connection[2]) not in TAILNET
+                    or not all(p.isdecimal() and 0 < int(p) <= 65535 for p in connection[1::2])):
+                raise ValueError('双 Mac 只接受已登记的 Tailscale 直连来源，请检查 SSH_CONNECTION')
+            slot = sources[connection[0]]
+            if peer is not None and slot != peer_slot(peer):
+                raise ValueError('SSH 来源与会话绑定的 Mac 不符')
+        else:
+            slot = peer_slot(peer)
+        if peer is not None:
+            project = os.environ.get('MAC_PROJECT_DIR', '')
+            control = STATE.parent.resolve()
+            if slot == 'b-':
+                control = control / 'devices' / peer
+            expected = control / 'projects' / hashlib.sha256(project.encode()).hexdigest()
+            if not project.startswith('/') or os.environ.get('MAC_PROJECT_MOUNT') != str(expected):
+                raise ValueError('Mac 身份与项目挂载不匹配，未执行命令')
+    else:
+        # Keep legacy public SSH recovery, but never send an unregistered tailnet client to A.
+        if (len(connection) == 4 and ipaddress.ip_address(connection[0]) in TAILNET
+                and connection[0] not in sources):
+            raise ValueError('此 Mac 尚未登记，请核对来源或使用 cvm setup --add-mac')
+        slot = ''
+    return slot, devices[slot]
+
+
+def ssh_options(slot):
+    # A shared ControlPath in Host * must never reuse the other Mac's master.
+    return [*SSH, '-o', 'ControlPath=~/.ssh/cvm-' + slot + '%C', '-o', 'ProxyCommand=none'] if slot else SSH
+
+
 def registration(data=None):
     """Validate the alias used by both the command bridge and SSHFS before connecting."""
+    peer = os.environ.get('MAC_PROJECT_PEER')
     try:
         if data is None:
-            data = json.loads(STATE.read_text())
+            data = json.loads(STATE.read_text(), object_pairs_hook=unique_keys)
+        slot, data = select_mac(data, peer)
         user, home, address = data['user'], data['home'], data['tailscale_ip']
-        if not (data['transport'] == 'tailscale' and isinstance(user, str) and user
-                and isinstance(home, str) and home.startswith('/') and isinstance(address, str)
-                and ipaddress.IPv4Address(address) in ipaddress.ip_network('100.64.0.0/10')):
-            raise ValueError('需要 Tailscale 地址、用户名和绝对 home 路径')
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit('Mac 登记文件 mac-connection.json 无效：%s' % error)
+    alias = ALIASES[slot]
     try:
-        config = subprocess.run([*SSH, '-G', 'mac-project'], stdin=subprocess.DEVNULL,
+        config = subprocess.run([*ssh_options(slot), '-G', alias], stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=5)
     except (OSError, subprocess.TimeoutExpired) as error:
         raise SystemExit('无法检查 mac-project SSH 配置：%s' % error)
@@ -52,13 +119,13 @@ def registration(data=None):
         raise SystemExit('mac-project SSH 配置错误：' + config.stderr.strip())
     fields = dict(pair for pair in (line.split(None, 1) for line in config.stdout.splitlines()) if len(pair) == 2)
     if fields.get('user') != user or fields.get('hostname') != address:
-        raise SystemExit('Mac 登记与 ssh -G mac-project 的 user 或 hostname 不一致，未连接。')
+        raise SystemExit('Mac 登记与 ssh -G %s 的 user 或 hostname 不一致，未连接。' % alias)
     if (fields.get('stricthostkeychecking') not in ('yes', 'true')
             or not fields.get('hostkeyalias') or not fields.get('port')):
         raise SystemExit('请按配置模板固定 Mac 主机密钥并启用 StrictHostKeyChecking yes。')
     identity = [address, fields['port'], fields['hostkeyalias'], user, home]
-    digest = hashlib.sha256(json.dumps(identity).encode()).hexdigest()
-    if os.environ.get('MAC_PROJECT_PEER', digest) != digest:
+    digest = slot + hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+    if peer is not None and peer != digest:
         raise SystemExit('Mac 登记或 SSH 目标在会话中变更，未执行命令。请核对配置并重开会话。')
     return user, home, digest
 
@@ -87,6 +154,8 @@ if len(sys.argv) == 3:
             try:
                 settings = json.loads(path.read_text())
                 env = settings.get('env', {})
+                if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION')):
+                    sys.exit('%s 的 env 不能覆盖 Mac 路由变量。' % name)
                 if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
                     sys.exit('%s 的 env 与关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % name)
                 if settings.get('disableAllHooks') or any(
@@ -188,6 +257,15 @@ finish(code if code >= 0 else 128 - code)
 def main(proposed=None):
     action = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]
+    if action == 'sftp':
+        # sshfs invokes this transport again on reconnect. Ignore its SSH argv,
+        # recheck the original binding and request only the SFTP subsystem.
+        if not re.fullmatch('[ab]-[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
+            raise SystemExit('SSHFS 缺少双 Mac 会话身份。')
+        _, _, identity = registration()
+        slot = identity[:2]
+        os.execv(SSH[0], [*ssh_options(slot), '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
+                          '-s', ALIASES[slot], 'sftp'])
     if not (action == 'check' and len(args) <= 1 or action == 'exec' and len(args) == 2):
         raise SystemExit('Usage: mac-project check [PROJECT] | mac-project exec /absolute/project/path "command"')
     if args:
@@ -208,7 +286,8 @@ def main(proposed=None):
     command = 'exec ' + shlex.join(['/usr/bin/python3', '-I', '-c', program, user, home, *args])
     # Streams and exit status remain those of the Mac command.
     remote = 'exec /bin/zsh -lc ' + shlex.quote(command)
-    os.execv(SSH[0], [*SSH, 'mac-project', remote])
+    slot = peer_slot(identity)
+    os.execv(SSH[0], [*ssh_options(slot), ALIASES[slot], remote])
 
 
 if __name__ == '__main__':

@@ -241,6 +241,7 @@ def status(payload):
             files[name] = '未接管'
     labels = [item['commit'] for item in versions(state)]
     return {'commit': manifest.get('commit'), 'installed_at': manifest.get('installed_at'),
+            'matches_repository': expected == {name: info['value'] for name, info in targets.items()},
             'manifest_digest': digest(json.dumps(manifest, sort_keys=True).encode()) if manifest else None,
             'files': files, 'versions': sorted(name for name in labels if labels.count(name) == 1),
             'pending': pending and pending['operation']}

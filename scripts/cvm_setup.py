@@ -1,5 +1,6 @@
 """Interactive setup on the Mac. Keep admin SSH and Claude sign-in under the user's control."""
 import argparse
+import hashlib
 import json
 import os
 import pwd
@@ -78,12 +79,14 @@ def preferences(examples, interactive):
 
 
 def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snapshot, installation_plans,
-           dry_run, mac_user):
+           dry_run, mac_user, add_mac):
     interactive = sys.stdin.isatty()
     if not interactive and not dry_run:
         raise ValueError('写入前需本人确认，请使用交互终端，自动检查可用 --dry-run。')
     print('[1/6] 检查 Mac 和管理入口')
     settings, proposed = local_check(launcher, interactive)
+    if add_mac and not settings[4]:
+        raise ValueError('第二台 Mac 请先配置独立的 session_ssh_alias，见 docs/setup-mac.md。')
     config = settings[:3]
     try:
         owner = pwd.getpwuid(os.getuid())
@@ -143,15 +146,29 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
             'tailscale_ip': facts['source_ip']}
     request.update(env=env, installed=facts['installed'], peer=peer, project=str(root),
                    bridge=(root / 'scripts/vps/mac-project.py').read_text())
-    request.update(remote('peer'))
+    if add_mac:
+        request['launcher_hash'] = hashlib.sha256((root / 'scripts/vps/claude-mac.py').read_bytes()).hexdigest()
+    request.update(remote('add-plan' if add_mac else 'peer'))
+    change = '将备份并增加第二台' if add_mac else '将创建'
     print('回连 Darwin 已核对 %s@%s %s，部署仓库可读，%s mac-connection.json。' %
-          (peer['user'], peer['tailscale_ip'], peer['home'], '将创建' if request['new_peer'] else '沿用'))
-    print('[4/6] 预览官方 CLI 和两端桥接文件')
-    print('沿用现有 CLI，正式执行时核对版本。' if facts['installed'] else
-          '将用 claude 普通账号从 https://claude.ai/install.sh 安装官方 CLI。')
+          (peer['user'], peer['tailscale_ip'], peer['home'], change if request['new_peer'] else '沿用'))
     # Reuse the exact preview bytes. Installing the official CLI can take
     # minutes, during which even a clean checkout can change to another HEAD.
     plans = installation_plans()
+    if add_mac:
+        print('[4/6] 只预览本机安装，核对共享 VPS 版本')
+        response = vps(config, 'status', plans['vps'], capture=True)
+        if response.returncode:
+            raise ValueError(response.stderr.strip() or '无法读取 VPS 安装记录。')
+        status = json.loads(response.stdout)
+        if (not status['matches_repository'] or status['pending'] or not status['files']
+                or any(detail != '正常' for detail in status['files'].values())
+                or status['commit'] != plans['mac']['commit']):
+            raise ValueError('请先从第一台 Mac 将 VPS 升级到本仓库版本并核对 status。')
+    else:
+        print('[4/6] 预览官方 CLI 和两端桥接文件')
+        print('沿用现有 CLI，正式执行时核对版本。' if facts['installed'] else
+              '将用 claude 普通账号从 https://claude.ai/install.sh 安装官方 CLI。')
     print('桥接版本', plans['mac']['commit'])
     before = {} if dry_run else deployment_snapshot(config, plans)
 
@@ -159,11 +176,11 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         return install(target, dry_run=preview, adopt=False, config=config, snapshot=before.get(target),
                        prepared=plans[target], revision=revision)
 
-    for target in ('mac', 'vps'):
+    for target in (('mac',) if add_mac else ('mac', 'vps')):
         if install_bridge(target, True):
             raise ValueError('请先核对上面的文件冲突或连接问题。向导不接管已有文件，见 docs/deploy.md。')
 
-    print('[5/6] 选择偏好并核对写入范围')
+    print('[5/6] 核对写入范围')
     print('Git、搜索加速随桥接启用。普通模式下改写的 Bash 命令需确认。未选的偏好保留现状。')
     mosh_ready = bool(shutil.which('mosh')) and facts['mosh']
     if proposed is not None:
@@ -173,19 +190,23 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         print('沿用已有 launcher.json。')
     if not mosh_ready:
         print('两端 Mosh 未配齐，请用 claude-ssh。')
-    examples = root / 'examples'
-    choices = preferences(examples, interactive)
-    template = json.loads((examples / 'claude-settings.json').read_text())
-    request.update(choices=choices, group=template['hooks']['PreToolUse'][0],
-                   post=template['hooks']['PostToolUse'][0])
-    plan = remote('plan')
-    request['digest'] = plan['digest']
-    print('VPS settings.json', '将按键合并并备份已有文件。' if plan['changed'] else '内容已符合。')
-    print('项目会话关闭 Git 快照及内置提交和 PR 提示，保留实际提交身份。')
-    print('合并时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook。只迁移本项目的两条命令，改为直接执行 Python。所选偏好',
-          json.dumps(choices, indent=2, ensure_ascii=False))
-    if plan['bypass']:
-        print('注意：合并后该账号默认启用 bypassPermissions，包括已有设置。')
+    if add_mac:
+        print('共用现有 Claude 登录、权限、偏好和额度。仅登记 Mac B 和安装本机入口。'
+              '请先退出 Mac A 的会话，双机要求 Tailscale 直连。')
+    else:
+        examples = root / 'examples'
+        choices = preferences(examples, interactive)
+        template = json.loads((examples / 'claude-settings.json').read_text())
+        request.update(choices=choices, group=template['hooks']['PreToolUse'][0],
+                       post=template['hooks']['PostToolUse'][0])
+        plan = remote('plan')
+        request['digest'] = plan['digest']
+        print('VPS settings.json', '将按键合并并备份已有文件。' if plan['changed'] else '内容已符合。')
+        print('项目会话关闭 Git 快照及内置提交和 PR 提示，保留实际提交身份。')
+        print('合并时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook。只迁移本项目的两条命令，改为直接执行 Python。所选偏好',
+              json.dumps(choices, indent=2, ensure_ascii=False))
+        if plan['bypass']:
+            print('注意：合并后该账号默认启用 bypassPermissions，包括已有设置。')
     if dry_run:
         print('[6/6] 预览结束。未写入部署文件，未执行 CLI、登录或 doctor，实际验收待完成。')
         return 0
@@ -198,18 +219,21 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         raise ValueError('确认期间部署文件或安装记录已变化，请重新预检。')
     print('开始执行。若中途停止，请先核对已完成步骤和备份，再重新预检。')
     recheck()
-    prepared = remote('prepare')
-    request['digest'] = prepared['digest']
-    print('Claude Code', prepared['version'])
-    if prepared['backup']:
-        print('设置备份', prepared['backup'])
-    recheck()
-    if install_bridge('vps', False):
-        raise ValueError('VPS 桥接安装未完成，请核对安装输出。')
-    recheck()
-    configured = remote('configure')
+    if add_mac:
+        configured = remote('add-mac')
+    else:
+        prepared = remote('prepare')
+        request['digest'] = prepared['digest']
+        print('Claude Code', prepared['version'])
+        if prepared['backup']:
+            print('设置备份', prepared['backup'])
+        recheck()
+        if install_bridge('vps', False):
+            raise ValueError('VPS 桥接安装未完成，请核对安装输出。')
+        recheck()
+        configured = remote('configure')
     if configured['backup']:
-        print('设置备份', configured['backup'])
+        print('登记备份' if add_mac else '设置备份', configured['backup'])
     recheck()
     if proposed is not None:
         save_launcher(launcher.config_path(), proposed)
@@ -240,10 +264,11 @@ def setup(argv, root, launcher_module, vps, install, require_clean, doctor, depl
     parser = argparse.ArgumentParser(prog='scripts/cvm setup', description='从 Mac 引导安装 Claude 桥接，详见 docs/deploy.md。')
     parser.add_argument('--dry-run', action='store_true', help='检查双向 SSH，预览文件与设置，不安装或调用 Claude')
     parser.add_argument('--mac-user', help='VPS 回连的现有 Mac 开发账号，默认使用当前登录账号')
+    parser.add_argument('--add-mac', action='store_true', help='接入第二台 Mac，保留共享 VPS 脚本与个人配置')
     args = parser.parse_args(argv)
     try:
         return wizard(root, launcher_module(), vps, install, require_clean, doctor, deployment_snapshot,
-                      installation_plans, args.dry_run, args.mac_user)
+                      installation_plans, args.dry_run, args.mac_user, args.add_mac)
     except (EOFError, KeyboardInterrupt):
         print('向导已中止。若已确认执行，请核对已完成步骤。', file=sys.stderr)
     except (OSError, ValueError, subprocess.CalledProcessError) as error:

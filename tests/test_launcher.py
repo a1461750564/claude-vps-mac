@@ -96,6 +96,19 @@ class LoadConfig(unittest.TestCase):
 
 
 class Diagnosis(unittest.TestCase):
+    def test_openssh_does_not_route_through_another_mac(self):
+        for directive in ('ProxyJump other-mac', 'ProxyCommand ssh other-mac -W %h:%p'):
+            with self.subTest(directive=directive), tempfile.TemporaryDirectory() as directory:
+                path = os.path.join(directory, 'ssh.config')
+                with open(path, 'w') as handle:
+                    handle.write('Host *\n    ' + directive + '\n')
+                for daily in (None, 'DAILY'):
+                    result = subprocess.run(['/usr/bin/ssh', '-G', '-T', '-F', path,
+                                             *launcher.ssh_options('vps.example.net', daily),
+                                             '-o', 'HostName=' + CONFIG['tailscale_host'], daily or 'ADMIN'],
+                                            text=True, capture_output=True, check=True, timeout=5)
+                    self.assertNotIn('other-mac', result.stdout)
+
     def test_openssh_resolves_distinct_accounts_keys_and_control_sockets(self):
         with tempfile.TemporaryDirectory() as directory:
             path = os.path.join(directory, 'ssh.config')

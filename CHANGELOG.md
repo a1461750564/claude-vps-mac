@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### v1.2.0 · 双 Mac 共用 VPS
+
+- 按建立会话的 SSH 连接来源自动回连。SSHFS、Bash、Monitor、Git 和搜索沿用这次会话绑定的 Mac。双机模式拒绝未登记来源、公网入口和身份冲突，重连时重新核对身份。
+- 保留第一台的挂载路径与项目历史。第二台单独管理挂载、锁、活跃会话与空闲清理。`sessions` 按来源显示，`status` 和 `doctor --deep` 核验当前设备。
+- [接入向导](docs/deploy.md#接入第二台-mac)增加 `setup --add-mac`，备份原登记，复用现有 Claude 登录、设置和 VPS 脚本。单机部署可以继续用原配置。
+- 启动器和维护命令不再使用 SSH 跳板。依赖 `ProxyJump` 或 `ProxyCommand` 的自定义入口须先确认直连可用。
+
 ## [1.1.1] — 2026-12-22
 
 ### 修复

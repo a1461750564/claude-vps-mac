@@ -65,9 +65,15 @@ def memory(path=Path('/proc/meminfo')):
 
 def session_report(checksums):
     sessions = None
-    if verified(LAUNCHER, checksums):
+    if verified(LAUNCHER, checksums) and verified(BRIDGE, checksums):
         launcher = runpy.run_path(LAUNCHER)
-        sessions = launcher['active_sessions']((HOME / 'claude-vps-mac').resolve())
+        # Resolve the sshd source locally. Listing sessions needs no outgoing SSH or mount.
+        try:
+            _, _, peer = runpy.run_path(BRIDGE)['registration']()
+        except SystemExit as error:
+            raise ValueError(str(error)) from error
+        control = launcher['device_control']((HOME / 'claude-vps-mac').resolve(), peer)
+        sessions = launcher['active_sessions'](control)
     return {'sessions': sessions, 'memory': memory()}
 
 
@@ -90,7 +96,7 @@ def connection(checksums):
     if verified(BRIDGE, checksums):
         try:
             lines = invoke([BRIDGE, 'check']).splitlines()
-            peers = [line[6:] for line in lines if re.fullmatch(r'peer: [0-9a-f]{64}', line)]
+            peers = [line[6:] for line in lines if re.fullmatch(r'peer: (?:[ab]-)?[0-9a-f]{64}', line)]
             if 'system: Darwin' in lines and len(peers) == 1:
                 result.update(mac=True, peer=peers[0])
         except (OSError, ValueError, subprocess.TimeoutExpired):
@@ -314,7 +320,7 @@ def deep(request):
         check(verified(path, request['checksums']), '组件与仓库不同，跳过深度检查 ' + path)
     launcher = runpy.run_path(LAUNCHER)
     key = hashlib.sha256(project.encode()).hexdigest()
-    control = (HOME / 'claude-vps-mac').resolve()
+    control = launcher['device_control']((HOME / 'claude-vps-mac').resolve(), request['peer'])
     session = control / 'projects' / key
     args = launcher['project_args']('Bash|Monitor')
     check('--append-system-prompt' in args and all(project not in arg and str(session) not in arg for arg in args),
@@ -329,13 +335,14 @@ def deep(request):
         check(launcher['command_matches'](item, Path(HOOK), post), 'Hook 命令与模板不匹配。')
         hook_commands[stage] = launcher['hook_argv'](Path(HOOK), 'args' in item, post)
     peer = invoke([BRIDGE, 'check', project])
-    check(re.fullmatch('[0-9a-f]{64}', peer) and peer == request['peer'],
+    check(peer == request['peer'],
           'Mac 回连身份已变化，请重新体检。')
     check(session not in launcher['mounts']() and not os.path.lexists(session), '临时挂载点已存在。')
     source = ('fuse.sshfs', 'mac-project-' + key + '-' + peer)
     try:
         launcher['mount_project'](project, session, peer)
-        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=peer))
+        sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=peer,
+                                                   MAC_PROJECT_MOUNT=str(session)))
         pid, privacy, timings = exercise(project, session, peer, token, request['environment'], hook_commands)
     finally:
         os.chdir(HOME)

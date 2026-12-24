@@ -33,12 +33,26 @@ Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README
 
 ### 多会话与容量
 
-从 Mac 仓库运行 `scripts/cvm sessions`。使用新配置时只需日常 SSH，直接走 Tailscale，不启动 CLI、不新建挂载。输出按项目绝对路径分组，列出进程号和 VPS 可用内存。路径可能包含私人信息，对外分享前先遮盖。
+从 Mac 仓库运行 `scripts/cvm sessions`。使用新配置时只需日常 SSH，直接走 Tailscale，不启动 CLI、不新建挂载。输出按项目绝对路径分组，列出进程号和 VPS 可用内存。双机只列发起查询的 Mac 的会话。维护共享 VPS 前需在两台分别查看。路径可能包含私人信息，对外分享前先遮盖。
 
 - 同一目录开第二个会话，启动器和查询结果都会提示写入冲突。用不同工作树，或只让一个会话写入。提醒不会给文件加锁，也识别不了从不同子目录进入、编辑器或其他机器上的写入。
 - 只统计当前普通账号可见、由新版入口启动且带进程标识的项目会话。历史记录、空闲挂载和子进程不计入。进程退出后下次查询即消失。VPS 启动器与当前仓库不匹配时显示无法核实，先核对版本。
 - `MemAvailable` 低于 `MemTotal` 的 10% 时提示减少并发。这是经验提醒，不会结束进程。请在实际多开时再看内存，不能用空闲读数推算能开多少个 Claude。
 - `scripts/cvm doctor --deep` 在临时 SSHFS 挂载期间同时保持两个回连命令通道，采样 VPS 内存后关闭测试通道。失败时查 Mac 回连日志、连接复用和 [OpenSSH MaxSessions](https://man.openbsd.org/sshd_config#MaxSessions)。结果只代表当时能否并发执行两条命令，不测 SSH 连接上限。
+
+### 双机验收与回退
+
+[接入第二台 Mac](deploy.md#接入第二台-mac)后，A 和 B 各自运行 `scripts/cvm doctor --deep`，再运行 `scripts/cvm status`。看“VPS → Mac”显示的 A 或 B 是否与发起机器一致。深检用本机生成的随机内容验证挂载和工具读写，两次分别通过后，再验证并发。
+
+1. 两台各建一个**实际独立**的临时项目，绝对路径完全相同。各自创建 `device.txt`，A 写入 `only-A`，B 写入 `only-B`。不要使用同一个 SMB 共享目录。
+2. 在两个目录同时启动 `claude-ssh`。按需在真实会话里让 Claude 用 Read、Bash 和 Grep 分别读取标记，再用 Edit 为本机标记加上 `-ok`。真实对话会消耗额度。回到两台 Mac 的本地终端，确认各自只出现自己的标记。
+3. 分别运行 `scripts/cvm sessions`，同名目录不应互报并发冲突。退出 B 后，在 A 再读一次文件。B 再次进入时用 `claude -c` 核对项目历史。使用 Mosh 的机器再从 `claude-mosh` 验证一次。
+
+它们共用 VPS 的同一 Linux 用户和 Claude 全局数据。分开的工作目录可以区分日常续聊，手动指定其他会话 ID、跨项目读取、`#vps`、插件和共享设置仍可能跨设备生效。同一份网络盘文件也会互相影响。不要用于不互信的用户。
+
+**只撤回 B**　不要运行 `cvm uninstall`，它会撤掉共享 VPS 的桥接。两台退出会话和后台任务，在 VPS 正常卸载对应的空闲挂载，核对 `projects/` 和 `devices/*/projects/` 两处。关闭双机复用连接时，使用 `claude` 账号分别运行 `ssh -S ~/.ssh/cvm-a-%C -O exit mac-project` 和 `ssh -S ~/.ssh/cvm-b-%C -O exit mac-project-2`。另核对已建立的 B 登录连接、手动测试连接及授权。
+
+仅撤销 B 使用的双向 SSH 授权、配置和启动器，保留 A 的密钥。核对当前 `primary` 和接入向导输出的 `mac-connection.json.cvm-backup-*`，备份当前双机登记后，将 A 的有效登记还原为[原单机格式](../examples/mac-connection.json)，保持属主与权限。用 A 重新深检。若还需回退到 v1.1.1，须先恢复单机登记，旧脚本不认识双机格式。
 
 ## 维护命令
 
@@ -235,7 +249,7 @@ printf '%s\n' '{"model":{"display_name":"示例模型"}}' |
 
 1. 核对 Mac 在线、项目目录可访问，确认报错来自 SSH 入口、回连还是文件挂载。
 2. 查两端 `tailscale status` 和 `tailscale ping`，再验证实际 SSH。若 Tailscale 显示在线但 SSH 超时，用 Mac 的 `route -n get <目标 Tailscale IP>` 核对是否走隧道；若走本地网关，检查是否有其他 TUN 旁路覆盖 `100.64.0.0/10`。
-3. 查 VPS claude 用户的 `mac-project check`。登记错误时先对照 `ssh -G mac-project` 和 `mac-connection.json`，确认地址、用户名、主目录。再核对 Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。
+3. 查 VPS claude 用户的 `mac-project check`。双机从对应 Mac 经 Tailscale 直接登录，检查 `SSH_CONNECTION` 的第一项和第三项是否为该 Mac 和 VPS 的私网地址。A 对照 `ssh -G mac-project` 和 `primary`，B 对照 `ssh -G mac-project-2` 和 `secondary`。再核对登记中的地址、用户名、主目录、Mac 远程登录、公钥来源限制、固定主机密钥与 tailnet ACL。Mosh 下缺少来源时先用 `claude-ssh` 对照，不手填来源变量。
 4. 首条回复前等待很久时，核对 `command -v git #vps`。旧版自动 Git 快照可能等待 `git status`。从 v1.1.0 起，项目会话已关闭自动 Git 快照。若会话记录显示 Hook 慢，先对照[独立和并发耗时](#hook-耗时排查)，再排查其他 Hook 与 CLI 调度。对话卡顿用 claude-ssh 做对照，文件操作慢则分别测 Mac 直接执行、mac-project、SSHFS 同一工作负载。
 5. 查看 mosh-server 监听和端口池：VPS root 执行 ss -Hlun、pgrep -a mosh-server；核对是否只绑定 tailnet 地址。
 
@@ -280,6 +294,12 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 - 状态路径：保留原目录和实际挂载路径，按上节建立名称链接；不要直接改名或搬移 projects，改变 cwd 身份会影响会话恢复。
 
 ## 升级部署
+
+### 从 v1.1.1 升到 v1.2.0
+
+先在 A 正常退出项目会话，备份连接登记和个人设置。用包含双机功能的干净仓库运行 `scripts/cvm upgrade --dry-run`，核对目标后运行 `scripts/cvm upgrade`，再执行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。原单机登记继续有效。只用一台 Mac 到这里就完成了。
+
+要共用 VPS 时，按[接入第二台 Mac](deploy.md#接入第二台-mac)在 B 操作。以后升级共享脚本前两台都应退出会话，只从 A 升级一次 VPS 和 A。B 在同一版本的仓库运行 `scripts/cvm install mac --dry-run`，核对后再用 `scripts/cvm install mac` 更新本机入口。两台分别复验。
 
 ### 从 v1.1.0 升到 v1.1.1
 

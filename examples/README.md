@@ -13,6 +13,7 @@
 | [mac-ssh.config](mac-ssh.config) | Mac 日常账号 | `CLAUDE-VPS` → VPS 的 root，供安装和维护使用 |
 | [mac-session-ssh.config](mac-session-ssh.config) | Mac 日常账号 | `CLAUDE-SESSION` → VPS 的 `claude`，供日常对话使用 |
 | [vps-ssh.config](vps-ssh.config) | VPS 的 `claude` 账号 | `mac-project` → Mac 项目账号，供命令和文件访问使用 |
+| [vps-ssh-second.config](vps-ssh-second.config) | VPS 的 `claude` 账号 | 双机另加 `mac-project-2` → Mac B，使用独立密钥与主机校验 |
 
 详细步骤见 [Mac 侧 SSH](../docs/setup-mac.md#3-mac-到-vps-的管理入口)与 [VPS 回连 Mac](../docs/setup-vps.md#4-vps-到-mac-的-ssh)。旧版沿用管理入口时，先验证新的日常 SSH，再调整启动器。
 
@@ -24,6 +25,7 @@
 | --- | --- | --- |
 | [launcher.json](launcher.json) | Mac 的 `~/.config/claude-mac/launcher.json` | [启动器](../docs/setup-mac.md#4-准备启动器配置)使用的 SSH 别名、Tailscale 地址与主机密钥别名 |
 | [mac-connection.json](mac-connection.json) | VPS 的 `~/claude-vps-mac/mac-connection.json` | 核对 Mac 回连账号、主目录和私网地址 |
+| [mac-connection-dual.json](mac-connection-dual.json) | 同一个登记文件的双机格式 | [接入向导](../docs/deploy.md#接入第二台-mac)自动保留原机为 `primary`，把第二台登记为 `secondary`，无需手填 |
 
 ## Claude 用户设置
 

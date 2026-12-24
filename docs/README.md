@@ -21,6 +21,7 @@
 
 | 想做什么 | 去哪里看 |
 | --- | --- |
+| 用两台 Mac 共用一台 VPS | [接入第二台 Mac](deploy.md#接入第二台-mac) · [双机验收与回退](operations.md#双机验收与回退) |
 | 开始、续接、退出或查看多个会话 | [日常使用](operations.md#日常使用) · [多会话与容量](operations.md#多会话与容量) |
 | 调整中文状态栏、权限、遥测和压缩窗口 | [状态栏](operations.md#中文状态栏) · [CLI 设置与全局规则](setup-vps.md#5-cli-设置与全局规则) |
 | 连接不上、项目打不开、命令跑错主机 | [诊断顺序](operations.md#诊断顺序) · [故障处理](operations.md#故障处理) |

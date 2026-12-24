@@ -1,0 +1,14 @@
+{
+  "primary": {
+    "transport": "tailscale",
+    "user": "__MAC_USERNAME__",
+    "home": "/Users/__MAC_USERNAME__",
+    "tailscale_ip": "__MAC_TAILSCALE_IPV4__"
+  },
+  "secondary": {
+    "transport": "tailscale",
+    "user": "__SECOND_MAC_USERNAME__",
+    "home": "/Users/__SECOND_MAC_USERNAME__",
+    "tailscale_ip": "__SECOND_MAC_TAILSCALE_IPV4__"
+  }
+}

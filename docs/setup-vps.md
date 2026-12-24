@@ -176,6 +176,8 @@ claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 
 
 ## 4. VPS 到 Mac 的 SSH
 
+本节先配置第一台 Mac。已有 `mac-project` 时，按[接入第二台 Mac](deploy.md#接入第二台-mac)新增 `mac-project-2`，保留原配置。双机模式下请从对应 Mac 经 Tailscale 登录 VPS 的 `claude` 账号执行 `mac-project check`。不带原始 SSH 来源的本地控制台或登录式 `runuser -l` 无法自动选择设备。
+
 以 `claude` 用户生成独立访问密钥，私钥只留 VPS。若已存在本项目的密钥，直接读取其公钥，不重新生成：
 
 ```bash

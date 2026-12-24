@@ -1,5 +1,6 @@
 """VPS half of cvm setup. Run in memory over management SSH; never return user settings."""
 import copy
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import platform
 import pwd
 import re
+import runpy
 import shlex
 import shutil
 import stat
@@ -156,12 +158,20 @@ def verify_peer(source, proposed, project):
     existing = read_file(REGISTRATION)
     if existing is not None:
         actual = json.loads(existing, object_pairs_hook=unique_keys)
-        require(isinstance(actual, dict) and all(actual.get(k) == v for k, v in proposed.items()),
-                '已有 mac-connection.json 与本次 Mac 不符，未替换。')
+        require(isinstance(actual, dict) and not {'primary', 'secondary'}.intersection(actual),
+                '已有双 Mac 登记，勿重复初始化。维护请用 upgrade，第二台请用 setup --add-mac。')
+        require(all(actual.get(k) == v for k, v in proposed.items()),
+                '已有 mac-connection.json 与本次 Mac 不符，未替换。接入第二台请用 setup --add-mac。')
+    check_access(source, proposed, proposed, project)
+    return existing is None
+
+
+def check_access(source, registration, proposed, project):
     # Run the repository's check with a proposed registration before writing it to disk.
     check = "__name__ = 'mac_project'\n" + source + '\nmain(json.load(sys.stdin))'
     argv = ['/usr/bin/python3', '-I', '-c', check]
-    result = subprocess.run([*argv, 'check'], input=json.dumps(proposed),
+    data = json.dumps(registration)
+    result = subprocess.run([*argv, 'check'], input=data,
                             text=True, capture_output=True, timeout=30)
     require(not result.returncode, '回连失败，请按 docs/setup-vps.md 第 4 节核对 mac-project。' +
             result.stderr.strip())
@@ -171,9 +181,47 @@ def verify_peer(source, proposed, project):
             '请核对 Mac 远程登录账号、主目录和 Git/rg 的 PATH。')
     # Mode bits alone can look correct when macOS denies remote access to a volume.
     access = subprocess.run([*argv, 'exec', project, 'test -f README.md && /bin/cat README.md >/dev/null'],
-                            input=json.dumps(proposed), text=True, capture_output=True, timeout=30)
+                            input=data, text=True, capture_output=True, timeout=30)
     require(not access.returncode, 'Mac 回连账号无法读取部署仓库，请核对路径、远程登录和磁盘访问权限。')
-    return existing is None
+    return fields.get('peer')
+
+
+def add_mac(request):
+    """Only expand an existing registration. No shared CLI, settings or script writes."""
+    raw = read_file(REGISTRATION)
+    require(raw is not None, '请先从第一台 Mac 完成单机部署。')
+    actual = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(actual, dict), '请核对已有 mac-connection.json。')
+    peer = request['peer']
+    new = 'secondary' not in actual and 'primary' not in actual
+    if new:
+        require(actual.get('tailscale_ip') != peer['tailscale_ip'], '请在第二台 Mac 运行 --add-mac。')
+        registration = {'primary': actual, 'secondary': peer}
+    else:
+        require(actual.get('secondary') == peer, '第二台 Mac 已登记或登记不完整，未替换。')
+        registration = actual
+    identity = check_access(request['bridge'], registration, peer, request['project'])
+    require(identity and re.fullmatch('b-[0-9a-f]{64}', identity), '未确认第二台 Mac 的回连身份。')
+    plan = {'new_peer': new, 'registration_hash': fingerprint(raw), 'identity': identity}
+    if request['action'] == 'add-plan':
+        return plan
+    require(all(request.get(k) == v for k, v in plan.items()), '回连登记或 SSH 目标已变化，请重新预检。')
+    if not new:
+        return {'backup': None}
+    launcher = HOME / '.local/bin/claude-mac'
+    require(fingerprint(read_file(launcher)) == request['launcher_hash'], 'VPS 启动器已变化，请重新预检。')
+    control = REGISTRATION.parent.resolve()
+    directory = os.open(control, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError('项目会话正在启动，未切换登记。请先退出会话。') from error
+        require(not runpy.run_path(str(launcher))['active_sessions'](control),
+                'Mac A 仍有活跃项目会话，未切换登记。请用 /exit 退出后重试。')
+        return {'backup': save(REGISTRATION, raw, registration)}
+    finally:
+        os.close(directory)
 
 
 def project_hook(item):
@@ -328,10 +376,10 @@ def settings_step(action, request, facts):
 
 def detach(request):
     """Remove only matching bridge registrations. Keep preferences, SSH and session files."""
-    projects = (HOME / 'claude-vps-mac').resolve() / 'projects'
+    control = (HOME / 'claude-vps-mac').resolve()
     for line in MOUNTINFO.read_text().splitlines():
         point = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
-        require(point != projects and projects not in point.parents,
+        require(not any(point.is_relative_to(control / name) for name in ('projects', 'devices')),
                 '仍有项目挂载，请按 docs/operations.md 退出会话并正常卸载 ' + str(point))
     raw = read_file(SETTINGS)
     current = {} if raw is None else json.loads(raw, object_pairs_hook=unique_keys)
@@ -382,6 +430,10 @@ def remote(request):
         return dict(facts, source_ip=source_ip)
     require(facts['env'] == request['env'] and source_ip == request['peer']['tailscale_ip'],
             'VPS 环境或 Mac 来源已变化，请重新核对出口和连接。')
+    if action in ('add-plan', 'add-mac'):
+        require(facts['installed'], '请先从第一台 Mac 完成 VPS 部署。')
+        check_environment()
+        return add_mac(request)
     if action == 'auth':
         status = subprocess.run([str(CLI), 'auth', 'status'], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=15)

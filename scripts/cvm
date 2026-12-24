@@ -1,7 +1,7 @@
 #!/usr/bin/python3
 """Install this repository's scripts and check the deployment. Run on the Mac, in the repository.
 
-  scripts/cvm setup [--mac-user USER] [--dry-run]
+  scripts/cvm setup [--add-mac] [--mac-user USER] [--dry-run]
   scripts/cvm install vps|mac [--dry-run] [--adopt]
   scripts/cvm status
   scripts/cvm sessions
@@ -144,7 +144,7 @@ def probe(request):
 
 
 def peer_id(report):
-    peers = re.findall(r'^peer: ([a-f0-9]{64})$', report['mac'][1], re.MULTILINE)
+    peers = re.findall(r'^peer: ((?:[ab]-)?[a-f0-9]{64})$', report['mac'][1], re.MULTILINE)
     return peers[0] if len(peers) == 1 else None
 
 
@@ -183,7 +183,8 @@ def evaluate(report, repository, last_cli, deep=False):
     code, output, error = report['mac']
     mac_ok = code == 0 and 'system: Darwin' in output.splitlines() and peer_id(report)
     rows.append(('OK' if mac_ok else 'FAIL', 'VPS → Mac',
-                 'mac-project check 已核对 SSH 目标与 Mac 账号' if mac_ok else error or '无法确认 Darwin 和回连身份'))
+                 'mac-project check 已核对 SSH 目标与 Mac 账号' + device_label(mac_ok)
+                 if mac_ok else error or '无法确认 Darwin 和回连身份'))
     if mac_ok:
         code, output, error = report['mac_tools']
         detail = 'Mac 登录环境可运行 Git 和 rg' if code == 0 else (error.strip() or output.strip() or '退出码 %d' % code)
@@ -352,10 +353,14 @@ def show_memory(sample):
     print('%s  VPS 内存可用 %d / %d MiB%s' % ('WARN' if warning else 'OK', available, total, warning))
 
 
+def device_label(peer):
+    return {'a-': '（Mac A）', 'b-': '（Mac B）'}.get(peer[:2], '') if peer else ''
+
+
 def show_sessions(result):
     show_memory(result['memory'])
     if result['sessions'] is None:
-        print('WARN  VPS 启动器与仓库不同，无法核实会话。')
+        print('WARN  VPS 启动器或回连脚本与仓库不同，无法核实会话。')
         return False
     groups = {}
     for item in result['sessions']:
@@ -396,7 +401,7 @@ def status():
     print('共同历史版本', '、'.join(sorted(common)) or '无')
     checksums = {dest: digest((ROOT / source).read_bytes()) for source, dest, *_ in VPS_FILES}
     result = query(config, 'connection', {'checksums': checksums})
-    print('OK  VPS → Mac 已核验 Darwin 和登记账号' if result['mac'] else
+    print('OK  VPS → Mac 已核验 Darwin 和登记账号' + device_label(result['peer']) if result['mac'] else
           'FAIL  VPS → Mac 未通过，或回连脚本与仓库不同，请运行 doctor。')
     print('官方 CLI', result['cli'] or '不可用')
     print('路由 Hook', result['routing'] or '注册检查失败或组件与仓库不符，请运行 doctor。')

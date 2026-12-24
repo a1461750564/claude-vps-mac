@@ -87,16 +87,21 @@ class StateDirectory(unittest.TestCase):
                 self.run_project_session(False, *options)
 
     def test_failed_or_ambiguous_peer_check_never_mounts_or_starts_cli(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        (Path(temp.name) / 'claude-vps-mac').mkdir()
         for result in [subprocess.CompletedProcess([], 255, '', 'auth failed'),
                        subprocess.CompletedProcess([], 0, 'unexpected output', ''),
                        subprocess.TimeoutExpired('mac-project', 25)]:
-            with mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--']), \
+            with mock.patch.dict(os.environ, HOME=temp.name), \
+                    mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--']), \
                     mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
-                    mock.patch('subprocess.run', side_effect=[result]), mock.patch('os.execve') as execute, \
+                    mock.patch('subprocess.run', side_effect=[result]) as run, mock.patch('os.execve') as execute, \
                     mock.patch.object(claude_mac, 'mount_project') as mount, self.assertRaisesRegex(SystemExit, '回连'):
                 claude_mac.main()
             execute.assert_not_called()
             mount.assert_not_called()
+            self.assertEqual(len(run.call_args_list), 1)
 
 
 class Routing(unittest.TestCase):
