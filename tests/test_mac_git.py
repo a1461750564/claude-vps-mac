@@ -71,6 +71,12 @@ class Plan(unittest.TestCase):
         _, line, _ = plan(['diff', '--no-index', '/dev/null', MOUNT + '/new file'])
         self.assertEqual(remote(line)[1], ['diff', '--no-index', '/dev/null', PROJECT + '/new file'])
 
+    def test_commit_messages_are_not_paths(self):
+        message = MOUNT + '/file\nsecond ' + MOUNT
+        args = CLI + ['commit', '-am', message, '--message=' + message, '-m', '/other', '--', MOUNT + '/file']
+        _, line, _ = plan(args)
+        self.assertEqual(remote(line)[1], args[:-1] + [PROJECT + '/file'])
+
     def test_calls_without_a_repository_stay_local(self):
         for args in ([], ['--version'], ['version'], ['help', 'status'], ['--exec-path'], CLI):
             with self.subTest(args=args):
@@ -165,6 +171,11 @@ class Shell(unittest.TestCase):
 
 
 class MapOutput(unittest.TestCase):
+    def test_prefix_sibling_is_not_our_project(self):
+        output = ('worktree ' + PROJECT + '\0' + PROJECT + '-other\0').encode()
+        self.assertEqual(mac_git.map_output(output, PROJECT, MOUNT),
+                         ('worktree ' + MOUNT + '\0' + PROJECT + '-other\0').encode())
+
     def test_mac_paths_become_mount_paths(self):
         output = (PROJECT + '\n' + PROJECT + '/.git\nunrelated /Volumes/x\n').encode()
         self.assertEqual(mac_git.map_output(output, PROJECT, MOUNT),

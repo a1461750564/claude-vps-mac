@@ -220,8 +220,19 @@ def project_program(word, program, environ):
 def is_vps_command(command):
     if '#vps' not in command:
         return False
-    lines = command.strip().splitlines() or ['']
-    return any(re.search(VPS_MARK, line) for line in (lines[0], lines[-1]))
+    # Count only a shell comment. Quoted newlines are not line boundaries.
+    text = command.strip()
+    visible = without_heredoc_bodies(text)
+    first, last = text.split('\n')[0], text.split('\n')[-1]
+    if not (re.search(VPS_MARK, first) or re.search(VPS_MARK, last)):
+        return False
+    for token in re.finditer(QUOTED_OR_ESCAPED + r"""|['"]|(?<!\S)#[^\n]*""", visible, re.DOTALL):
+        if token[0] in ("'", '"'):
+            return False
+        if token[0].rstrip() == '#vps' and (
+                '\n' not in visible[:token.start()] or token.end() == len(visible) and visible.endswith(last)):
+            return True
+    return False
 
 
 def decide(event, environ):
@@ -366,6 +377,24 @@ def output_kind(command):
     if is_vps_command(command) or '<<' in command or '$(' in command or '`' in command:
         return 'source'
     words = tokens(command)
+    # Date/locale only join known identity queries. Do not classify arbitrary
+    # formats or broaden the standalone or mixed-source rules.
+    if any(token in ('date', 'locale') for token in words):
+        groups, part = [], []
+        for token in words:
+            if token in (';', '&&', '||'):
+                if part:
+                    groups.append(part)
+                part = []
+            else:
+                part.append(token)
+        if (len(groups) > 1 and any(g in (['date'], ['locale']) for g in groups)
+                and any(producer(g) == 'private' for g in groups)
+                and all(g in (['date'], ['locale'], ['pwd'], ['hostname'], ['whoami'], ['id'], ['uname', '-n'],
+                              ['git', 'config', 'user.name'], ['git', 'config', '--get', 'user.name'],
+                              ['git', 'config', 'user.email'], ['git', 'config', '--get', 'user.email'])
+                        for g in groups)):
+            return 'private'
     kinds = set()
     start = 0
     for end, token in enumerate(words):
@@ -679,12 +708,15 @@ def result_output(event, environ):
         kind = output_kind(tool['command'])
     except ValueError:
         return
-    if kind == 'source':
-        return
     updated = result.copy()
-    if kind != 'frames':
+    if kind not in ('source', 'frames'):
         updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
-    updated['stderr'] = display_text(result['stderr'], environ, 'frames' if kind == 'frames' else 'diagnostic')
+    if kind != 'source':
+        updated['stderr'] = display_text(result['stderr'], environ, 'frames' if kind == 'frames' else 'diagnostic')
+    token = environ.get('CVM_GRANT')
+    if token:
+        for field in ('stdout', 'stderr'):
+            updated[field] = updated[field].replace(token, '[redacted]')
     if updated != result:
         return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': updated}}
 

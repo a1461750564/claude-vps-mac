@@ -1,0 +1,850 @@
+import contextlib
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import pwd
+import selectors
+import shlex
+import struct
+import socket
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest import mock
+import zipfile
+
+from helpers import ROOT, load
+
+gate = load('scripts/mac/project_gate.py', 'project_gate')
+bridge = load('scripts/vps/mac-project.py', 'gate_bridge')
+launcher = load('scripts/vps/claude-mac.py', 'gate_launcher')
+checks = load('scripts/cvm_checks.py', 'gate_checks')
+
+
+class Gate(unittest.TestCase):
+    def test_unavailable_or_ineffective_sandbox_never_grants(self):
+        for cause in (FileNotFoundError(), mock.Mock(returncode=1, stderr=b'failure')):
+            with tempfile.TemporaryDirectory() as tmp, mock.patch('subprocess.run', side_effect=[cause]), \
+                    mock.patch.object(gate, 'volume_uuid', return_value='a' * 32):
+                state = Path(tmp) / 'state'
+                with self.assertRaises((ValueError, OSError)), gate.grant(ROOT, state):
+                    self.fail('sandbox failure was ignored')
+                self.assertFalse(state.exists())
+
+    def test_workspace_survives_mount_number_change_but_not_replacement(self):
+        state = Path('/example/grants')
+        with mock.patch.object(gate, 'volume_uuid', return_value='a' * 32) as volume:
+            first = gate.workspace(['/project', 1, 10], state)
+            self.assertRegex(first.name, r'^v2-[0-9a-f]{64}$')
+            self.assertEqual(gate.workspace(['/project', 2, 10], state), first)
+            self.assertNotEqual(gate.workspace(['/project', 1, 11], state), first)
+            self.assertNotEqual(gate.workspace(['/another', 1, 10], state), first)
+            volume.return_value = 'b' * 32
+            self.assertNotEqual(gate.workspace(['/project', 1, 10], state), first)
+
+    def test_private_directory_rejects_other_owners_links_and_replaced_paths(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / 'dir'
+            folder.mkdir()
+            folder.chmod(0o755)
+            link = folder.with_name('link')
+            link.symlink_to(folder)
+            with self.assertRaises(ValueError):
+                gate.private_directory(link)
+            with mock.patch('os.getuid', return_value=os.getuid() + 1), self.assertRaises(ValueError):
+                gate.private_directory(folder)
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o755)
+            other = Path(tmp) / 'other'
+            other.mkdir()
+            other.chmod(0o755)
+            with mock.patch('os.open', return_value=os.open(other, os.O_RDONLY | os.O_DIRECTORY)), \
+                    self.assertRaises(ValueError):
+                gate.private_directory(folder)
+            self.assertEqual(other.stat().st_mode & 0o777, 0o755)
+            gate.private_directory(folder)
+            self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+
+    @mock.patch.object(gate, 'volume_uuid', return_value='a' * 32)
+    def test_workspace_inventory_is_local_read_only_and_shows_project_status(self, volume):
+        cvm = load('scripts/cvm', 'workspace_cvm')
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp).resolve() / 'grants'
+            self.assertEqual(gate.old_workspaces(state), [])
+            self.assertFalse(state.exists())
+            state.mkdir(mode=0o700)
+            projects = state.parent / 'projects'
+            projects.mkdir(mode=0o700)
+            project = state.parent / '项目 A'
+            project.mkdir()
+            key = gate.identity(project)
+            work = gate.workspace(key, state)
+            gate.prepare_workspace(work, '[user]\n')
+            gate.write_private(work / 'project', str(project))
+            os.utime(work / 'project', (1700000000, 1700000000))
+            (work / 'cache/keep').write_bytes(os.urandom(8192))
+            (work / 'tmp').chmod(0o755)
+            unknown = projects / ('v2-' + 'c' * 64)
+            unknown.mkdir()
+            (projects / ('a' * 64)).mkdir()
+            (projects / ('v2-' + 'b' * 64)).symlink_to(work)
+            rows = {row[0]: row[1:] for row in gate.old_workspaces(state)}
+            self.assertEqual(set(rows), {work, unknown})
+            self.assertEqual(rows[unknown][-1], '未记录')
+            self.assertEqual(rows[work][:2], (str(project), 1700000000))
+            self.assertGreaterEqual(rows[work][2], 8)
+            self.assertEqual(rows[work][-1], '存在')
+            stale = state / 'stale.lease'
+            stale.write_text('stale')
+            with (state / 'active.lease').open('w') as held:
+                fcntl.flock(held, fcntl.LOCK_EX)
+                json.dump({'root': key, 'workspace': work.name}, held)
+                held.flush()
+                with mock.patch('runpy.run_path', return_value={'old_workspaces': lambda: gate.old_workspaces(state)}), \
+                        mock.patch.object(cvm, 'vps', side_effect=AssertionError('unexpected remote call')), \
+                        contextlib.redirect_stdout(io.StringIO()) as output:
+                    self.assertEqual(cvm.main(['list-old-workspaces']), 0)
+                    with self.assertRaises(SystemExit):
+                        cvm.main(['list-old-workspaces', '--delete'])
+                for value in ('使用中', str(project), str(work), 'KiB', '最后使用 2023-', '路径未记录'):
+                    self.assertIn(value, output.getvalue())
+            project.rename(state.parent / 'moved')
+            self.assertIn('原项目已不存在', [row[-1] for row in gate.old_workspaces(state)])
+            project.mkdir()
+            self.assertIn('原项目已被替换', [row[-1] for row in gate.old_workspaces(state)])
+            (unknown / 'project').symlink_to(work / 'project')
+            self.assertIn((None, None, '无法核实'), [(row[1], row[2], row[-1]) for row in gate.old_workspaces(state)])
+            self.assertEqual((work / 'tmp').stat().st_mode & 0o777, 0o755)
+            self.assertEqual((work / 'project').stat().st_mtime, 1700000000)
+            self.assertEqual((work / 'cache/keep').stat().st_size, 8192)
+            self.assertEqual(stale.read_text(), 'stale')
+            projects.chmod(0o755)
+            with self.assertRaises(ValueError):
+                gate.old_workspaces(state)
+            self.assertEqual(projects.stat().st_mode & 0o777, 0o755)
+
+    def test_missing_volume_is_not_reported_as_a_deleted_project(self):
+        with mock.patch.object(gate, 'identity', side_effect=FileNotFoundError()), \
+                mock.patch('os.path.ismount', return_value=False):
+            status = gate.project_status(Path('/Volumes/Offline/project'), None, None)
+            self.assertIn('卷未挂载', status)
+
+    def test_broad_roots_do_not_get_authorized(self):
+        for root in ('/', '/Volumes', '/Users', '/Users/demo', '/Volumes/Disk', 'relative'):
+            with self.assertRaises((ValueError, OSError)):
+                gate.approved_root(root)
+
+    def test_protocol_limits_directories_for_both_transports(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve() / "项目 'a'"
+            root.mkdir()
+            outside = root.with_name(root.name + '-other')
+            outside.mkdir()
+            (root / 'link').symlink_to(outside)
+            (root / 'src').mkdir()
+            account = mock.Mock(pw_name='dev', pw_dir='/Users/dev')
+            for action in ('cvm-tool-v2', 'cvm-sftp-v2'):
+                def request(path):
+                    args = [action, 'dev', '/Users/dev', str(path)]
+                    if action == 'cvm-tool-v2':
+                        args.extend(['pass', str(path), 'true'])
+                    return gate.plan(args, account, root, outside)
+                self.assertEqual(request(root / 'src')[0], '/usr/bin/sandbox-exec')
+                for path in (outside, root / '..', root / 'link', '/', 'src'):
+                    with self.subTest(action=action, path=path), self.assertRaises(ValueError):
+                        request(path)
+            for original in ('', 'id', '/usr/libexec/sftp-server', 'cvm-sftp-v2 dev /Users/dev /',
+                             'cvm-tool-v2 other /Users/dev / pass arg'):
+                with self.assertRaises(ValueError):
+                    gate.plan(shlex.split(original), account, root, outside)
+
+
+@unittest.skipUnless(sys.platform == 'darwin' and os.environ.get('CVM_TEST_SANDBOX') == '1',
+                     'requires a macOS process allowed to enter a new sandbox')
+class MacProfile(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory(dir=ROOT)
+        self.addCleanup(temp.cleanup)
+        self.outer = Path(temp.name).resolve()
+        self.root = self.outer / "项目 'test'"
+        self.root.mkdir()
+        self.other = self.outer / 'outside'
+        self.other.write_text('outside')
+        (self.root / 'link').symlink_to(self.other)
+        self.state = self.outer / 'grants'
+        self.account = pwd.getpwuid(os.getuid())
+        self.login = self.outer / 'login'
+        self.login.mkdir()
+        self.config = self.login / '.gitconfig'
+        self.config.write_text('[user]\n name = "Example User"\n email = dev@example.invalid\n'
+                               '[credential]\n helper = private-test-helper\n[core]\n hooksPath = /not-inherited\n')
+        env = mock.patch.dict(os.environ, HOME=str(self.login), XDG_CONFIG_HOME=str(self.login / '.config'))
+        env.start()
+        self.addCleanup(env.stop)
+        self.work = gate.workspace(gate.identity(self.root), self.state)
+        self.env = gate.environment(self.root, self.work)
+
+    def helper(self, code, *args):
+        program = ('import runpy,sys\nfrom pathlib import Path\n'
+                   'gate = runpy.run_path(sys.argv[1])\nstate = Path(sys.argv[2])\n' + code)
+        proc = subprocess.Popen([sys.executable, '-I', '-B', '-c', program, gate.__file__, self.state, *args],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        def cleanup():
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=6)
+        self.addCleanup(cleanup)
+        return proc
+
+    def window(self, root):
+        # Run the actual launcher with a local client and no SSH at all.
+        proc = self.helper("""
+import os, shlex, subprocess
+from unittest import mock
+os.chdir(sys.argv[3])
+launcher = runpy.run_path(sys.argv[4])
+original = subprocess.run
+def probe(argv, **kwargs):
+    if argv[0] == '/usr/bin/ssh':
+        return subprocess.CompletedProcess(argv, 0, '', '')
+    return original(argv, **kwargs)
+def client(argv, **kwargs):
+    remote = shlex.split(argv[-1])
+    print(remote[remote.index('--grant') + 1], flush=True)
+    sys.stdin.read()
+    return 0
+launcher['main'].__globals__.update(lease=lambda path, **opts: gate['grant'](path, state, **opts),
+    load_config=lambda **_: ('example', '100.64.1.2', 'server', False, None))
+with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 'call', client):
+    sys.argv = ['claude']
+    sys.exit(launcher['main']())
+""", root, ROOT / 'scripts/mac/claude')
+        token = proc.stdout.readline().decode().strip()
+        if not token:
+            self.fail(proc.communicate(timeout=5)[1])
+        return proc, token
+
+    def channel(self, token, root, program=None):
+        action = 'cvm-sftp-v2' if program is None else 'cvm-tool-v2'
+        args = [action + ':' + token, self.account.pw_name, self.account.pw_dir, str(root)]
+        if program is not None:
+            args += [program, str(root)]
+        return self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(args))
+
+    def sftp(self, proc, packet):
+        proc.stdin.write(struct.pack('>I', len(packet)) + packet)
+        proc.stdin.flush()
+        with selectors.DefaultSelector() as ready:
+            ready.register(proc.stdout, selectors.EVENT_READ)
+            self.assertTrue(ready.select(5), 'no SFTP response')
+        header = proc.stdout.read(4)
+        if not header:
+            self.fail(proc.communicate(timeout=5)[1])
+        return proc.stdout.read(struct.unpack('>I', header)[0])
+
+    def stat_packet(self, proc, path):
+        return self.sftp(proc, struct.pack('>BII', 17, 1, len(os.fsencode(path))) + os.fsencode(path))[0]
+
+    def test_real_sandbox_rejects_broken_profile_or_missing_parent_restriction(self):
+        for profile, rules in (('SFTP', '(invalid-rule)'), ('TOOLS', gate.TOOLS + '\n(allow file-read*)')):
+            with self.subTest(profile=profile), mock.patch.object(gate, profile, rules), \
+                    self.assertRaisesRegex(ValueError, '沙箱自检失败'), gate.grant(self.root, self.state):
+                self.fail('invalid policy granted project access')
+            self.assertFalse(self.state.exists())
+
+    def test_live_windows_share_only_until_last_exit_then_reject_old_tools_and_sftp(self):
+        first, token = self.window(self.root)
+        second, same = self.window(self.root)
+        self.assertEqual(same, token)
+        server = self.channel(token, self.root)
+        self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
+        first.kill()
+        first.wait(timeout=3)
+        self.assertEqual(self.stat_packet(server, self.root), 105)
+        self.assertEqual(self.channel(token, self.root, 'print("ok")').communicate(timeout=5)[0], b'ok\n')
+        running = self.channel(token, self.root, 'import time; print("go", flush=True); time.sleep(60)')
+        self.assertEqual(running.stdout.readline(), b'go\n')
+        second.kill()
+        second.wait(timeout=3)
+        with self.assertRaises(ValueError):
+            gate.authorized(token, self.state)
+        third, fresh = self.window(self.root)
+        self.assertNotEqual(fresh, token)
+        self.assertNotEqual(server.wait(timeout=4), 0)
+        self.assertNotEqual(running.wait(timeout=4), 0)
+        for code in (None, 'print("bad")'):
+            rejected = self.channel(token, self.root, code)
+            self.assertEqual(rejected.communicate(timeout=5)[0], b'')
+            self.assertNotEqual(rejected.returncode, 0)
+        new = self.channel(fresh, self.root)
+        self.assertEqual(self.sftp(new, struct.pack('>BI', 1, 3))[0], 2)
+        self.assertEqual(self.stat_packet(new, self.root), 105)
+        third.communicate(timeout=5)
+        self.assertNotEqual(new.wait(timeout=4), 0)
+
+    def test_revocation_stops_a_real_guard_and_background_command(self):
+        window, token = self.window(self.root)
+        argv = ['cvm-tool-v2:' + token, self.account.pw_name, self.account.pw_dir, str(self.root),
+                bridge.VERIFY + bridge.GUARD, str(self.root), 'sleep 60 & echo $!; wait',
+                'UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+        proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
+        pid = int(proc.stdout.readline())
+        window.kill()
+        window.wait(timeout=4)
+        self.assertNotEqual(proc.wait(timeout=7), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(pid, 0)
+
+    def test_shared_mount_reuses_live_sftp_and_replaces_killed_generation(self):
+        # Only the Linux kernel's mount table and mount commands are simulated.
+        # Each mount opens an actual sandboxed SFTP server with the supplied grant.
+        peer = 'a' * 64
+        session = launcher.project_mount(self.outer, os.fsencode(self.root), peer)
+        table, servers, events = {}, [], []
+
+        def transport(argv, **kwargs):
+            if argv[0] == '/usr/bin/sshfs':
+                env = kwargs['env']
+                self.assertEqual(env['MAC_PROJECT_DIR'], str(self.root))
+                options = argv[-1].split(',')
+                self.assertIn('ssh_command=/usr/local/bin/mac-project sftp', options)
+                table[session] = ('fuse.sshfs', options[0].split('=', 1)[1])
+                servers.append(self.channel(env['CVM_GRANT'], self.root))
+                self.assertEqual(self.sftp(servers[-1], struct.pack('>BI', 1, 3))[0], 2)
+                events.append('mount')
+            elif argv[0] == '/usr/local/bin/mac-project':
+                self.assertEqual(argv[1:], ['check', str(self.root)])
+                self.assertEqual(gate.authorized(os.environ['CVM_GRANT'], self.state), self.root)
+                events.append('verified')
+            else:
+                self.assertEqual(argv, ['/usr/bin/fusermount3', '-uz', str(session)])
+                table.pop(session)
+                events.append('detach')
+            return subprocess.CompletedProcess(argv, 0, peer, '')
+
+        def probe(path):
+            self.assertEqual(path, session)
+            self.assertEqual(self.stat_packet(servers[-1], self.root), 105)
+
+        def mount(token):
+            with mock.patch.dict(os.environ, CVM_GRANT=token), mock.patch('os.chdir'), \
+                    mock.patch.object(launcher, 'mounts', return_value=table), \
+                    mock.patch.object(launcher, 'needs_cache_upgrade', return_value=False), \
+                    mock.patch.object(launcher, 'probe_mount', side_effect=probe), \
+                    mock.patch('subprocess.run', side_effect=transport):
+                launcher.mount_project(str(self.root), session, peer)
+
+        first, token = self.window(self.root)
+        mount(token)
+        second, same = self.window(self.root)
+        mount(same)
+        first.communicate(timeout=5)
+        probe(session)
+        self.assertEqual(events, ['mount'])
+        second.kill()
+        second.wait(timeout=4)
+        third, fresh = self.window(self.root)
+        mount(fresh)
+        self.assertEqual(events, ['mount', 'verified', 'detach', 'mount'])
+        self.assertNotEqual(servers[0].wait(timeout=4), 0)
+        probe(session)
+        third.communicate(timeout=5)
+        self.assertNotEqual(servers[1].wait(timeout=4), 0)
+
+    def test_simultaneous_projects_cannot_read_each_other_with_commands_or_sftp(self):
+        peer = self.outer / 'B'
+        peer.mkdir()
+        roots = [self.root, peer]
+        windows = [self.window(root) for root in roots]
+        self.assertNotEqual(windows[0][1], windows[1][1])
+        for root in roots:
+            (root / 'data').write_text('only here')
+        for (_, token), root, other in zip(windows, roots, reversed(roots)):
+            (root / 'peer').symlink_to(other)
+            script = ('from pathlib import Path\nassert Path("data").read_text() == "only here"\n'
+                      'for p in ("peer/data", %r, %r):\n'
+                      '    for mode in ("rb", "r+b"):\n'
+                      '        try: Path(p).open(mode).close()\n'
+                      '        except PermissionError: continue\n'
+                      '        raise RuntimeError("cross-project open")\n'
+                      'print("blocked")' % (str(other / 'data'), str(next(self.state.glob("*.lease")))))
+            proc = self.channel(token, root, script)
+            out, err = proc.communicate(timeout=6)
+            self.assertEqual(out, b'blocked\n', err)
+            for code in (None, 'print("bad")'):
+                foreign = self.channel(token, other, code)
+                self.assertEqual(foreign.communicate(timeout=6)[0], b'')
+                self.assertNotEqual(foreign.returncode, 0)
+            server = self.channel(token, root)
+            self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
+            self.assertEqual(self.stat_packet(server, root / 'data'), 105)
+            for path in (other / 'data', root / 'peer/data'):
+                self.assertEqual(self.stat_packet(server, path), 101)
+                name = os.fsencode(path)
+                for flags in (1, 2):  # SSH_FXP_OPEN, read or write without truncation
+                    reply = self.sftp(server, struct.pack('>BII', 3, 2, len(name)) + name +
+                                      struct.pack('>II', flags, 0))
+                    self.assertEqual(reply[0], 101)
+                    self.assertNotEqual(reply[5:9], bytes(4))
+            server.communicate(timeout=5)
+        for window, _ in windows:
+            window.communicate(timeout=5)
+
+    def test_old_record_cannot_grant_access_after_restart_or_directory_replacement(self):
+        with gate.grant(self.root, self.state) as token:
+            stale = next(self.state.glob('*.lease')).read_bytes()
+            self.root.rename(self.outer / 'archived')
+            self.root.mkdir()
+            with self.assertRaises(ValueError):
+                gate.authorized(token, self.state)
+        # Model restored disk state without any surviving kernel locks.
+        (self.state / 'restored.lease').write_bytes(stale)
+        with self.assertRaises(ValueError):
+            gate.authorized(token, self.state)
+        with gate.grant(self.root, self.state) as fresh:
+            self.assertNotEqual(fresh, token)
+            with self.assertRaises(ValueError):
+                gate.authorized(token, self.state)
+
+    def test_nested_projects_cannot_silently_expand_the_scope(self):
+        nested = self.root / 'subproject'
+        nested.mkdir()
+        for a, b in ((self.root, nested), (nested, self.root)):
+            with gate.grant(a, self.state) as token:
+                with self.assertRaisesRegex(ValueError, '重叠'), gate.grant(b, self.state):
+                    self.fail('overlap')
+                self.assertEqual(gate.authorized(token, self.state), a)
+
+    def test_network_without_host_ipc(self):
+        # Use real sockets in an allowed directory. No access to actual Docker,
+        # ssh-agent, GUI applications or outside hosts.
+        for name in ('docker.sock', 'agent.sock', 'mDNSResponder'):
+            listener = socket.socket(socket.AF_UNIX)
+            self.addCleanup(listener.close)
+            listener.bind(str(self.root / name))
+            listener.listen()
+        script = """
+import ctypes, os, socket, subprocess
+assert not os.getenv('SSH_AUTH_SOCK')
+assert socket.getaddrinfo('localhost', 443)
+with socket.socket() as tcp:
+    tcp.bind(('127.0.0.1', 0))
+    tcp.listen()
+    with socket.create_connection(tcp.getsockname(), timeout=2) as client, tcp.accept()[0] as conn:
+        client.sendall(b'hello')
+        assert conn.recv(5) == b'hello'
+for name in ('docker.sock', 'agent.sock', 'mDNSResponder'):
+    with socket.socket(socket.AF_UNIX) as client:
+        try: client.connect(name)
+        except PermissionError: continue
+        raise RuntimeError(name)
+for argv in (['/usr/bin/open', '-h'], ['/usr/bin/osascript', '-e', 'return 1']):
+    try: subprocess.run(argv, capture_output=True)
+    except PermissionError: continue
+    raise RuntimeError(argv)
+check = ctypes.CDLL('/usr/lib/system/libsystem_sandbox.dylib').sandbox_check
+assert check(os.getpid(), b'appleevent-send', 0) == 1
+print('ok')
+"""
+        with gate.grant(self.root, self.state) as token:
+            proc = self.channel(token, self.root, script)
+            out, err = proc.communicate(timeout=8)
+            self.assertEqual(out, b'ok\n', err)
+
+    @unittest.skipUnless(os.environ.get('CVM_TEST_PUBLIC_NETWORK') == '1', 'requires public DNS and HTTPS')
+    def test_public_network_in_real_sandbox(self):
+        (self.root / 'package.json').write_text('{"name":"test-app","private":true}')
+        with gate.grant(self.root, self.state) as token:
+            for hostname in ('registry.npmjs.org', 'pypi.org', 'github.com'):
+                with self.subTest(hostname=hostname):
+                    self.routed(token, """python3 -I -c 'import socket, sys
+assert socket.getaddrinfo(sys.argv[1], 443, type=socket.SOCK_STREAM)' """ + hostname)
+            with self.subTest(tool='npm'):
+                self.routed(token, """
+npm install --registry=https://registry.npmjs.org --fetch-retries=1 --fetch-timeout=15000 \\
+  --ignore-scripts --no-audit --no-fund --save-exact is-number@7.0.0
+test "$(node -p "require('./node_modules/is-number/package.json').version")" = 7.0.0
+""", timeout=60)
+            with self.subTest(tool='pip'):
+                self.routed(token, """
+python3 -m venv .venv
+.venv/bin/python -m pip install --index-url https://pypi.org/simple --disable-pip-version-check \\
+  --no-input --timeout 15 --retries 1 --no-deps --only-binary=:all: six==1.17.0
+.venv/bin/python -I -c 'from importlib.metadata import version; assert version("six") == "1.17.0"'
+""", timeout=75)
+            with self.subTest(tool='git'):
+                output = self.routed(token, """
+GIT_TERMINAL_PROMPT=0 git -c credential.helper= ls-remote --exit-code https://github.com/octocat/Hello-World.git HEAD
+""")
+                self.assertRegex(output.strip(), rb'^[0-9a-f]{40}\tHEAD$')
+
+    def run_gate(self, action, *args, data=b''):
+        gate.prepare_workspace(self.work, gate.git_identity(self.root))
+        original = shlex.join([action, self.account.pw_name, self.account.pw_dir, str(self.root), *args])
+        argv = gate.plan(shlex.split(original), self.account, self.root, self.work)
+        result = subprocess.run(argv, cwd=self.root, capture_output=True, env=self.env, input=data, timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout
+
+    def test_actual_guard_shell_git_rg_and_subprocesses(self):
+        script = '''
+set -e
+printf ok > sample
+rg --no-config ok sample
+git init --quiet --template=
+git rev-parse --is-inside-work-tree
+git status --short >/dev/null
+test "$(git config --get safe.directory)" = "$PWD"
+test "$(git config --get user.useConfigOnly)" = true
+if cat ../outside || cat link || (echo overwrite > link) || (echo create > ../new); then exit 5; fi
+python3 -I -c 'import os
+try: os.listdir("..")
+except PermissionError: print("blocked")
+else: raise SystemExit(6)'
+'''
+        args = ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+        output = self.run_gate('cvm-tool-v2', bridge.VERIFY + bridge.GUARD, str(self.root), script, *args)
+        self.assertEqual(output, b'ok\ntrue\nblocked\n')
+        self.assertEqual(self.other.read_text(), 'outside')
+        self.assertFalse((self.outer / 'new').exists())
+        self.assertEqual(self.run_gate('cvm-tool-v2', bridge.VERIFY + bridge.CHECK,
+                                       str(self.root), 'ok'), b'ok\n')
+
+    def test_actual_project_development(self):
+        script = """
+set -e
+mkdir src
+printf 'example' >src/test.txt
+git init --quiet --template=
+git add src/test.txt
+git -c user.name=Example -c user.email=test@example.invalid commit -qm sample
+git show HEAD:src/test.txt
+if command -v node >/dev/null; then
+    node -e 'require("fs").writeFileSync("src/result", "ok")'
+    test "$(cat src/result)" = ok
+fi
+"""
+        args = ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+        output = self.run_gate('cvm-tool-v2', bridge.VERIFY + bridge.GUARD, str(self.root), script, *args)
+        self.assertEqual(output, b'example')
+
+    def routed(self, token, script, *, timeout=45):
+        argv = ['cvm-tool-v2:' + token, self.account.pw_name, self.account.pw_dir, str(self.root),
+                bridge.VERIFY + bridge.GUARD, str(self.root), 'set -e\n' + script,
+                'UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+        proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
+        out, err = proc.communicate(timeout=timeout)
+        self.assertEqual(proc.returncode, 0, (out, err))
+        return out
+
+    def test_actual_npm_install_and_npx(self):
+        package = self.root / 'fixture'
+        package.mkdir()
+        (package / 'package.json').write_text(json.dumps(dict(name='cvm-example', version='1.0.0',
+                                                               bin={'cvm-example': 'sample.js'})))
+        (package / 'sample.js').write_text('#!/usr/bin/env node\nconsole.log("local-package")\n')
+        (package / 'sample.js').chmod(0o755)
+        (self.root / 'package.json').write_text('{"name":"app","private":true}')
+        with gate.grant(self.root, self.state) as token:
+            output = self.routed(token, """
+npm install --offline --no-audit --no-fund --install-links ./fixture
+test -f node_modules/cvm-example/sample.js
+test -f package-lock.json
+test "$(npm config get cache)" = "$XDG_CACHE_HOME/npm"
+npx --offline --no-install cvm-example
+""")
+            self.assertIn(b'local-package', output.splitlines())
+
+    def test_homebrew_libraries_read_only_without_writing_host_files(self):
+        libraries = [p for p in ('/opt/homebrew/lib', '/usr/local/lib') if Path(p).is_dir()]
+        if not libraries:
+            self.skipTest('no Homebrew library directory')
+        script = """
+import ctypes, os
+check = ctypes.CDLL('/usr/lib/system/libsystem_sandbox.dylib').sandbox_check
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
+for directory in %r:
+    os.listdir(directory)
+    for operation, expected in ((b'file-read-data', 0), (b'file-write-data', 1), (b'file-write-create', 1)):
+        result = check(os.getpid(), operation, 1, directory)
+        assert result == expected, (operation, directory, result)
+print('ok')
+""" % list(map(os.fsencode, libraries))
+        with gate.grant(self.root, self.state) as token:
+            proc = self.channel(token, self.root, script)
+            out, err = proc.communicate(timeout=5)
+            self.assertEqual(out, b'ok\n', err)
+
+    def test_actual_python_venv_installs_a_local_wheel(self):
+        wheel = 'cvm_sample-1.0-py3-none-any.whl'
+        with zipfile.ZipFile(self.root / wheel, 'w') as archive:
+            prefix = 'cvm_sample-1.0.dist-info/'
+            archive.writestr('cvm_sample.py', 'success = True\n')
+            archive.writestr(prefix + 'METADATA', 'Metadata-Version: 2.1\nName: cvm-sample\nVersion: 1.0\n')
+            archive.writestr(prefix + 'WHEEL', 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n')
+            archive.writestr(prefix + 'RECORD', 'cvm_sample.py,,\n')
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, """
+python3 -m venv .venv
+.venv/bin/python -m pip install --no-index --disable-pip-version-check ./cvm_sample-1.0-py3-none-any.whl
+.venv/bin/python -c 'import cvm_sample; assert cvm_sample.success'
+test "$(.venv/bin/python -m pip cache dir)" = "$XDG_CACHE_HOME/pip"
+""")
+
+    def test_actual_plain_git_commit_has_only_launcher_identity_and_local_overrides(self):
+        original = self.config.read_bytes()
+        window, token = self.window(self.root)
+        try:
+            self.routed(token, """
+git init --quiet --template=
+echo example > sample
+git add sample
+git commit -qm first
+test "$(git log -1 --format='%an <%ae> / %cn <%ce>')" = 'Example User <dev@example.invalid> / Example User <dev@example.invalid>'
+test "$(git config --global --name-only --list | sort)" = "$(printf 'user.email\\nuser.name')"
+if git config --global user.name Unwanted; then exit 1; fi
+git config user.name Local
+git config user.email local@example.invalid
+git commit -qm second --allow-empty
+test "$(git log -1 --format='%an <%ae>')" = 'Local <local@example.invalid>'
+""")
+        finally:
+            window.communicate(timeout=5)
+        self.assertEqual(self.config.read_bytes(), original)
+
+    def test_refresh_signature_and_never_reuse_a_removed_email(self):
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, 'git init -q --template=; git commit --allow-empty -qm first')
+        self.config.write_text('[user]\n name = "Writer #2"\n')
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, """
+test "$(git config user.name)" = 'Writer #2'
+if git config --get user.email; then exit 1; fi
+if git commit --allow-empty -qm missing; then exit 1; fi
+test "$(git rev-list --count HEAD)" = 1
+""")
+        self.config.unlink()
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, 'if git config --get user.name; then exit 1; fi')
+
+    def test_disposable_maintenance_does_not_touch_personal_identity_or_caches(self):
+        with mock.patch.object(gate, 'git_identity', side_effect=AssertionError('read personal identity')):
+            with gate.grant(self.root, self.state, temporary=True) as token:
+                self.routed(token, 'if git config --get user.name; then exit 1; fi')
+                self.assertTrue(self.work.is_dir())
+            self.assertFalse(self.work.exists())
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, 'echo marker > "$XDG_CACHE_HOME/test"')
+            with gate.grant(self.root, self.state, temporary=True) as same:
+                self.assertEqual(same, token)
+                self.assertEqual(self.routed(same, 'git config user.name'), b'Example User\n')
+            self.assertEqual(self.routed(token, 'cat "$XDG_CACHE_HOME/test"'), b'marker\n')
+        self.assertTrue(self.work.is_dir())
+
+    def test_normal_launch_records_path_privately_and_checks_leave_timestamp_alone(self):
+        record = self.work / 'project'
+        with gate.grant(self.root, self.state) as token:
+            self.assertEqual(record.read_text(), str(self.root))
+            self.assertEqual(record.stat().st_mode & 0o777, 0o600)
+            self.assertEqual(gate.old_workspaces(self.state)[0][-1], '使用中')
+            self.routed(token, 'if cat "${HOME%/*}/project"; then exit 1; fi')
+            os.utime(record, (100, 100))
+        self.assertGreater(record.stat().st_mtime, 100)
+        os.utime(record, (200, 200))
+        with gate.grant(self.root, self.state, temporary=True):
+            pass
+        self.assertEqual(record.stat().st_mtime, 200)
+        with gate.grant(self.root, self.state):
+            self.assertGreater(record.stat().st_mtime, 200)
+
+    def test_private_workspaces_are_shared_only_with_the_same_project(self):
+        peer = self.outer / 'peer'
+        peer.mkdir()
+        work_b = gate.workspace(gate.identity(peer), self.state)
+        with gate.grant(self.root, self.state) as token, gate.grant(peer, self.state) as other:
+            self.routed(token, """
+test "$HOME" != "$PWD" && test "$TMPDIR" != "$PWD"
+test "$(git config --get safe.directory)" = "$PWD"
+mkdir src
+printf ok > "$HOME/readme"
+printf ok > "$TMPDIR/readme"
+printf ok > "$XDG_CACHE_HOME/readme"
+python3 -I -c 'import tempfile, os; assert tempfile.gettempdir() == os.environ["TMPDIR"]'
+""")
+            for work in (self.work, work_b):
+                self.assertFalse(work.is_relative_to(self.root))
+                for name in ('home', 'cache', 'tmp'):
+                    self.assertEqual((work / name).stat().st_mode & 0o777, 0o700)
+            for name in ('home', 'tmp', 'cache'):
+                (work_b / name / 'readme').write_text('other')
+            for current, root, foreign in ((token, self.root, work_b), (other, peer, self.work)):
+                forbidden = [foreign / 'gitconfig', self.config] + [foreign / d / 'readme' for d in ('home', 'tmp', 'cache')]
+                script = """
+import pathlib
+for target in %r:
+    try: pathlib.Path(target).open('rb').close()
+    except PermissionError: continue
+    raise RuntimeError('unexpected read')
+print('ok')
+""" % list(map(str, forbidden))
+                proc = self.channel(current, root, script)
+                out, err = proc.communicate(timeout=5)
+                self.assertEqual(out, b'ok\n', err)
+            sftp = self.channel(token, self.root)
+            self.assertEqual(self.sftp(sftp, struct.pack('>BI', 1, 3))[0], 2)
+            for path in (self.work / 'project', self.work / 'gitconfig', self.work / 'home/readme', work_b / 'tmp/readme'):
+                self.assertEqual(self.stat_packet(sftp, path), 101)
+            sftp.communicate(timeout=5)
+            self.assertEqual(self.routed(token, 'cat "$XDG_CACHE_HOME/readme"'), b'ok')
+        with gate.grant(self.root, self.state) as new:
+            self.assertNotEqual(new, token)
+            self.assertEqual(self.routed(new, 'cat "$HOME/readme" "$XDG_CACHE_HOME/readme"'), b'okok')
+        with self.assertRaises(ValueError):
+            gate.approved_root(self.work / 'home', self.state)
+
+    def test_replaced_workspace_is_rejected_before_a_new_command(self):
+        with gate.grant(self.root, self.state) as token:
+            cache = self.work / 'cache'
+            cache.rename(self.work / 'old-cache')
+            cache.symlink_to(self.login)
+            proc = self.channel(token, self.root, 'print("unexpected")')
+            out, err = proc.communicate(timeout=5)
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertEqual(out, b'')
+            self.assertIn('项目运行目录'.encode(), err)
+
+    def test_next_command_rebuilds_private_directories_without_reopening(self):
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, """
+echo keep > "$HOME/marker"
+rmdir "$npm_config_cache" "$PIP_CACHE_DIR" "$XDG_CACHE_HOME" "$TMPDIR"
+""")
+            self.assertFalse((self.work / 'tmp').exists())
+            self.assertFalse((self.work / 'cache').exists())
+            self.routed(token, """
+test "$(cat "$HOME/marker")" = keep
+for d in "$TMPDIR" "$XDG_CACHE_HOME" "$npm_config_cache" "$PIP_CACHE_DIR"; do
+    test -d "$d"
+    printf ok > "$d/test"
+done
+""")
+            for name in ('tmp', 'cache', 'cache/npm', 'cache/pip'):
+                folder = self.work / name
+                self.assertEqual(folder.stat().st_mode & 0o777, 0o700)
+                self.assertEqual((folder / 'test').read_text(), 'ok')
+
+    def test_recreated_permissive_tmp_is_private_on_next_command_and_reopen(self):
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, """
+umask 022
+rm -rf "$TMPDIR" && mkdir "$TMPDIR"
+printf keep > "$TMPDIR/marker"
+""")
+            tmp = self.work / 'tmp'
+            self.assertEqual(tmp.stat().st_mode & 0o777, 0o755)
+            self.assertEqual(self.routed(token, 'cat "$TMPDIR/marker"'), b'keep')
+            self.assertEqual(tmp.stat().st_mode & 0o777, 0o700)
+            self.routed(token, 'chmod 777 "$TMPDIR" "$npm_config_cache"')
+        with gate.grant(self.root, self.state) as reopened:
+            self.assertEqual(self.routed(reopened, 'cat "$TMPDIR/marker"'), b'keep')
+            for path in (tmp, self.work / 'cache/npm'):
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_volume_uuid_keeps_workspace_but_never_validates_a_remounted_lease(self):
+        key = gate.identity(self.root)
+        self.assertRegex(gate.volume_uuid(self.root), r'^[0-9a-f]{32}$')
+        self.assertEqual(gate.volume_uuid(self.root), gate.volume_uuid(self.outer))
+        changed = [key[0], key[1] + 1, key[2]]
+        self.assertEqual(gate.workspace(changed, self.state), self.work)
+        with gate.grant(self.root, self.state) as token, mock.patch.object(gate, 'identity', return_value=changed):
+            with self.assertRaisesRegex(ValueError, '授权'):
+                gate.authorized(token, self.state)
+
+    def test_dangling_symlinks_are_not_recreated_or_followed(self):
+        with gate.grant(self.root, self.state) as token:
+            for name in ('tmp', 'cache/npm', 'cache/pip'):
+                target = self.login / 'missing'
+                folder = self.work / name
+                folder.rmdir()
+                folder.symlink_to(target)
+                proc = self.channel(token, self.root, 'print("unexpected")')
+                out, err = proc.communicate(timeout=5)
+                self.assertNotEqual(proc.returncode, 0)
+                self.assertIn('项目运行目录'.encode(), err)
+                self.assertFalse(target.exists())
+                self.assertTrue(folder.is_symlink())
+                folder.unlink()
+                self.routed(token, 'true')
+
+    def test_actual_management_probe_matches_authorized_root(self):
+        req = shlex.join(['cvm-tool-v2', self.account.pw_name, self.account.pw_dir, '',
+                          bridge.VERIFY + bridge.CHECK, 'a' * 64])
+        result = subprocess.run(gate.plan(shlex.split(req), self.account, self.root, self.work), cwd=self.root, capture_output=True,
+                                env=self.env, input=b'', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = result.stdout.decode().splitlines()
+        self.assertIn('scope: ' + self.env['CVM_PROJECT_SCOPE'], lines)
+        for tool in ('git', 'rg'):
+            self.assertTrue(any(line.startswith(tool + ': /') for line in lines))
+
+    def test_actual_deep_probe_in_nested_fixture(self):
+        gate.prepare_workspace(self.work, gate.git_identity(self.root))
+        project = self.root / 'parent' / 'fixture'
+        project.mkdir(parents=True)
+        (project / 'source.txt').write_text('test')
+        (project / 'outside').symlink_to(self.outer)
+        command = checks.EXPORT_PROBE + shlex.join(['python3', '-I', '-c', checks.ENV_PROBE]) + ' "$clean"'
+        args = ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+        request = shlex.join(['cvm-tool-v2', self.account.pw_name, self.account.pw_dir, str(project),
+                              bridge.VERIFY + bridge.GUARD, str(project), command, *args])
+        result = subprocess.run(gate.plan(shlex.split(request), self.account, project, self.work), cwd=project, capture_output=True,
+                                env=self.env, input=b'', timeout=15)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        actual = json.loads(result.stdout)
+        self.assertTrue(actual['clean'])
+        self.assertTrue(actual['workspace'])
+        self.assertFalse(actual['readable'])
+
+
+    def test_actual_sftp_reads_and_writes_only_inside(self):
+        def field(buf):
+            return struct.pack('>I', len(buf)) + buf
+
+        requests = [field(struct.pack('>BI', 1, 3))]
+        paths = [self.other, self.root / 'link', self.root / 'sample', self.outer / 'new', self.root / 'link']
+        for i, path in enumerate(paths, 1):
+            flags = 1 if i < 3 else 10
+            requests.append(field(struct.pack('>BI', 3, i) + field(os.fsencode(path)) + struct.pack('>II', flags, 0)))
+        request = shlex.join(['cvm-sftp-v2', self.account.pw_name, self.account.pw_dir, str(self.root)])
+        argv = gate.plan(shlex.split(request), self.account, self.root, self.work)
+        packets = []
+        with subprocess.Popen(argv, cwd=self.root, env=self.env, stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                try:
+                    for packet in requests:
+                        proc.stdin.write(packet)
+                        proc.stdin.flush()
+                        self.assertTrue(ready.select(4))
+                        header = proc.stdout.read(4)
+                        if not header:
+                            self.fail(proc.stderr.read())
+                        packets.append(proc.stdout.read(struct.unpack('>I', header)[0]))
+                        if len(packets) == 4 and packets[-1][0] == 102:
+                            handle = packets[-1][5:]
+                            requests.extend([
+                                field(struct.pack('>BI', 6, 6) + handle + struct.pack('>Q', 0) + field(b'sample')),
+                                field(struct.pack('>BI', 4, 7) + handle)])
+                finally:
+                    proc.stdin.close()
+                    proc.wait(timeout=5)
+        self.assertEqual([p[0] for p in packets], [2, 101, 101, 102, 101, 101, 101, 101])
+        for index in (1, 2, 4, 5):
+            self.assertNotEqual(packets[index][5:9], bytes(4))
+        self.assertEqual(packets[6][5:9], bytes(4))
+        self.assertEqual((self.root / 'sample').read_text(), 'sample')
+        self.assertEqual(self.other.read_text(), 'outside')
+        self.assertFalse((self.outer / 'new').exists())

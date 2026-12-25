@@ -56,6 +56,48 @@ class Plan(unittest.TestCase):
         self.assertEqual(subprocess.check_output(['/bin/bash', '-c', command], text=True),
                          'hello\n--dir=' + PROJECT + '/a')
 
+    def test_heredoc_scripts_need_and_keep_absolute_path_mapping(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve() / '项目'
+            project.mkdir()
+            (project / 'sample').write_text('ok')
+            for source in ("bash <<'SH'\ncat @/sample\nSH",
+                           "python3 - <<'PY'\nprint(open('@/sample').read(), end='')\nPY"):
+                raw = source.replace('@', MOUNT)
+                command = mac_run.plan(str(project), MOUNT, MOUNT, raw)[1]
+                self.assertEqual(subprocess.check_output(['/bin/bash', '-c', command], cwd=project,
+                                                         text=True, timeout=10), 'ok')
+
+    def test_git_commit_messages_in_bash_are_preserved_alongside_real_paths(self):
+        for project in (PROJECT, '/Volumes/D/project'):
+            for flag in ('-m ', '--message=', '-am '):
+                message = shlex.quote('sample\n' + MOUNT + '/literal')
+                raw = 'git -C ' + MOUNT + ' commit ' + flag + message + ' -m ' + message + ' -- ' + MOUNT + '/file'
+                argv = shlex.split(mac_run.map_paths(raw, MOUNT, project))
+                self.assertEqual(argv[2], project)
+                self.assertEqual(argv[-1], project + '/file')
+                self.assertEqual(sum(MOUNT + '/literal' in arg for arg in argv), 2)
+
+    def test_literal_commit_heredoc_does_not_hide_a_following_script(self):
+        with tempfile.TemporaryDirectory() as folder:
+            project = Path(folder).resolve() / '项目'
+            project.mkdir()
+            (project / 'sample').write_text('ok')
+            # Capture the exact arguments Bash passes to Git, without a real commit.
+            raw = """git -C @ commit -m "$(cat <<'NOTE'
+Keep @/literal "as is"
+NOTE
+)" -- @/sample && bash <<'SH'
+cat @/sample
+SH""".replace('@', MOUNT)
+            command = mac_run.plan(str(project), MOUNT, MOUNT, raw)[1]
+            fake_git = """git() { printf '%s\\n' "$2" "$5" "$7"; }\n"""
+            output = subprocess.check_output(['/bin/bash', '-c', fake_git + command], cwd=project, text=True, timeout=10)
+            self.assertEqual(output.splitlines(), [str(project), 'Keep ' + MOUNT + '/literal "as is"',
+                                                   str(project / 'sample'), 'ok'])
+            dynamic = raw.replace("cat <<'NOTE'", "bash <<'NOTE'")
+            self.assertNotIn(MOUNT, mac_run.map_paths(dynamic, MOUNT, str(project)))
+
     def test_ambiguous_shell_context_is_refused_before_writing(self):
         for raw in ('echo "$(cat %s)"', 'cat <<EOF\n%s\nEOF', "echo $'%s'", 'cat "%s',
                     "bash -c 'printf ok > %s/file'", "env A=1 /bin/sh -lc 'cat %s/file'",

@@ -8,11 +8,11 @@
 
 安装 [Tailscale macOS 客户端](https://tailscale.com/docs/install/mac)，完成系统权限和登录，加入与 VPS 相同的 tailnet。关闭 DNS 接管、接受子网路由和出口节点。记录 Mac 的 Tailscale IPv4，保持设备在线和唤醒。
 
-系统设置 → 通用 → 共享 → 远程登录，允许实际项目账号。无需另启 Tailscale SSH，本链路使用 macOS 的 OpenSSH。[Apple 远程登录说明](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac)
+系统设置 → 通用 → 共享 → 远程登录，允许启动 claude 的当前账号。无需另启 Tailscale SSH，本链路使用 macOS 的 OpenSSH。[Apple 远程登录说明](https://support.apple.com/guide/mac-help/allow-a-remote-computer-to-access-your-mac-mchlp1066/mac)
 
 登录账号必须对项目及外置盘有真实读写权限。系统隐私权限可能限制远程进程访问特定目录；不能由 Unix mode 或提示词推断已获得 macOS 授权。
 
-在 Mac 上先确认 `/usr/bin/python3 --version` 能运行，且已安装 Git 和 ripgrep。启动器与回连守护使用系统 Python 的绝对路径。项目命令从非交互登录 Zsh 的环境进入 Bash；工具路径按这台 Mac 的实际安装位置配置，再用 [首次验收](operations.md#首次验收) 的回连命令核对。
+在 Mac 上先确认 `/usr/bin/python3 --version` 能运行，且已安装 Git 和 ripgrep。启动器与回连守护使用系统 Python 的绝对路径。项目命令由受限入口启动 Bash，使用固定的工具路径。通过 [首次验收](operations.md#首次验收) 的回连命令核对。
 
 项目会话会给回连命令单独设置时区和语言。用实际 VPS 的 `TZ` 和 `LC_ALL` 替换下面的示例，在 Mac 验证时区文件和语言可用。结果应包含对应的时区偏移和 `UTF-8`。无需修改系统设置、`.zprofile` 或普通终端的环境。
 
@@ -21,25 +21,42 @@ test -f /usr/share/zoneinfo/America/Los_Angeles && TZ=America/Los_Angeles /bin/d
 LC_ALL=en_US.UTF-8 /usr/bin/python3 -c 'import locale; print(locale.setlocale(locale.LC_ALL, ""), locale.nl_langinfo(locale.CODESET))'
 ```
 
-先运行 `/bin/zsh -lc 'command -v git; command -v rg; /usr/bin/python3 --version'` 检查登录环境。只写在 `.zshrc` 中的交互配置不一定会加载；按已有环境管理器的方式让非交互登录 shell 找到项目工具。Apple Silicon 与 Intel 的工具安装路径可能不同，不直接复制其他电脑的 PATH。`/usr/bin/python3` 不可用时，先完成 Apple Command Line Tools 的安装与授权，再继续部署。
+先运行 `/bin/zsh -lc 'command -v git; command -v rg; /usr/bin/python3 --version'` 检查登录环境。这一步只查日常用户。受限入口会重建 PATH，不继承 `.zshrc` 的个人路径。Apple Silicon 与 Intel 的工具安装路径可能不同，不直接复制其他电脑的 PATH。`/usr/bin/python3` 不可用时，先完成 Apple Command Line Tools 的安装与授权，再继续部署。
 
-### 独立开发账号
+### 动态目录沙箱
 
-日常账号继续持有启动器和管理 SSH 密钥。为 VPS 回连单独准备一个账号，以下用 `dev` 举例。
+沿用运行 `claude` 的 Mac 账号。无需创建用户、改项目权限或登记目录。**首次切换前先获得机主同意**，按[迁移与回退](operations.md#升级部署)备份、核对旧授权并关闭旧连接。
 
-1. 在 Mac 的[用户与群组](https://support.apple.com/zh-cn/guide/mac-help/mtusr001/mac)中创建或选用标准用户，使用独立主目录。允许该账号远程登录。不要给它管理员权限，也不要复制日常账号的密钥、钥匙串或登录脚本。
-2. 只给开发账号所选项目的读写权限和父目录必要的通行权限。部署仓库也需能进入并读取 README。不要开放整块磁盘。外置卷若忽略文件所有权，先核实实际权限。用同卷的临时项目确认双方能修改彼此新建的文件，并验证开发账号读不到另一个仅日常账号可读的空白测试文件。
-3. 在开发账号的非交互登录环境中准备 Git、rg 和项目工具。项目命令只继承这个账号的 `HOME`、`PATH`。Git 用户设置、缓存和工具链需在该账号下可用。只信任核实过的仓库，避免把所有路径加入 Git 安全目录。需要代理或专用变量的工具应单独核对，勿在启动脚本里打印个人信息。
-4. 下节的回连公钥只授权给开发账号。VPS 的 `mac-project` 别名和登记文件也使用该账号。回到日常账号，预览和安装都加 `--mac-user dev`。省略时默认共用当前账号。向导不创建用户、不修改现有目录权限。
+1. 本机管理员将同一版本、已审查的 [project_gate.py](../scripts/mac/project_gate.py) 单独安装在 `/Library/ClaudeMac/project_gate.py`。目录由 `root:wheel` 持有，权限 755，文件 644，不使用符号链接。若已存在，先备份并核对差异。不要从可被项目改写的路径运行强制命令。
+2. 为当前账号配置下节的项目专用公钥。保证同一把密钥没有其他普通授权，VPS 也不保留旧的宽权限回连。检查登录脚本不从项目目录加载代码。安装器不会替你改 SSH 或系统权限。
+3. 从具体目录启动。Mac 按真实路径、卷和目录身份绑定授权。同目录窗口共享一轮授权，不同项目各自隔离。父子目录不能同时授权，也不允许授权整盘、主目录、SSH 配置或启动器所在目录。不要把密钥、外部文件的硬链接或其他卷的挂载点放在项目里，`.gitignore` 不控制访问。
 
-**已有部署切换账号**　先备份相关 SSH 配置和回连登记，退出项目会话，核对并正常卸载旧项目挂载，关闭旧的专用 SSH 复用连接。配置新账号的回连授权，在 VPS 单独更新 [SSH 别名和登记中的用户名、主目录](setup-vps.md#4-vps-到-mac-的-ssh)。确认新账号和项目可用后，按公钥指纹仅撤销日常账号上的旧项目授权，确认旧连接已结束，再运行 [深度体检](operations.md#隐私隔离检查)。仅更换登记不会撤销原账号的 SSH 授权。切换失败时恢复备份的对应条目，核对原账号授权后再重连。
+Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants/`，只有仍由启动器持锁的记录才有效。关掉最后一个窗口后，新请求立即被拒绝，已连接的命令和 SFTP 通道按约 0.2 秒间隔检查并退出。强制结束或重启留下的记录无法重新授权。
+
+命令可读系统和开发工具，能在项目内构建、测试、读写及使用 IP 网络。Homebrew 的 `lib` 和 `etc/ca-certificates/cert.pem` 只读，支持 `/opt/homebrew` 和 `/usr/local` 两种前缀。Unix 套接字出站仅放行系统 DNS 的 `/private/var/run/mDNSResponder`，Docker、ssh-agent 等套接字仍禁止。禁止 Apple Events、`open` 和 `osascript`，同时限制 Docker 常用本机 TCP 端口。不要在其他可达 TCP 端口暴露无认证的本机管理服务。
+
+启动器按项目实际路径、[卷 UUID](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getattrlist.2) 和目录 inode，在 `~/.local/state/claude-mac/projects/v2-<摘要>/` 自动创建专用目录，权限为 `0700`。卷 UUID 不可用时停止启动。上述三项不变时，即使重新挂载后设备号变化也能复用目录。授权仍核对当前设备号，重新挂载后请重新启动会话。同目录多窗口共用，退出后授权失效，文件保留供下次使用。SFTP 不开放这里，日常终端的环境保持原样。
+
+| 位置 | 沙箱内的用途 |
+| --- | --- |
+| `home/` | `HOME`，不指向个人主目录 |
+| `cache/` | `XDG_CACHE_HOME`，npm 和 pip 分别使用 `npm/` 和 `pip/` 子目录 |
+| `tmp/` | `TMPDIR`，临时文件不放在项目根目录 |
+| `gitconfig` | 仅启动器写入，权限为 `0600`，项目命令只读 |
+| `project` | Mac 启动器记录项目绝对路径，权限为 `0600`。仅供本机清单使用，项目命令和 SFTP 都不能读取 |
+
+误删 `home/`、`tmp/`、`cache/` 或 npm、pip 缓存子目录后，下次执行项目命令时补建空目录，不恢复文件内容。若用普通 `mkdir` 重建为 `0755`，下一次命令或重新启动时会核对属主和目录身份，自动收紧到 `0700`，保留目录里的文件。只处理专用运行目录，不改项目源目录或个人主目录。符号链接、普通文件、属主不符的目录仍会让命令停止。详见[核对项目运行目录](operations.md#核对项目运行目录)。
+
+每次正常启动仅从 Mac [全局 Git 配置](https://git-scm.com/docs/git-config)提取 `user.name` 和 `user.email`。项目自己的配置优先，缺少有效署名时 Git 会要求补齐。项目命令能读到署名，真实提交也会包含它。不会复制个人凭据、签名密钥、全局钩子或其他 Git 选项。依赖这些设置的流程需单独核对。
+
+macOS 系统手册已标记 `sandbox-exec` 弃用。程序缺失、策略加载失败或目录隔离自检失败时拒绝启动。不要通过取消强制命令解决兼容问题。
 
 ## 2. 授权 VPS 公钥
 
-先用 `mkdir -p ~/.ssh` 和 `chmod 700 ~/.ssh` 准备目录，再把 VPS 普通 claude 用户生成的 **公钥**追加到本项目账号 `~/.ssh/authorized_keys`（首次使用则创建此文件）。保留现有密钥，一行示例：
+先用 `mkdir -p ~/.ssh` 和 `chmod 700 ~/.ssh` 准备目录，再把 VPS 普通 claude 用户生成的 **公钥**追加到当前启动账号 `~/.ssh/authorized_keys`（首次使用则创建此文件）。保留现有密钥，一行示例：
 
 ```text
-restrict,from="__VPS_TAILSCALE_IPV4__" ssh-ed25519 __VPS_TO_MAC_PUBLIC_KEY__ claude-vps-to-mac
+restrict,from="__VPS_TAILSCALE_IPV4__",command="/usr/bin/python3 -I -B /Library/ClaudeMac/project_gate.py" ssh-ed25519 __VPS_TO_MAC_PUBLIC_KEY__ claude-vps-to-mac
 ```
 
 ```bash
@@ -50,7 +67,7 @@ cat /etc/ssh/ssh_host_ed25519_key.pub
 
 最后一项是 Mac 的公开主机密钥，提供给 VPS 固定校验。不能用关闭 StrictHostKeyChecking 解决连接问题。
 
-restrict 禁止转发和 PTY，但仍允许普通命令和 SFTP。来源地址限制只允许这一台 VPS，经它登录后继承 Mac 账号正常权限，**不是只读写所选项目的系统隔离**。
+按 [OpenSSH 公钥选项](https://man.openbsd.org/sshd.8#AUTHORIZED_KEYS_FILE_FORMAT)同时配置来源、`restrict` 和 `command=`。只允许项目命令与受限 SFTP 协议，直接用这把密钥执行普通 SSH 命令或默认 SFTP 应失败。核对同一密钥没有其他普通授权，远程登录账号不应加载项目可修改的启动脚本。
 
 ## 3. Mac 到 VPS 的管理入口
 
@@ -83,11 +100,11 @@ cat ~/.ssh/claude_vps_session_ed25519.pub
 no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 __MAC_SESSION_PUBLIC_KEY__ claude-mac-session
 ```
 
-日常入口固定使用 `User=claude`、批处理认证和独立复用路径，SSH、Mosh、私网预检及公网回退共用这一选择。只允许私网来源的公钥在公网回退时会被拒绝，启动器不会转用管理账号。管理密钥和 VPS 回连 Mac 的密钥都应与这把密钥分开。
+日常入口固定使用 `User=claude`、批处理认证和独立复用路径，SSH、Mosh 和私网预检均使用这一入口。预检失败直接停止。管理密钥和 VPS 回连 Mac 的密钥都应与这把密钥分开。
 
 ## 4. 准备启动器配置
 
-[两台 Mac 共用 VPS](deploy.md#接入第二台-mac)时，两份 `tailscale_host` 都填 VPS 的私网 IPv4。各自的日常 SSH 使用本机密钥。VPS 按 SSH 来源自动回连，启动器无需填写 Mac 地址或设备编号。双机模式下即使启动器尝试了公网 SSH，服务端也会拒绝从公网发起项目会话。
+[两台 Mac 共用 VPS](deploy.md#接入第二台-mac)时，两份 `tailscale_host` 都填 VPS 的私网 IPv4。各自的日常 SSH 使用本机密钥。VPS 按 SSH 来源自动回连，启动器无需填写 Mac 地址或设备编号。单机和双机都只接受已登记的私网来源。
 
 首次使用[部署向导](deploy.md#使用向导)可跳过手动建文件，仍需用下方 SSH 命令验证管理入口。向导仅在文件缺失且确认安装时创建它。
 
@@ -120,7 +137,7 @@ ssh -o BatchMode=yes -o HostName=__VPS_TAILSCALE_IPV4__ -o HostKeyAlias=__VPS_PU
 
 第一条可交互认证；第二条应无需再次输入密码并输出 `0`，确认非交互连接使用 root。第三条独立输出 `claude`，不应提示输入服务器密码。密码方式依赖 `ControlMaster` 复用；只登录过公网地址不能代替这项检查。`HostKeyAlias` 用于查找已固定的主机公钥，实际连接地址由 `HostName` 决定。
 
-启动器在私网和公网入口都使用同一 `HostKeyAlias` 并强制严格校验。仅在预检明确报告目标私网地址连接超时或网络不可达时，才会尝试一次同一日常别名的公网 SSH。认证失败、主机密钥异常、连接被拒绝、错误原因不明都会停止。请确保两个入口指向同一台 VPS。
+启动器只连接配置的 Tailscale IPv4，沿用 `HostKeyAlias` 核验主机公钥。任何 SSH 预检错误都停止，不重试公网地址。
 
 预检失败时启动器会读取 `/sbin/route -n get <VPS 的 Tailscale IPv4>`。若显示 `en0`、`en1` 等物理接口，请检查 Tailscale 是否在线，其他 TUN 是否将 `100.64.0.0/10` 送往本地网关。`utun` 只能说明选中了隧道接口，仍需验证实际 SSH。启动器和体检都不会改动本机网络配置。
 
@@ -176,4 +193,4 @@ Mosh 本身也要求两端有可用的 UTF-8 locale。若在 CLI 启动前就提
 
 进入具体项目目录运行 `claude --version`、`claude`，执行 [真实验收](operations.md)。不要从家目录或整盘根目录启动；启动器会拒绝这些路径。
 
-项目依赖和测试使用 Mac 上已有的项目环境。验收时用实际项目命令确认远程登录环境能找到它们。
+验收时从空的临时项目启动，确认工具、构建依赖和权限。日常终端能运行的工具在受限进程中可能不可用。

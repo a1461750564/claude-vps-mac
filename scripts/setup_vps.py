@@ -176,13 +176,15 @@ def check_access(source, registration, proposed, project):
     require(not result.returncode, '回连失败，请按 docs/setup-vps.md 第 4 节核对 mac-project。' +
             result.stderr.strip())
     fields = dict(line.split(': ', 1) for line in result.stdout.splitlines() if ': ' in line)
+    require(fields.get('scope') == hashlib.sha256(os.fsencode(project)).hexdigest(),
+            'Mac 受限入口未启用或项目范围不符，请检查强制命令和授权目录。')
     require(fields.get('system') == 'Darwin' and fields.get('user') == proposed['user'] and
             fields.get('home') == proposed['home'] and fields.get('git') and fields.get('rg'),
             '请核对 Mac 远程登录账号、主目录和 Git/rg 的 PATH。')
     # Mode bits alone can look correct when macOS denies remote access to a volume.
-    access = subprocess.run([*argv, 'exec', project, 'test -f README.md && /bin/cat README.md >/dev/null'],
+    access = subprocess.run([*argv, 'exec', project, 'test -r . && test -w . && test -x .'],
                             input=data, text=True, capture_output=True, timeout=30)
-    require(not access.returncode, 'Mac 回连账号无法读取部署仓库，请核对路径、远程登录和磁盘访问权限。')
+    require(not access.returncode, 'Mac 回连账号无法访问授权项目，请核对路径、远程登录和磁盘访问权限。')
     return fields.get('peer')
 
 
@@ -219,6 +221,7 @@ def add_mac(request):
             raise ValueError('项目会话正在启动，未切换登记。请先退出会话。') from error
         require(not runpy.run_path(str(launcher))['active_sessions'](control),
                 'Mac A 仍有活跃项目会话，未切换登记。请用 /exit 退出后重试。')
+        require_unmounted(control)
         return {'backup': save(REGISTRATION, raw, registration)}
     finally:
         os.close(directory)
@@ -374,13 +377,16 @@ def settings_step(action, request, facts):
     return {'backup': backup}
 
 
-def detach(request):
-    """Remove only matching bridge registrations. Keep preferences, SSH and session files."""
-    control = (HOME / 'claude-vps-mac').resolve()
+def require_unmounted(control):
     for line in MOUNTINFO.read_text().splitlines():
         point = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
         require(not any(point.is_relative_to(control / name) for name in ('projects', 'devices')),
                 '仍有项目挂载，请按 docs/operations.md 退出会话并正常卸载 ' + str(point))
+
+
+def detach(request):
+    """Remove only matching bridge registrations. Keep preferences, SSH and session files."""
+    require_unmounted((HOME / 'claude-vps-mac').resolve())
     raw = read_file(SETTINGS)
     current = {} if raw is None else json.loads(raw, object_pairs_hook=unique_keys)
     require(isinstance(current, dict), '请先核对 settings.json。')
@@ -420,11 +426,24 @@ def detach(request):
 
 def remote(request):
     source_ip = as_claude(request['address'])
+    token = request.pop('_grant', '')
+    os.environ.pop('CVM_GRANT', None)
     action = request['action']
     if action == 'detach':
         return detach(request)
     if action == 'environment':
         return check_environment()
+    if action == 'access':
+        os.environ['CVM_GRANT'] = token
+        request['peer']['tailscale_ip'] = source_ip
+        actual = json.loads(read_file(REGISTRATION) or '{}', object_pairs_hook=unique_keys)
+        selected = actual.values() if 'primary' in actual else [actual]
+        require(any(item == request['peer'] for item in selected),
+                '登记与本机启动账号不一致，请核对回连入口。')
+        check_access(request['bridge'], actual, request['peer'], request['project'])
+        if request['shared']:
+            require_unmounted(REGISTRATION.parent.resolve())
+        return {'ok': True}
     facts = system_check()
     if action == 'inspect':
         return dict(facts, source_ip=source_ip)
@@ -433,16 +452,21 @@ def remote(request):
     if action in ('add-plan', 'add-mac'):
         require(facts['installed'], '请先从第一台 Mac 完成 VPS 部署。')
         check_environment()
+        os.environ['CVM_GRANT'] = token
         return add_mac(request)
     if action == 'auth':
         status = subprocess.run([str(CLI), 'auth', 'status'], stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, timeout=15)
         return {'logged_in': status.returncode == 0}
     if action in ('peer', 'prepare', 'configure'):
+        os.environ['CVM_GRANT'] = token
         new_peer = verify_peer(request['bridge'], request['peer'], request['project'])
+        os.environ.pop('CVM_GRANT', None)
         if action == 'peer':
             return {'new_peer': new_peer}
         require(new_peer == request['new_peer'], '回连登记已变化，请重新预检。')
+        if action == 'prepare':
+            require_unmounted(REGISTRATION.parent.resolve())
     return settings_step(action, request, facts)
 
 

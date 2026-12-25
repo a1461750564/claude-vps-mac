@@ -29,6 +29,32 @@ CONFIG = {'ssh_alias': 'CLAUDE-VPS', 'tailscale_host': '100.64.1.3', 'host_key_a
 
 
 class Preflight(unittest.TestCase):
+    def test_setup_defaults_to_the_initiating_account(self):
+        preflight = mock.Mock()
+        with mock.patch.object(wizard.runpy, 'run_path', return_value={'preflight': preflight}):
+            self.assertEqual(wizard.project_account(ROOT, None), (preflight.return_value, ROOT))
+            preflight.assert_called_once_with(None)
+
+    def test_standalone_install_checks_source_and_existing_mounts(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            reg = Path(tmp) / 'mac-connection.json'
+            reg.write_text(json.dumps(PEER))
+            mounts = Path(tmp) / 'mountinfo'
+            path = str(reg.parent.resolve()).replace(' ', r'\040')
+            mounts.write_text('1 2 3:4 / %s/projects/old rw - fuse.sshfs x rw\n' % path)
+            req = dict(action='access', address=CONFIG['tailscale_host'], peer=dict(PEER),
+                       bridge='sample', project='/example', shared=True)
+            with mock.patch.multiple(server, REGISTRATION=reg, MOUNTINFO=mounts), \
+                    mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
+                    mock.patch.object(server, 'check_access') as access:
+                with self.assertRaisesRegex(ValueError, '挂载'):
+                    server.remote(req)
+                mounts.write_text('')
+                self.assertEqual(server.remote(req), {'ok': True})
+                with self.assertRaisesRegex(ValueError, '登记'):
+                    server.remote(dict(req, peer=dict(PEER, user='other')))
+                self.assertEqual(access.call_count, 2)
+
     def test_vps_checks_as_ordinary_user_before_program_calls(self):
         request = dict(action='prepare', address=CONFIG['tailscale_host'], peer=PEER, env=ENV)
         with mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']) as identity, \
@@ -82,21 +108,22 @@ class Preflight(unittest.TestCase):
                               .replace('__MAC_TAILSCALE_IPV4__', PEER['tailscale_ip'])
                               .replace('__MAC_USERNAME__', PEER['user']))
             source = (ROOT / 'scripts/vps/mac-project.py').read_text() + '''
-SSH.extend(['-F', %r])
+SSH_CONFIG = pathlib.Path(%r)
 def fake_ssh(path, argv):
     assert argv[-2] == 'mac-project' and 'Darwin' in argv[-1]
-    if 'README.md' in argv[-1]:
-        project, command = shlex.split(shlex.split(argv[-1])[3])[-2:]
-        raise SystemExit(subprocess.run(['/bin/bash', '-c', command], cwd=project).returncode)
+    if 'test -r .' in argv[-1]:
+        project, command = shlex.split(argv[-1])[-2:]
+        raise SystemExit(1 if not os.path.isdir(project) else subprocess.run(['/bin/bash', '-c', command], cwd=project).returncode)
     print('system: Darwin\\nuser: example\\nhome: /Users/example\\ngit: git\\nrg: rg')
+    print('scope:', hashlib.sha256(os.fsencode(%r)).hexdigest())
 os.execv = fake_ssh
-''' % str(config)
-            with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'):
+''' % (str(config), str(Path(tmp) / 'Example Project'))
+            with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'), \
+                    mock.patch.dict(os.environ, CVM_GRANT='a' * 64, SSH_CONNECTION='100.64.1.2 123 100.64.1.3 22'):
                 project = Path(tmp) / 'Example Project'
-                project.mkdir()
-                with self.assertRaisesRegex(ValueError, '读取部署仓库'):
+                with self.assertRaisesRegex(ValueError, '访问授权项目'):
                     server.verify_peer(source, PEER, str(project))
-                (project / 'README.md').write_text('local test')
+                project.mkdir()
                 self.assertTrue(server.verify_peer(source, PEER, str(project)))
                 self.assertFalse(server.REGISTRATION.exists())
                 with self.assertRaisesRegex(ValueError, 'ssh -G'):
@@ -358,6 +385,10 @@ class Wizard(unittest.TestCase):
         self.doctor = mock.Mock(return_value=0)
         self.snapshot = mock.Mock(return_value={'mac': 'mac1', 'vps': 'vps1'})
         self.require_clean = mock.Mock(return_value='first')
+        self.dev = mock.Mock(pw_name='developer', pw_dir='/Volumes/Home/dev', pw_uid=503)
+        patch = mock.patch.object(wizard, 'project_account', return_value=(self.dev, ROOT))
+        self.account = patch.start()
+        self.addCleanup(patch.stop)
 
     def transport(self, config, action, data, capture):
         self.assertEqual(config, launcher.load_config(CONFIG))
@@ -407,9 +438,9 @@ class Wizard(unittest.TestCase):
         self.install.assert_not_called()
         self.assertFalse(self.path.exists())
 
-    def test_default_account_checks_real_repository_before_install(self):
+    def test_wizard_never_selects_checkout_as_grant(self):
         self.assertEqual(self.run_setup(dry=True), 0, self.output)
-        self.assertEqual(self.project, str(ROOT))
+        self.assertIsNone(self.project)
 
     def test_small_server_requires_confirmation_for_fresh_install(self):
         self.facts['memory'] = 3800
@@ -508,7 +539,7 @@ class Wizard(unittest.TestCase):
 
     def test_success_and_login_pending(self):
         self.assertEqual(self.run_setup(), 0, self.output)
-        self.assertIn('共用日常 Mac 账号', self.output)
+        self.assertIn('本机启动账号', self.output)
         self.assertEqual(self.actions, ['inspect', 'peer', 'plan', 'prepare', 'configure', 'auth'])
         self.assertEqual([(call.args[0], call.kwargs['dry_run']) for call in self.install.call_args_list],
                          [('mac', True), ('vps', True), ('vps', False), ('mac', False)])
@@ -554,21 +585,21 @@ class Wizard(unittest.TestCase):
         self.install.assert_not_called()
         self.doctor.assert_not_called()
 
-    def test_dedicated_mac_login_uses_actual_account_and_rejects_root(self):
-        account = mock.Mock(pw_name='developer', pw_uid=503, pw_dir='/Volumes/Home/dev')
-        with mock.patch('pwd.getpwnam', return_value=account):
-            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 0, self.output)
-            self.assertEqual(self.project, str(ROOT))
-            self.assertEqual(self.peer, dict(PEER, user='developer', home='/Volumes/Home/dev'))
-            self.assertIn('独立 Mac 账号', self.output)
-            self.actions.clear()
-            account.pw_dir = PEER['home']
-            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'developer']), 1)
-            self.assertIn('共用主目录', self.output)
-            account.pw_uid = 0
-            self.assertEqual(self.run_setup(dry=True, extra=['--mac-user', 'root']), 1)
-            self.assertFalse(self.actions)
-            self.assertFalse(self.path.exists())
+    def test_rejected_login_stops_before_ssh_and_any_write(self):
+        self.account.side_effect = ValueError('回连入口版本')
+        for options in ([], ['--add-mac']):
+            self.assertEqual(self.run_setup(extra=options), 1)
+            self.assertIn('回连入口版本', self.output)
+        self.assertFalse(self.actions)
+        self.install.assert_not_called()
+        self.assertFalse(self.path.exists())
+
+    def test_account_change_during_confirmation_blocks_writes(self):
+        self.account.side_effect = [(self.dev, ROOT), ValueError('管理员')]
+        self.assertEqual(self.run_setup(), 1)
+        self.assertIn('管理员', self.output)
+        self.assertEqual(self.peer, dict(PEER, user='developer', home='/Volumes/Home/dev'))
+        self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
 
 
 if __name__ == '__main__':

@@ -7,6 +7,7 @@ context status/log, diffs, worktrees) then read the Mac repository directly inst
 crossing SSHFS file by file. Calls outside the mount, or naming VPS paths, use the VPS git.
 """
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -38,14 +39,11 @@ def plan(project, mount, cwd, args, environ):
         rel = os.path.relpath(path, mount)
         return rel != '..' and not rel.startswith('../')
 
-    def mapped(text):
-        return text.replace(mount, project)
+    prefix = re.compile(r'(^|[=:])' + re.escape(mount) + r'(?=/|:|$)')
 
-    for arg in args:
-        # A VPS path anywhere (clone target, --no-index file, -c value) keeps git on the VPS.
-        for value in (arg, arg.partition('=')[2]):
-            if value.startswith('/') and value != '/dev/null' and not inside(value):
-                return None
+    def mapped(text):
+        return prefix.sub(lambda match: match[1] + project, text)
+
     where, index, command, args = cwd, 0, None, list(args)
     while index < len(args):
         option = args[index]
@@ -61,6 +59,26 @@ def plan(project, mount, cwd, args, environ):
         index += 1
     if command in LOCAL_COMMANDS or not inside(where):
         return None
+
+    # A commit message can itself look like a path. Keep every -m payload
+    # byte-for-byte, including repeated paragraphs, before deciding locality.
+    message, options = False, command == 'commit'
+    for i, arg in enumerate(args):
+        if options and i > index:
+            if message:
+                message = False
+                continue
+            if arg == '--':
+                options = False
+            elif arg in ('-m', '-am', '--message'):
+                message = True
+                continue
+            elif arg.startswith(('-m', '-am', '--message=')):
+                continue
+        for value in (arg, arg.partition('=')[2]):
+            if value.startswith('/') and value != '/dev/null' and not inside(value):
+                return None
+        args[i] = mapped(arg)
 
     assignments = []
     for name, value in sorted(environ.items()):
@@ -78,14 +96,15 @@ def plan(project, mount, cwd, args, environ):
     ceiling = os.path.dirname(project.rstrip('/')) or '/'
     assignments.append('GIT_CEILING_DIRECTORIES=' + ceiling)
     target = mapped(where)
-    line = 'exec ' + shlex.join(['env', *assignments, 'git', *map(mapped, args)])
+    line = 'exec ' + shlex.join(['env', *assignments, 'git', *args])
     return target, line, command in MAPS_OUTPUT
 
 
 def map_output(data, project, mount):
     """Replace Mac project paths with mount paths, in the forms macOS git may print."""
     for form in {project, unicodedata.normalize('NFC', project), unicodedata.normalize('NFD', project)}:
-        data = data.replace(form.encode(), mount.encode())
+        pattern = rb'(?<![^\s\0])' + re.escape(form.encode()) + rb'(?=[/\s\0]|$)'
+        data = re.sub(pattern, lambda _: mount.encode(), data)
     return data
 
 

@@ -29,7 +29,8 @@ class Command(unittest.TestCase):
         settings = mock.patch.object(mac_project, 'SETTINGS', self.settings)
         settings.start()
         self.addCleanup(settings.stop)
-        clean = mock.patch.dict(os.environ, MAC_PROJECT_DIR='', MAC_PROJECT_MOUNT='')
+        clean = mock.patch.dict(os.environ, MAC_PROJECT_DIR='', MAC_PROJECT_MOUNT='', CVM_GRANT='a' * 64,
+                                SSH_CONNECTION='100.64.1.2 123 100.64.1.3 22')
         clean.start()
         os.environ.pop('MAC_PROJECT_PEER', None)
         self.addCleanup(clean.stop)
@@ -39,7 +40,8 @@ class Command(unittest.TestCase):
         config = Path(self.directory.name, 'ssh.config')
         config.write_text((ROOT / 'examples/vps-ssh.config').read_text().replace(
             '__MAC_TAILSCALE_IPV4__', self.data['tailscale_ip']).replace('__MAC_USERNAME__', self.data['user']))
-        ssh = mock.patch.object(mac_project, 'SSH', [*mac_project.SSH, '-F', str(config)])
+        config.chmod(0o600)
+        ssh = mock.patch.object(mac_project, 'SSH_CONFIG', config)
         ssh.start()
         self.addCleanup(ssh.stop)
         patcher = mock.patch.object(mac_project, 'STATE', self.state)
@@ -58,23 +60,31 @@ class Command(unittest.TestCase):
         argv = self.run_main('exec', PROJECT, script)
         self.assertEqual(argv[:2], ['/usr/bin/ssh', '-T'])
         self.assertEqual(argv[-2], 'mac-project')
-        outer = shlex.split(argv[-1])
-        self.assertEqual(outer[:3], ['exec', '/bin/zsh', '-lc'])
-        self.assertEqual(shlex.split(outer[3]), ['exec', '/usr/bin/python3', '-I', '-c',
-                         mac_project.VERIFY + mac_project.GUARD, 'example', '/Users/example', PROJECT, script])
+        self.assertEqual(shlex.split(argv[-1]), ['cvm-tool-v2:' + 'a' * 64, 'example', '/Users/example', PROJECT,
+                         mac_project.VERIFY + mac_project.GUARD, PROJECT, script])
 
     def test_check_reports_the_host(self):
-        command = shlex.split(shlex.split(self.run_main('check')[-1])[3])
+        command = shlex.split(self.run_main('check')[-1])
         self.assertEqual(command[4], mac_project.VERIFY + mac_project.CHECK)
-        self.assertEqual(command[5:], ['example', '/Users/example', mac_project.registration()[2]])
+        self.assertEqual(command[1:4], ['example', '/Users/example', ''])
+        self.assertEqual(command[5:], [mac_project.registration()[2]])
+
+    def test_single_sftp_requires_gate_and_rechecks_identity(self):
+        os.environ.update(MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_PEER=mac_project.registration()[2])
+        cmd = self.run_main('sftp', '-s', 'other', 'sftp')
+        self.assertEqual(cmd[-2], 'mac-project')
+        self.assertEqual(shlex.split(cmd[-1]), ['cvm-sftp-v2:' + 'a' * 64, 'example', '/Users/example', PROJECT])
+        self.state.write_text(json.dumps(dict(self.data, home='/Users/changed')))
+        with self.assertRaisesRegex(SystemExit, '挂载不匹配'):
+            self.run_main('sftp')
 
     def test_session_check_does_not_print_the_maintenance_inventory(self):
         os.environ['MAC_PROJECT_DIR'] = PROJECT
         argv = self.run_main('check')
         self.assertIn('ForwardAgent=no', argv)
-        payload = shlex.split(shlex.split(argv[-1])[3])[4]
+        payload = shlex.split(argv[-1])[4]
         self.assertEqual(payload[len(mac_project.VERIFY):], 'print("OK")')
-        check = shlex.split(shlex.split(self.run_main('check', PROJECT)[-1])[3])
+        check = shlex.split(self.run_main('check', PROJECT)[-1])
         self.assertEqual(check[4], mac_project.VERIFY + mac_project.CHECK)
         self.assertEqual(check[-2:], [PROJECT, 'OK'])
 
@@ -85,8 +95,8 @@ class Command(unittest.TestCase):
             self.settings.write_text(json.dumps({'env': dict(env, OTHER='private-value', PATH='/vps')}))
             remote = self.run_main('exec', PROJECT, script)[-1]
             self.assertNotIn('private-value', remote)
-            command = shlex.split(shlex.split(remote)[3])
-            self.assertEqual(command[7:], [PROJECT, script, *env.values()])
+            command = shlex.split(remote)
+            self.assertEqual(command[5:], [PROJECT, script, *env.values()])
         self.assertEqual(os.environ['TZ'], 'UTC')
 
     def test_invalid_user_settings_never_start_a_project_command(self):
@@ -110,7 +120,8 @@ class Command(unittest.TestCase):
         project = Path(self.directory.name, 'private project')
         project.mkdir()
         (project / 'locale.py').write_text('raise SystemExit("project module loaded")')
-        Path(self.directory.name, 'owner-only').touch(mode=0o600)
+        (project / 'source.txt').touch()
+        (project / 'outside').symlink_to(project.parent)
         startup = Path(self.directory.name, 'injected.bash')
         startup.write_text('echo unexpected-startup; exit 9')
         self.settings.write_text(json.dumps({'env': dict(ENV, PATH='/vps-only')}))
@@ -122,14 +133,20 @@ class Command(unittest.TestCase):
         def local_transport(argv, env):
             self.assertEqual(argv[0], checks.RUN)
             remote = self.run_main('exec', str(project), argv[1])[-1]
-            command = shlex.split(shlex.split(remote)[3])[1:]
+            args = shlex.split(remote)
+            command = [sys.executable, '-I', '-c', args[4], *args[1:3], *args[5:]]
             # Execute the actual SSH payload locally, using the registered Mac account.
-            return subprocess.check_output(command, text=True, timeout=10, env=dict(original, HOME=account.pw_dir)).strip()
+            return subprocess.check_output(command, text=True, timeout=10,
+                                           cwd=project, env=dict(original, HOME=str(project / 'home'),
+                                                    TMPDIR=str(project / 'tmp'), XDG_CACHE_HOME=str(project / 'cache'),
+                                                    npm_config_cache=str(project / 'cache/npm'), PIP_CACHE_DIR=str(project / 'cache/pip'),
+                                                    GIT_CONFIG_GLOBAL=str(project / 'gitconfig'), CVM_PROJECT_SCOPE='sample')).strip()
 
         with mock.patch.object(mac_project, 'registration', return_value=(account.pw_name, account.pw_dir, 'peer')), \
                 mock.patch.object(checks, 'invoke', side_effect=local_transport):
-            self.assertFalse(checks.check_tool_environment({}, ENV)['separate'])
-            self.assertEqual(local_transport([checks.RUN, 'echo "$HOME"'], {}), account.pw_dir)
+            with self.assertRaisesRegex(ValueError, '项目外目录'):
+                checks.check_tool_environment({}, ENV)
+            self.assertEqual(local_transport([checks.RUN, 'echo "$HOME"'], {}), str(project / 'home'))
             self.assertEqual(local_transport([checks.RUN, 'printf "%s" "$USER$LOGNAME$SSH_AUTH_SOCK$EXAMPLE_PRIVATE"'], {}), '')
             self.assertEqual(local_transport([checks.RUN, 'test -z "$LC_TIME" && echo "$PATH"'], {}),
                              original['PATH'])
@@ -144,6 +161,20 @@ class Command(unittest.TestCase):
             with self.subTest(changes=changes), self.assertRaises(SystemExit):
                 self.state.write_text(json.dumps(dict(self.data, **changes)))
                 mac_project.registration()
+
+    def test_explicit_config_checked_for_both_command_and_sftp(self):
+        os.environ.update(MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_PEER=mac_project.registration()[2])
+        for action in ('check', 'sftp'):
+            argv = self.run_main(action)
+            self.assertEqual(argv[argv.index('-F') + 1], str(mac_project.SSH_CONFIG))
+            self.assertIn('ProxyCommand=none', argv)
+        mac_project.SSH_CONFIG.chmod(0o666)
+        with mock.patch('subprocess.run') as parse, self.assertRaisesRegex(SystemExit, '不可写'):
+            mac_project.registration()
+        parse.assert_not_called()
+        mac_project.SSH_CONFIG.chmod(0o600)
+        with mock.patch('os.geteuid', return_value=999999), self.assertRaisesRegex(SystemExit, '当前用户'):
+            mac_project.registration()
 
     def test_changed_peer_fails_before_ssh_exec(self):
         with mock.patch.dict(os.environ, MAC_PROJECT_PEER='0' * 64), mock.patch('os.execv') as execute, \
@@ -193,13 +224,13 @@ class Guard(unittest.TestCase):
         def invoke(body, argument):
             return subprocess.run([sys.executable, '-c', mac_project.VERIFY + body, account.pw_name,
                                    account.pw_dir, self.directory.name, argument], text=True, capture_output=True,
-                                  env=dict(os.environ, HOME=account.pw_dir), timeout=10)
+                                  env=dict(os.environ, HOME=self.directory.name, CVM_PROJECT_SCOPE='sample'), timeout=10)
         result = invoke(mac_project.GUARD, 'echo verified')
         self.assertEqual((result.returncode, result.stdout), (0, 'verified\n'), result.stderr)
         self.assertEqual(invoke(mac_project.CHECK, 'peer').stdout, 'peer\n')
         overview = subprocess.run([sys.executable, '-c', mac_project.VERIFY + mac_project.CHECK,
                                    account.pw_name, account.pw_dir, 'a' * 64],
-                                  env=dict(os.environ, HOME=account.pw_dir), capture_output=True,
+                                  env=dict(os.environ, HOME=self.directory.name, CVM_PROJECT_SCOPE='sample'), capture_output=True,
                                   check=True, text=True, timeout=10)
         self.assertIn('peer: ' + 'a' * 64, overview.stdout.splitlines())
         settings = Path(self.directory.name, '.claude/settings.local.json')
@@ -283,6 +314,45 @@ os.killpg = killpg
         process.stdout.close()  # What an interrupted SSH channel looks like to the guard.
         self.assertEqual(process.wait(timeout=10), 129)
         self.wait_gone(pid)
+
+    def test_failed_registration_stops_new_work_and_cleans_an_existing_child(self):
+        prefix = """
+import select, subprocess, sys
+real = select.kqueue
+class Fault:
+    def __init__(self):
+        self.queue = real()
+    def control(self, changes, *args):
+        if changes and changes[0].filter == select.%s:
+            if changes[0].filter == select.KQ_FILTER_PROC:
+                print(changes[0].ident, flush=True)
+            raise OSError('injected registration error')
+        return self.queue.control(changes, *args)
+select.kqueue = Fault
+"""
+        for event in ('KQ_FILTER_WRITE', 'KQ_FILTER_PROC'):
+            result = subprocess.run(self.guard('sleep 20', prefix % event), capture_output=True, text=True, timeout=8)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn('断线监听失败', result.stderr)
+            if event == 'KQ_FILTER_PROC':
+                self.wait_gone(int(result.stdout))
+            else:
+                self.assertFalse(result.stdout)
+
+    def test_signal_during_spawn_waits_for_child_pid_before_cleanup(self):
+        prefix = """
+import os, signal, subprocess
+spawn = subprocess.Popen
+def interrupted_spawn(*args, **kwargs):
+    process = spawn(*args, **kwargs)
+    print(process.pid, flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+    return process
+subprocess.Popen = interrupted_spawn
+"""
+        result = subprocess.run(self.guard('sleep 20', prefix), capture_output=True, text=True, timeout=8)
+        self.assertEqual(result.returncode, 128 + signal.SIGTERM, result.stderr)
+        self.wait_gone(int(result.stdout))
 
     def test_termination_ends_the_whole_group(self):
         process = subprocess.Popen(self.guard('sleep 30 & echo $!; wait'), stdout=subprocess.PIPE,

@@ -341,7 +341,8 @@ class Files(Temporary):
         changed = json.loads(manifest.read_text())
         changed['installed_at'] = 'updated-after-preview'
         manifest.write_text(json.dumps(changed))
-        with mock.patch.object(cvm, 'payload', return_value=data), mock.patch.object(cvm, 'require_clean'):
+        with mock.patch.object(cvm, 'payload', return_value=data), mock.patch.object(cvm, 'require_clean'), \
+                mock.patch.object(cvm, 'check_access'):
             self.assertEqual(cvm.install('mac', False, False, config=('alias', 'addr', 'key'), snapshot=before), 3)
         self.assertIn('预览后文件或安装记录已变化', self.output.getvalue())
         self.assertEqual(self.entry.read_text(), 'old')
@@ -432,7 +433,8 @@ class Detach(Temporary):
         native.write_text('native')
         with mock.patch.object(cvm, 'launcher_config', return_value=('alias', 'addr', 'key')), \
                 mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'vps', side_effect=remote), \
-                mock.patch.object(cvm, 'payload', side_effect=sandbox), mock.patch('sys.stdin.isatty', return_value=True), \
+                mock.patch.object(cvm, 'check_access'), mock.patch.object(cvm, 'payload', side_effect=sandbox), \
+                mock.patch('sys.stdin.isatty', return_value=True), \
                 mock.patch('builtins.input', side_effect=['upgrade', 'upgrade', 'rollback', 'uninstall']), \
                 contextlib.redirect_stderr(self.output):
             self.assertEqual(cvm.main(['install', 'vps']), 0)
@@ -539,7 +541,7 @@ class Commands(Temporary):
 
         with mock.patch.object(cvm, 'launcher_config', return_value=('vps', 'addr', 'key')), \
                 mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'vps', side_effect=remote), \
-                mock.patch.object(cvm, 'query', return_value='vps-snapshot'), \
+                mock.patch.object(cvm, 'check_access'), mock.patch.object(cvm, 'query', return_value='vps-snapshot'), \
                 mock.patch.object(cvm, 'payload', side_effect=lambda *args: self.payload(dry=True)), \
                 mock.patch.object(cvm, 'apply', side_effect=local), contextlib.redirect_stderr(self.output):
             self.assertEqual(cvm.main(['upgrade']), 1)
@@ -571,7 +573,9 @@ class Commands(Temporary):
         report = files.status(self.payload())
         checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
                   'routing': 'Bash|Monitor'}
-        with mock.patch.object(cvm, 'payload', return_value=self.payload()), \
+        checks['scope'] = cvm.digest(os.fsencode(self.root))
+        with mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
+                mock.patch.object(cvm, 'payload', return_value=self.payload()), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, \
                 mock.patch.object(cvm, 'query', side_effect=[report, checks, ENV]) as query:
             launcher.return_value.route_status.return_value = ('OK', 'utun1')
@@ -593,7 +597,9 @@ class Commands(Temporary):
         previous = dict(deep_at='previous', deep_cli=checks['cli'],
                         deep_deployment=cvm.deployment_id(config, report, report, checks['peer'], ENV))
         record.write_text(json.dumps(previous))
-        with mock.patch.object(cvm, 'payload', return_value=self.payload()), \
+        checks['scope'] = cvm.digest(os.fsencode(self.root))
+        with mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
+                mock.patch.object(cvm, 'payload', return_value=self.payload()), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, contextlib.redirect_stderr(self.output), \
                 mock.patch.object(cvm, 'query', side_effect=[
                     report, checks, ValueError('时钟尚未同步'),
@@ -616,24 +622,27 @@ class Commands(Temporary):
         self.assertNotEqual(pair, cvm.deployment_id(config, {}, dict(manifest, installed_at='2'), 'peer', ENV))
         self.assertNotEqual(pair, cvm.deployment_id(('other',), {}, manifest, 'peer', ENV))
         self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'other', ENV))
+        self.assertNotEqual(cvm.deployment_id(config, {}, manifest, 'peer', ENV, 'first'),
+                            cvm.deployment_id(config, {}, manifest, 'peer', ENV, 'second'))
         self.assertNotEqual(pair, cvm.deployment_id(config, {}, manifest, 'peer', dict(ENV, TZ='Asia/Seoul')))
         record = self.state / 'doctor.json'
         files.save(record, {'cli': 'old', 'deep_cli': 'old', 'deep_deployment': pair, 'deep_at': 'yesterday'})
         with mock.patch.object(cvm, 'MAC_STATE', str(self.state)), mock.patch.dict(os.environ, HOME=str(self.root)), \
+                mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, \
                 mock.patch.object(cvm, 'vps', return_value=subprocess.CompletedProcess([], 255, '', 'offline')), \
                 mock.patch.object(cvm, 'deep_check') as check:
             launcher.return_value.load_config.return_value = config
             launcher.return_value.route_status.return_value = ('OK', 'utun1')
             launcher.return_value.check_login.return_value = ('WARN', 'legacy')
-            launcher.return_value.ssh_failure.return_value = (False, 'offline')
+            launcher.return_value.ssh_failure.return_value = 'offline'
             self.assertEqual(cvm.main(['doctor', '--deep']), 1)
             check.assert_not_called()
         self.assertEqual(files.read(record), {'cli': 'old'})
 
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
-                      deep_privacy=dict(separate=True, admin=False, bypass=False))
+                      deep_privacy=dict(sandbox=True, bypass=False))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
@@ -642,13 +651,14 @@ class Commands(Temporary):
             cvm.show_deep_result(dict(record, deep_privacy=invalid), 'current', 'pair')
         lines = self.output.getvalue().splitlines()
         self.assertIn(record['deep_at'], lines[0])
-        self.assertIn('独立非管理员账号', lines[1])
+        self.assertIn('动态目录沙箱', lines[1])
         self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[2:]))
 
     def test_privacy_check_rejects_unexpected_export_without_disclosing_it(self):
         project = self.root / 'check'
         project.mkdir()
-        (self.root / 'owner-only').touch(mode=0o600)
+        (project / 'source.txt').touch()
+        (project / 'outside').symlink_to(self.root)
         env = dict(HOME=str(self.root), PATH='/usr/bin:/bin', TZ='UTC', LANG='C', LC_ALL='C',
                    LANGUAGE='en', PRIVATE_TEST_ONLY='synthetic-value')
         command = checks.EXPORT_PROBE + shlex.join([sys.executable, '-I', '-c', checks.ENV_PROBE]) + ' "$clean"'
@@ -667,42 +677,42 @@ class Commands(Temporary):
             self.assertEqual(data['environment'], ENV)
             self.assertTrue((p / '.git').is_dir())
             self.assertEqual((p / 'source.txt').read_text(), data['token'])
-            sentinel = p.parent / 'owner-only'
-            self.assertEqual(sentinel.stat().st_mode & 0o777, 0o600)
-            self.assertEqual(sentinel.stat().st_size, 0)
+            self.assertEqual(p.parent.parent, ROOT)
+            self.assertEqual((p / 'outside').resolve(), p.parent)
             (p / 'reply.txt').write_text(data['token'][::-1])
-            return {'pid': 123, 'memory': [3500, 4000],
+            return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
                     'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
-                    'privacy': {'separate': False, 'admin': False, 'bypass': True}}
+                    'privacy': {'sandbox': True, 'bypass': True}}
 
-        with mock.patch.object(cvm, 'query', side_effect=remote), mock.patch('os.kill', side_effect=ProcessLookupError):
-            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', pwd.getpwuid(os.getuid()).pw_name, ENV)
+        with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
+                mock.patch('os.kill', side_effect=ProcessLookupError):
+            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
         self.assertFalse(visited[0].exists())
         self.assertIn('Mac 工具时区', self.output.getvalue())
+        self.assertIn('私有挂载命名空间内 SSH 回连成功', self.output.getvalue())
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
 
-    @unittest.skipUnless(sys.platform == 'darwin', 'macOS ACLs')
-    def test_separate_login_access_rules_apply_only_to_temporary_project(self):
-        account = pwd.getpwuid(os.getuid())
-        def remote(config, action, data):
-            project = Path(data['project'])
-            rules = subprocess.check_output(['/bin/ls', '-led', project / 'source.txt'], text=True)
-            self.assertIn('inherited allow read', rules)
-            (project / 'reply.txt').write_text(data['token'][::-1])
-            return {'pid': 456, 'memory': [1000, 4000],
-                    'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
-                    'privacy': {'separate': True, 'admin': False, 'bypass': False}}
+    def test_missing_sandbox_verdict_never_counts_as_deep_success(self):
+        for user in (dict(sandbox=False), dict(sandbox=1)):
+            result = dict(privacy=dict(user, bypass=False))
+            with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
+                    self.assertRaisesRegex(ValueError, '动态目录沙箱'):
+                cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
 
-        # Exercise actual chmod and inheritance on a throwaway directory with the current user only.
-        with mock.patch('pwd.getpwnam', return_value=mock.Mock(pw_uid=-1, pw_name=account.pw_name,
-                                                               pw_dir='/Users/other-account')), \
-                mock.patch.object(cvm, 'query', side_effect=remote), \
-                mock.patch('os.kill', side_effect=[PermissionError, ProcessLookupError]):
-            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', account.pw_name, ENV)
+    def test_namespace_executes_bridge_and_propagates_bad_owner(self):
+        with mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, 'OK\n', '')) as run:
+            checks.private_ssh_probe(self.root, {'CVM_GRANT': 'test'})
+            command = run.call_args.args[0]
+            self.assertIn('private_projects', command[4])
+            self.assertEqual(command[-2:], [checks.LAUNCHER, checks.BRIDGE])
+            self.assertEqual(run.call_args.kwargs['cwd'], self.root)
+            run.return_value = subprocess.CompletedProcess([], 255, '', 'Bad owner or permissions on test')
+            with self.assertRaisesRegex(ValueError, 'Bad owner or permissions'):
+                checks.private_ssh_probe(self.root, {})
 
     def test_deep_stops_on_peer_change_or_cli_update_and_cleans_up(self):
         token = 'b' * 32
@@ -711,11 +721,15 @@ class Commands(Temporary):
         mount = mock.Mock()
         launcher = runpy.run_path(str(ROOT / 'scripts/vps/claude-mac.py'))
         launcher.update(mount_project=mount, mounts=lambda: {})
+        grant = mock.patch.dict(os.environ, CVM_GRANT='b' * 64)
+        grant.start()
+        self.addCleanup(grant.stop)
         (self.root / '.claude').mkdir()
         shutil.copyfile(ROOT / 'examples/claude-settings.json', self.root / '.claude/settings.json')
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         with mock.patch.multiple(checks, HOME=self.root, verified=lambda *_: True), \
+                mock.patch.object(checks, 'private_ssh_probe'), \
                 mock.patch.object(checks, 'invoke', side_effect=[
                     'c' * 64, 'a' * 64, 'new', 'a' * 64, 'old', 'Bash onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
@@ -747,9 +761,9 @@ class Commands(Temporary):
     def test_deep_compares_actual_offsets_and_locale_even_if_variables_match(self):
         expected = dict(ENV, TZ='America/Los_Angeles')
         observed = dict(expected, offsets=['-0800', '-0700'], locale=expected['LC_ALL'], charmap='UTF-8',
-                        clean=True, admin=False, separate=True, readable=False)
+                        clean=True, readable=False, workspace=True)
         with mock.patch.object(checks, 'invoke', return_value=json.dumps(observed)) as invoke:
-            self.assertEqual(checks.check_tool_environment({}, expected), dict(separate=True, admin=False))
+            self.assertEqual(checks.check_tool_environment({}, expected), dict(sandbox=True))
             self.assertNotIn(expected['TZ'], invoke.call_args.args[0][1])
             for key, wrong in [('TZ', 'Asia/Tokyo'), ('LANGUAGE', 'en_US:en'), ('LANG', 'C'),
                                ('LC_ALL', 'C'), ('locale', 'C'), ('charmap', 'ASCII'),
@@ -757,8 +771,8 @@ class Commands(Temporary):
                 invoke.return_value = json.dumps(dict(observed, **{key: wrong}))
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                     checks.check_tool_environment({}, expected)
-            for fields, detail in [({'clean': False}, '白名单'), ({'admin': None}, '隔离结果'),
-                                   ({'readable': True}, '临时私有文件'), ({'separate': False}, '临时私有文件')]:
+            for fields, detail in [({'clean': False}, '白名单'), ({'readable': None}, '隔离结果'),
+                                   ({'readable': True}, '项目外目录'), ({'workspace': False}, '项目专用')]:
                 invoke.return_value = json.dumps(dict(observed, **fields))
                 with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, detail):
                     checks.check_tool_environment({}, expected)
@@ -791,7 +805,7 @@ class Commands(Temporary):
         token = '0123456789abcdef' * 2
         for path in (project, mount):
             (path / 'source.txt').write_text(token)
-        (self.root / 'owner-only').touch(mode=0o600)
+        (project / 'outside').symlink_to(self.root)
         subprocess.run(['git', 'init', '-q', '--template=', str(project)], check=True, cwd=project)
         # The fake transport on Linux may have no installed locales other than C.
         simulated = dict(TZ='Asia/Tokyo', LANG='C.UTF-8', LC_ALL='C.UTF-8', LANGUAGE='en')
@@ -832,11 +846,16 @@ class Commands(Temporary):
             for path in (project, mount):
                 (path / 'reply.txt').unlink()
             shared = True
-            pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
+            with self.assertRaisesRegex(ValueError, '项目外目录'):
+                checks.exercise(str(project), mount, 'p', token, simulated, commands)
+            for path in (project, mount):
+                (path / 'reply.txt').unlink()
+            with mock.patch.object(checks, 'check_tool_environment', return_value={'sandbox': True}):
+                pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
             self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 5, 'PostToolUse': 3, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
-            self.assertFalse(privacy['separate'])
+            self.assertTrue(privacy['sandbox'])
             # Even valid Git/rg results from the mount must fail if a wrapper
             # falls back to the VPS or PATH bypasses the installed programs.
             subprocess.run(['git', 'init', '-q', '--template=', str(mount)], check=True)

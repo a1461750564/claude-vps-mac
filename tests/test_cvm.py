@@ -146,7 +146,8 @@ def healthy(repository):
         'manifest': {'commit': 'installed', 'installed_at': '20261212T090000Z',
                      'files': {path: info[0] for path, info in repository.items()}},
         'cli': [0, '2.1.296 (Claude Code)', ''],
-        'mac': [0, 'host: m\nsystem: Darwin\nuser: example\npeer: ' + 'a' * 64, ''],
+        'mac': [0, 'host: m\nsystem: Darwin\nuser: example\nscope: ' + cvm.digest(os.fsencode(ROOT)) +
+                '\npeer: ' + 'a' * 64, ''],
         'hook': [[0, routed, ''], [0, '', '']],
         'mac_tools': [0, 'git version 2.39.5\nripgrep 15.2.0', ''],
         'routing': [0, 'Bash|Monitor onFailure=block', ''], 'git': [0, 'git version 2.39.5', ''],
@@ -208,6 +209,37 @@ class Evaluate(unittest.TestCase):
 
 
 class Main(unittest.TestCase):
+    def setUp(self):
+        patch = mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(pw_name='example'), ROOT))
+        self.account = patch.start()
+        self.addCleanup(patch.stop)
+
+    def test_setup_only_grants_an_empty_sample_for_callback_steps(self):
+        config = ('alias', '100.64.1.2', 'host')
+        granted = []
+
+        @contextlib.contextmanager
+        def lease(path, *, temporary):
+            self.assertTrue(temporary)
+            sample = Path(path)
+            self.assertEqual(sample.parent, ROOT)
+            self.assertEqual(list(sample.iterdir()), [])
+            granted.append(sample)
+            yield 'a' * 64
+
+        with mock.patch.object(cvm, 'launcher_module') as module, mock.patch('subprocess.run') as run:
+            module.return_value.lease.side_effect = lease
+            for step in ('access', 'peer', 'add-plan', 'add-mac', 'prepare', 'configure', 'auth', 'plan'):
+                cvm.vps(config, 'setup', {'action': step}, True)
+                sent = json.loads(run.call_args.kwargs['input'])
+                if step in ('auth', 'plan'):
+                    self.assertNotIn('_grant', sent)
+                else:
+                    self.assertEqual(sent['_grant'], 'a' * 64)
+                    self.assertEqual(sent['project'], str(granted[-1]))
+                    self.assertFalse(granted[-1].exists())
+        self.assertEqual(len(granted), 6)
+
     def test_mac_preview_works_before_configuration_and_never_replaces_native_entry(self):
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory).resolve()
@@ -244,14 +276,16 @@ class Main(unittest.TestCase):
         report = healthy(repository)
         config = ('alias', '100.64.1.2', 'host', True, 'daily')
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
+                mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(directory)), \
                 mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
                 contextlib.redirect_stderr(out), mock.patch.object(cvm, 'vps') as remote, \
                 mock.patch.object(cvm, 'run', return_value=report['cli']) as run, \
                 mock.patch.object(cvm, 'deep_check') as deep:
+            report['mac'][1] = report['mac'][1].replace(cvm.digest(os.fsencode(ROOT)), cvm.digest(os.fsencode(directory)))
             module.return_value.load_config.return_value = config
             module.return_value.check_login.return_value = ('OK', 'daily')
             module.return_value.route_status.return_value = ('OK', 'utun1')
-            deep.return_value = {'separate': False, 'admin': False, 'bypass': True}
+            deep.return_value = {'sandbox': True, 'bypass': True}
             data = cvm.payload('mac', False, False)
             self.assertEqual(cvm.apply(data), 0)
             report['manifest']['commit'] = data['commit']
@@ -266,13 +300,20 @@ class Main(unittest.TestCase):
             deep.assert_not_called()
             self.assertFalse(record.exists())
             manifest = report['manifest']
+            wrong_scope = dict(report, mac=[0, report['mac'][1].replace('scope: ', 'scope: wrong-'), ''])
+            remote.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(wrong_scope), ''), ok]
+            self.assertEqual(cvm.main(['doctor', '--deep']), 1)
+            self.assertIn('受限回连', out.getvalue())
+            run.assert_not_called()
+            deep.assert_not_called()
             after = dict(manifest, pending=None, files=dict.fromkeys(manifest['files'], '正常'),
                          manifest_digest=cvm.digest(json.dumps(manifest, sort_keys=True).encode()))
             remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
             self.assertEqual(cvm.main(['doctor', '--deep']), 0, out.getvalue())
+            self.assertEqual(run.call_args.kwargs['cwd'], directory)
             self.assertIn('deep_at', cvm.load_json(record))
             self.assertEqual(cvm.load_json(record)['deep_privacy'], deep.return_value)
-            self.assertIn('共用日常 Mac 账号', out.getvalue())
+            self.assertIn('动态目录沙箱', out.getvalue())
             self.assertIn('bypassPermissions', out.getvalue())
             self.assertNotIn(ENV['TZ'], record.read_text())
             changed = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, TZ='America/New_York')), '')
@@ -376,7 +417,7 @@ class Main(unittest.TestCase):
             module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host')
             module.return_value.check_login.return_value = ('WARN', 'legacy')
             module.return_value.route_status.return_value = ('WARN', 'en1')
-            module.return_value.ssh_failure.return_value = (False, '认证失败')
+            module.return_value.ssh_failure.return_value = '认证失败'
             self.assertEqual(cvm.doctor(), 1)
             self.assertIn('认证失败', output.getvalue())
             self.assertIn('en1', output.getvalue())
@@ -404,6 +445,16 @@ class Main(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cvm.install('vps', False, False)
         self.assertIn('scripts/cvm', run.call_args[0][0])
+
+    def test_standalone_install_and_upgrade_block_unsafe_access(self):
+        with mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'launcher_config', return_value=('a','b','c')), \
+                mock.patch.object(cvm, 'project_account', side_effect=ValueError('管理员')), \
+                mock.patch.object(cvm, 'apply') as apply, mock.patch.object(cvm, 'vps') as remote, \
+                contextlib.redirect_stderr(io.StringIO()):
+            for argv in (['install', 'vps'], ['install', 'mac', '--adopt'], ['upgrade', '--dry-run']):
+                self.assertEqual(cvm.main(argv), 1)
+            apply.assert_not_called()
+            remote.assert_not_called()
 
 
 if __name__ == '__main__':

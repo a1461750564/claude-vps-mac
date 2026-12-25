@@ -84,7 +84,7 @@ def routing_matcher():
     return output.split()[0]
 
 
-def connection(checksums):
+def connection(checksums, token=''):
     result = {'mac': False, 'peer': None, 'cli': None, 'routing': None}
     result.update(session_report(checksums))
     try:
@@ -95,10 +95,11 @@ def connection(checksums):
         pass
     if verified(BRIDGE, checksums):
         try:
-            lines = invoke([BRIDGE, 'check']).splitlines()
+            lines = invoke([BRIDGE, 'check'], env=dict(os.environ, CVM_GRANT=token)).splitlines()
             peers = [line[6:] for line in lines if re.fullmatch(r'peer: (?:[ab]-)?[0-9a-f]{64}', line)]
-            if 'system: Darwin' in lines and len(peers) == 1:
-                result.update(mac=True, peer=peers[0])
+            scopes = [line[7:] for line in lines if re.fullmatch(r'scope: [0-9a-f]{64}', line)]
+            if 'system: Darwin' in lines and len(peers) == len(scopes) == 1:
+                result.update(mac=True, peer=peers[0], scope=scopes[0])
         except (OSError, ValueError, subprocess.TimeoutExpired):
             pass
     return result
@@ -174,7 +175,15 @@ exports=$(compgen -e) || exit 1
 clean=yes
 for key in $exports; do
     case "$key" in
-        HOME|PATH|TZ|LANG|LC_ALL|LANGUAGE|PWD|SHLVL|_|MAC_PROJECT_DIR|MAC_PROJECT_MOUNT) ;;
+        HOME|PATH|TMPDIR|XDG_CACHE_HOME|TZ|LANG|LC_ALL|LANGUAGE|PWD|SHLVL|_|MAC_PROJECT_DIR|MAC_PROJECT_MOUNT) ;;
+        npm_config_cache) test "$npm_config_cache" = "$XDG_CACHE_HOME/npm" || clean=no ;;
+        PIP_CACHE_DIR) test "$PIP_CACHE_DIR" = "$XDG_CACHE_HOME/pip" || clean=no ;;
+        GIT_CONFIG_GLOBAL) test "$GIT_CONFIG_GLOBAL" = "${HOME%/*}/gitconfig" || clean=no ;;
+        GIT_CONFIG_COUNT) test "$GIT_CONFIG_COUNT" = 2 || clean=no ;;
+        GIT_CONFIG_KEY_0) test "$GIT_CONFIG_KEY_0" = safe.directory || clean=no ;;
+        GIT_CONFIG_VALUE_0) test "$GIT_CONFIG_VALUE_0" = "$PWD" || clean=no ;;
+        GIT_CONFIG_KEY_1) test "$GIT_CONFIG_KEY_1" = user.useConfigOnly || clean=no ;;
+        GIT_CONFIG_VALUE_1) test "$GIT_CONFIG_VALUE_1" = true || clean=no ;;
         OLDPWD) test -z "${OLDPWD+x}" || clean=no ;;
         *) clean=no ;;
     esac
@@ -183,21 +192,36 @@ done
 
 
 ENV_PROBE = """
-import grp, json, locale, os, sys, time
+import json, locale, os, pwd, sys, tempfile, time
+from pathlib import Path
 values = {k: os.environ.get(k) for k in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')}
 values['locale'] = locale.setlocale(locale.LC_ALL, '')
 values['charmap'] = locale.nl_langinfo(locale.CODESET)
 values['offsets'] = [time.strftime('%z', time.localtime(int(t))) for t in sys.argv[2:]]
 values['clean'] = sys.argv[1] == 'yes' and bool(os.environ.get('HOME') and os.environ.get('PATH'))
-values['admin'] = sys.platform == 'darwin' and grp.getgrnam('admin').gr_gid in os.getgroups()
-# The only file tested outside the throwaway project is its owner's new empty fixture.
-owner = os.stat('../owner-only', follow_symlinks=False).st_uid
-values['separate'] = owner != os.getuid()
-try:
-    fd = os.open('../owner-only', os.O_RDONLY | os.O_NOFOLLOW)
-except PermissionError:
-    values['readable'] = False
-else:
+home = Path(os.environ.get('HOME', ''))
+work = home.parent
+values['workspace'] = False
+if (home.is_absolute() and str(home) != pwd.getpwuid(os.getuid()).pw_dir
+        and not work.is_relative_to(Path.cwd()) and not Path.cwd().is_relative_to(work)
+        and os.environ.get('GIT_CONFIG_GLOBAL') == str(work / 'gitconfig')
+        and os.environ.get('GIT_CONFIG_VALUE_0') == str(Path.cwd())
+        and os.environ.get('GIT_CONFIG_VALUE_1') == 'true'):
+    for key, name in [('HOME', 'home'), ('TMPDIR', 'tmp'), ('XDG_CACHE_HOME', 'cache')]:
+        folder = work / name
+        if os.environ.get(key) != str(folder) or folder.resolve() != folder:
+            break
+        with tempfile.TemporaryFile(dir=folder) as sample:
+            sample.write(b'ok')
+    else:
+        values['workspace'] = True
+# Neither the parent nor a project symlink targeting it should be readable.
+values['readable'] = False
+for path in ('..', 'outside'):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    except PermissionError:
+        continue
     os.close(fd)
     values['readable'] = True
 print(json.dumps(values))
@@ -208,7 +232,7 @@ def check_tool_environment(env, expected):
     zone = ZoneInfo(expected['TZ'])
     year = datetime.now(timezone.utc).year
     samples = [datetime(year, month, 15, 12, tzinfo=timezone.utc) for month in (1, 7)]
-    command = EXPORT_PROBE + shlex.join(['/usr/bin/python3', '-I', '-c', ENV_PROBE]) + ' "$clean" ' + ' '.join(
+    command = EXPORT_PROBE + shlex.join(['python3', '-I', '-c', ENV_PROBE]) + ' "$clean" ' + ' '.join(
         str(int(t.timestamp())) for t in samples)
     actual = json.loads(invoke([RUN, command], env=env))
     wanted = dict(expected, locale=expected['LC_ALL'], charmap='UTF-8',
@@ -218,10 +242,10 @@ def check_tool_environment(env, expected):
     check(not different, 'Mac 工具时区或语言与 VPS 不一致：%s。请核对 Mac 时区库、locale 和回连环境。'
           % '、'.join(different))
     check(actual.get('clean') is True, 'Mac 工具环境超出白名单或缺少 HOME、PATH，请核对登录环境和桥接版本。')
-    check(all(type(actual.get(k)) is bool for k in ('admin', 'separate', 'readable')),
-          'Mac 账号隔离结果不完整。')
-    check(actual['readable'] == (not actual['separate']), 'Mac 回连账号对项目外的临时私有文件访问权限异常。')
-    return {'separate': actual['separate'], 'admin': actual['admin']}
+    check(type(actual.get('readable')) is bool, 'Mac 目录隔离结果不完整。')
+    check(not actual['readable'], 'Mac 沙箱可打开项目外目录，检查强制命令和访问限制。')
+    check(actual.get('workspace') is True, '项目专用 HOME、缓存、临时目录或 Git 配置检查失败。')
+    return {'sandbox': True}
 
 
 def check_result_hook(env, run_hook, zone):
@@ -312,6 +336,23 @@ def exercise(project, session, peer, token, environment, hook_commands):
     return disconnect(project, env), privacy, timings
 
 
+def private_ssh_probe(session, env):
+    # Keep the parent in the host namespace so it can always unmount SSHFS.
+    # exec the actual bridge after unshare, just like a CLI tool invocation.
+    program = """
+import os, runpy, sys
+from pathlib import Path
+runpy.run_path(sys.argv[1])['private_projects'](Path.cwd())
+os.execv(sys.argv[2], [sys.argv[2], 'check'])
+"""
+    result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', program, LAUNCHER, BRIDGE],
+                            cwd=session, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=30)
+    if result.returncode or result.stdout.strip() != 'OK':
+        detail = ('Bad owner or permissions，请检查回连配置文件的属主、权限及 Include。'
+                  if 'Bad owner or permissions' in result.stderr else result.stderr.strip())
+        raise ValueError('VPS 私有挂载命名空间内 SSH 回连失败。' + detail)
+
+
 def deep(request):
     project, token = request['project'], request['token']
     check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
@@ -330,7 +371,8 @@ def deep(request):
     check(session.parent == control / 'projects'
           and re.fullmatch('[0-9a-f]{64}', session.name) and re.fullmatch('[0-9a-f]{64}', binding),
           '项目工作目录或会话标识含设备标签。')
-    env = launcher['session_env']({}, str(WRAPPERS), project, str(session))
+    env = launcher['session_env'](os.environ, str(WRAPPERS), project, str(session))
+    env['MAC_PROJECT_PEER'] = binding
     check(env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS') == '1', '项目启动环境未关闭 Git 快照。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
     hook_commands = {}
@@ -346,6 +388,7 @@ def deep(request):
     source = ('fuse.sshfs', launcher['mount_source'](session.name, peer))
     try:
         launcher['mount_project'](project, session, peer)
+        private_ssh_probe(session, env)
         sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=binding,
                                                    MAC_PROJECT_MOUNT=str(session)))
         pid, privacy, timings = exercise(project, session, binding, token, request['environment'], hook_commands)
@@ -359,7 +402,8 @@ def deep(request):
     permissions = settings.get('permissions', {})
     check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
     privacy['bypass'] = permissions.get('defaultMode') == 'bypassPermissions'
-    return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings}
+    return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings,
+            'ssh_config_d': any(Path('/etc/ssh/ssh_config.d').glob('*.conf'))}
 
 
 def cleanup(launcher, control, session, source):
@@ -383,13 +427,15 @@ if __name__ == '__main__':
         check(os.geteuid() != 0 and Path.home() == HOME, '请使用 VPS 普通账号 claude。')
         os.chdir(HOME)
         data = json.load(sys.stdin)
+        token = data.pop('_grant', '')
         action = sys.argv[1]
         if action == 'deep':
+            os.environ['CVM_GRANT'] = token
             result = deep(data)
         elif action == 'sessions':
             result = session_report(data['checksums'])
         else:
-            result = connection(data['checksums'])
+            result = connection(data['checksums'], token)
         print(json.dumps(result))
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
         sys.exit(str(error))

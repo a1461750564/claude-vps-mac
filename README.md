@@ -10,9 +10,9 @@
 
 官方 Claude Code 在 VPS 上登录、保存会话，模型请求走 VPS 的网络。Tailscale 负责连通 Mac 和 VPS，Mac 日常上网仍走原来的网络。使用期间，发起会话的 Mac 要保持唤醒，项目盘也要在线。
 
-> **权限与隐私**　建议让 VPS 回连[独立的 Mac 标准账号](docs/setup-mac.md#独立开发账号)，只授权需要的项目。日常账号继续使用原来的终端和启动器。共用账号时，Bash 也能访问该账号可读的其他文件。文件内容和命令输出可能进入会话记录及模型上下文。
+> **v1.2.1 开发版**　在 Mac 哪个项目目录输入 `claude`，就临时授权哪个目录。不用登记项目或新建账号。同一目录多开共享授权和 SSHFS，最后一个本地启动器退出后失效。首次使用须配置[受限回连入口](docs/setup-mac.md#动态目录沙箱)。
 
-**v1.2.0 开发版 · [两台 Mac 共用一台 VPS](docs/deploy.md#接入第二台-mac)**　在哪台 Mac 输入 `claude`，VPS 就回连哪台。两台可以同时工作，即使项目路径完全相同，也各自读写、搜索、跑测试和续聊。无需手动切换 IP。
+**[两台 Mac 共用一台 VPS](docs/deploy.md#接入第二台-mac)**　在哪台 Mac 输入 `claude`，VPS 就回连哪台。两台可以同时工作，即使项目路径相同，也各自读写、搜索、跑测试和续聊。
 
 双机只接受已登记的 Tailscale 来源。设备无法识别或回连失败时会停止，不会改连另一台。适用于同一个人的两台可信 Mac，Claude 登录、额度、全局配置和 VPS 资源共用。[使用边界与验收](docs/operations.md#双机验收与回退)
 
@@ -24,8 +24,8 @@
 
 | 准备项 | 需要什么 |
 | --- | --- |
-| [Mac](docs/setup-mac.md) | 开启远程登录。登录账号能读写项目，能运行系统 Python 3、Git、ripgrep 和项目工具。 |
-| [VPS](docs/setup-vps.md) | Debian 12，x86_64 或 ARM64，至少 4 GB 内存。需要 root 管理 SSH、TUN 设备和普通用户可用的 FUSE 挂载。 |
+| [Mac](docs/setup-mac.md) | 远程登录、项目专用强制命令、系统 Python 3、`sandbox-exec`、Git 和 ripgrep。项目工具需要在受限环境里复验。 |
+| [VPS](docs/setup-vps.md) | Debian 12，x86_64 或 ARM64，至少 4 GB 内存。需要 root 管理 SSH、TUN 设备和普通用户可用的 FUSE 挂载和私有挂载命名空间。 |
 | [双向连接](docs/deploy.md#向导开始前) | 两端加入同一 Tailscale 私网。新装分别配置管理、日常登录和 VPS 回连 Mac 的 SSH 密钥与主机校验。Mosh 可选。 |
 | Claude 账号 | 准备自己的账号和可用订阅。等向导提示后，在 VPS 的普通账号 `claude` 下登录。已有 CLI 需为 2.1.295 或更高版本。 |
 
@@ -33,10 +33,10 @@
 
 ### 2. 在 Mac 下载并预览
 
-在 [GitHub 发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认目标标签后，在 Mac 终端用 Git 下载对应版本。以下命令以单机版 `v1.1.1` 为例。双机需使用包含 v1.2.0 功能的同一份干净提交。安装器需要 Git 版本记录，请保留 `.git` 目录。
+本页对应开发中的 v1.2.1。使用前先在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)核对版本，或使用已经审查过、含 `scripts/mac/project_gate.py` 的同一份干净提交。旧版请用随版本附带的文档。安装器依赖 `.git`。
 
 ```bash
-git clone --branch v1.1.1 https://github.com/a1461750564/claude-vps-mac.git
+git clone https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -45,14 +45,14 @@ scripts/cvm install mac --dry-run
 
 ### 3. 运行向导并验收
 
-按[向导准备清单](docs/deploy.md#向导开始前)完成两端配置后，在同一个仓库目录逐条运行。把 `dev` 换成已准备好的 Mac 开发账号短名。若选择共用当前账号，两条命令都去掉 `--mac-user dev`。
+按[向导准备清单](docs/deploy.md#向导开始前)完成两端配置后，在仓库目录逐条运行。
 
 ```bash
-scripts/cvm setup --mac-user dev --dry-run
-scripts/cvm setup --mac-user dev
+scripts/cvm setup --dry-run
+scripts/cvm setup
 ```
 
-第一条联网验证双向 SSH、检查回连账号能否读取本仓库，并预览安装计划。确认无冲突后再运行第二条。按提示选择偏好、确认写入并完成官方登录，向导会运行基础体检。
+第一条联网验证双向 SSH、启动账号和临时授权，预览安装计划。确认无冲突后再运行第二条。按提示选择偏好、确认写入并完成官方登录，向导会运行基础体检。
 
 向导默认启用[中文状态栏](docs/operations.md#中文状态栏)并[关闭可选遥测](docs/setup-vps.md#5-cli-设置与全局规则)。272K 自动压缩窗口、1 小时提示词缓存、跳过工具权限询问均需单独选择。已有个人设置会保留，遇到冲突时向导会停下。
 
@@ -69,7 +69,7 @@ scripts/cvm status
 
 ## 日常使用
 
-**在 Mac 终端进入要修改的项目目录**，按需选择一条命令。启动器会拒绝个人主目录和整块磁盘的根目录。
+**进入想让 Claude 操作的目录**，按需选择一条命令。比如在 `app/src` 启动，授权范围就只有 `src`。要操作整个仓库，请从仓库根目录启动。
 
 ```bash
 claude          # 开始对话
@@ -79,7 +79,9 @@ claude-ssh      # 指定使用 SSH
 claude-mosh     # 临时尝试 Mosh
 ```
 
-`claude` 按配置使用 Mosh 或 SSH。退出会话用 `/exit`。
+同一目录可以开多个窗口，避免同时写同一文件。不同项目请从各自目录启动，父子目录不允许同时授权。目录内的隐藏文件、密钥、Git 历史都在可访问范围内。
+
+`claude` 只走 Tailscale。Mosh 暂时断网但本地进程还在时可恢复。最后一个窗口退出或被强制结束后，重新运行 `claude -c` 会申请新的授权。正常退出用 `/exit`。
 
 **续接旧会话**　旧会话的提示快照和历史中可能保留以前的环境说明。升级后想确认新的启动行为，请新开会话。启动器保留你手动指定的 CLI 参数。
 
@@ -99,7 +101,9 @@ claude-mosh     # 临时尝试 Mosh
 
 ### Claude 在项目会话里能看到什么
 
-回到 Mac 的命令及其子进程默认使用 VPS 的时区和语言。桥接只从 Mac 登录环境保留 `HOME` 和 `PATH`。Mac 系统设置、普通终端和桌面应用保持原样。依赖其他个人环境变量的构建工具需要单独验证。
+回到 Mac 的项目命令及其子进程默认使用 VPS 的时区和语言。每个项目在仓库外有自己的 `HOME`、缓存和临时目录，SSHFS 不共享这些目录。项目盘重新挂载后，只要卷 UUID、路径和目录编号不变，就能复用缓存。临时目录和缓存缺失时自动补建。当前用户重建的目录权限过宽时，下次调用会收紧到 `0700`，保留已有文件。符号链接和其他用户的目录仍会被拒绝。
+
+启动器只带入 Mac 全局 Git 姓名和邮箱，项目自己的署名优先。使用固定工具路径，Homebrew 的 `lib` 只读。允许 IP 联网和系统 DNS 解析，限制 Docker 和 SSH 代理套接字、Apple Events 和 `open`。依赖个人凭据、全局 Git 钩子或其他目录的工具需要复验，详见[动态目录沙箱](docs/setup-mac.md#动态目录沙箱)。Mac 普通终端和桌面应用保持原样。
 
 | 场景 | Claude 看到的内容 |
 | --- | --- |
@@ -109,7 +113,7 @@ claude-mosh     # 临时尝试 Mosh
 
 官方 CLI 仍可提供工作目录和系统信息。个人 `CLAUDE.md`、项目规则、记忆和工具输出仍可能包含环境细节。升级不会改动这些内容。[返回脱敏](docs/operations.md#bash-返回脱敏)只处理能识别的 Bash 成功结果。文件、管道和重定向保留原文。直接查询系统仍可看到实际执行环境。
 
-`scripts/cvm doctor --deep` 会[检查工具环境与隐私设置](docs/operations.md#隐私隔离检查)，包括 1 月和 7 月的 UTC 偏移、Git 时间换算和源码对照。共用日常 Mac 账号或默认自动批准时会提示风险。
+`scripts/cvm doctor --deep` 会[检查工具环境与隐私设置](docs/operations.md#隐私隔离检查)。Mac 沙箱不可用、VPS 无法隔开挂载、隔离后 SSH 回连失败或能打开测试项目的父目录时停止。默认自动批准仍会提示风险。
 
 [架构与路由细节](docs/architecture.md) · [组件安装位置](docs/architecture.md#组件) · [多会话使用](docs/operations.md#多会话与容量)
 
@@ -122,16 +126,17 @@ claude-mosh     # 临时尝试 Mosh
 | `scripts/cvm status` | 查看双向连接、两端版本、CLI 版本和上次深检结果 |
 | `scripts/cvm setup --add-mac --dry-run` | 在第二台 Mac 预检回连和本机安装，保留 VPS 现有设置 |
 | `scripts/cvm sessions` | 查看本机的活跃项目、会话和 VPS 可用内存 |
+| `scripts/cvm list-old-workspaces` | 只读查看 Mac [新版运行目录](docs/operations.md#核对项目运行目录)对应的项目路径、占用、最后使用时间和原项目状态 |
 | `scripts/cvm doctor` | 检查启动器、脚本、账号和路由设置 |
 | `scripts/cvm doctor --deep` | 在临时项目验证两端协作 |
 | `scripts/cvm upgrade --dry-run` | 预览两端脚本将如何更新 |
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**升级到 v1.2.0**　从第一台 Mac 升级共享 VPS。单机用户保留原登记文件和启动方式。双机用户再从第二台 Mac 运行接入向导。[完整升级步骤](docs/operations.md#升级部署)
+**升级到 v1.2.1 前**，两台 Mac 都要完成[受限入口迁移和回退准备](docs/operations.md#升级部署)。新版协议和旧的普通 SSH 回连授权不兼容。
 
-- 已使用 v1.1.0 的两项 Hook，先用 `scripts/cvm upgrade --dry-run` 预览。此次只需更新桥接文件，不用重新配置模型或 Hook。
-- 从 v1.0.0 升级，先用 `scripts/cvm setup --dry-run` 预览，再用 `scripts/cvm setup` 合并两项 Hook。独立回连账号沿用原来的 `--mac-user` 参数。也可[手动迁移](docs/setup-vps.md#5-cli-设置与全局规则)。
+- 先退出会话，正常卸载旧挂载并关闭项目专用复用连接。为现有账号配置专用强制命令，撤销该项目以前的宽权限回连授权。
+- 在第一台预览 `scripts/cvm upgrade --dry-run`，共享 VPS 只升级一次。两台分别执行深检。未通过前保持项目入口停用。
 
 升级后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。遇到文件冲突时先核对[安装记录与备份](docs/operations.md#维护命令)。
 
@@ -155,7 +160,7 @@ claude-mosh     # 临时尝试 Mosh
 
 **终端能对话，为什么项目打不开？**
 
-单机可临时用公网 SSH 接通对话，VPS 回连 Mac 仍需要 Tailscale。双机要从各自的 Tailscale 地址发起连接，公网入口无法选择设备。确认 Mac 已唤醒、项目盘在线，再看[诊断顺序](docs/operations.md#诊断顺序)。
+私网预检失败时启动器会停止。已连接的 Mosh 可能暂时保留画面，文件和命令通道仍需要有效的 Mac 启动器、Tailscale 和在线的项目盘。见[诊断顺序](docs/operations.md#诊断顺序)。
 
 **怎么确认升级后还能正常改代码？**
 

@@ -17,8 +17,10 @@ flowchart TB
     CLI -->|"读写文件"| M["SSHFS"]
     H --> MP["mac-project"]
     W --> MP
-    MP -->|"SSH 回连"| G["Mac 进程组 · Bash"]
-    M -->|"SFTP"| P["Mac 项目目录"]
+    MP -->|"SSH 回连"| GATE["Mac 目录授权 · 强制命令"]
+    GATE --> G["受限进程组 · Bash"]
+    M -->|SFTP| GATE
+    GATE -->|受限 SFTP| P["Mac 授权项目"]
     G --> P
 ```
 
@@ -37,12 +39,12 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 ## 一次启动
 
-1. Mac 启动器读取本机私有 JSON，传入当前项目路径和 CLI 参数。
+1. Mac 启动器读取本机私有 JSON，取得当前目录的真实路径和 CLI 参数。
 2. 通过 Tailscale 私网预检 OpenSSH 连接。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
-3. 新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
-4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
+3. Mac 验证命令与 SFTP 两种沙箱，启动器持锁并把本轮授权传给 VPS。新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
+4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -F ~/.ssh/config -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
 5. 用设备登记和项目路径确定稳定挂载点。SSH 固定公钥验证主机。每次执行命令或双机重连时，桥接会核对登记、实际 SSH 目标和项目绑定。
-6. 挂载或复用 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
+6. 按设备、目录和授权代次挂载或复用 SSHFS。VPS 在会话私有的挂载命名空间里只映射本轮 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
 启动器默认只追加一句 macOS 命令环境说明，不描述设备、网络和回连机制。路由由 Hook、命令包装和挂载完成。CLI 进程环境仍保留两项路径和项目绑定供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。进程可见的变量与模型收到的文本是两回事。已有会话历史不会重写。
 
@@ -50,7 +52,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 ### 两台 Mac 如何分开
 
-双机登记下，VPS 从启动 SSH 的 `SSH_CONNECTION` 读取来源。Mosh 也按建立会话时的 SSH 来源选择，恢复终端时不重新选设备。两台都不传目标别名。发起地址匹配 `primary` 用 `mac-project`，匹配 `secondary` 用 `mac-project-2`。缺少来源、来源未登记、地址重复、从公网进入都会停止。原单机登记仍支持公网对话回退，通过 Tailscale 连接的其他 Mac 不会自动接管它。
+双机登记下，VPS 从启动 SSH 的 `SSH_CONNECTION` 读取来源。Mosh 也按建立会话时的 SSH 来源选择，恢复终端时不重新选设备。两台都不传目标别名。发起地址匹配 `primary` 用 `mac-project`，匹配 `secondary` 用 `mac-project-2`。缺少来源、来源未登记、地址重复、从公网进入都会停止。单机登记也必须匹配 Tailscale 来源。
 
 | 项目 | Mac A | Mac B |
 | --- | --- | --- |
@@ -59,7 +61,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 | 会话登记与启动锁目录 | `.` | `devices/b-<摘要>/` |
 | SSH 连接复用路径 | `~/.ssh/cvm-a-%C` | `~/.ssh/cvm-b-%C` |
 
-双机模式下，`MAC_PROJECT_PEER` 存放按设备身份和项目路径计算的摘要。工作目录、挂载来源和传入 CLI 的绑定值均不含 A/B 标签。两个同路径项目有不同的目录和挂载锁。清理空闲挂载时按来源核对归属。双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一绑定。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
+双机模式下，`MAC_PROJECT_PEER` 存放按设备身份和项目路径计算的摘要。工作目录、挂载来源和传入 CLI 的绑定值均不含 A/B 标签。两个同路径项目有不同的目录和挂载锁。清理空闲挂载时按来源核对归属。单机和双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一绑定。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
 
 启动器和维护命令使用直连 SSH，以免把跳板当成发起机器。排查不同版本的行为时可对照 [Mosh 服务端的 SSH 来源与子进程启动](https://github.com/mobile-shell/mosh/blob/master/src/frontend/mosh-server.cc) 和 [SSHFS 3.7.3 的 ssh_command 处理](https://github.com/libfuse/sshfs/blob/sshfs-3.7.3/sshfs.c#L3680-L3698)。
 
@@ -68,13 +70,14 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
 - VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
+- 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示回到项目目录或改用相对路径。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
-- `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`，通过原 SSH 命令传给守护程序。登录 Zsh 初始化后，守护程序只把核验过的 `HOME`、登录 `PATH` 和这四项交给 Bash，不增加日常 SSH 往返或子进程。Bash 自行设置工作目录等变量，`mac-run` 仍导出两个项目路径变量。Git 包装会按命令传入 Git 所需的参数与变量。会话外的手动调用和安装预检沿用登录环境。
+- `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`。受限入口固定工具路径，按目录身份分配独立的 HOME、缓存和临时目录。项目命令可读取启动器按姓名、邮箱生成的 Git 配置，SSHFS 仅映射项目。守护程序只保留必要的账号、路径、Git 和时区语言变量，`mac-run` 再导出两个项目路径变量。
 - 启动器只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。
 - CLI 自身的 git 调用（如 diff、worktree 和旧版的启动快照）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)
-- 命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
+- 启动前注册断线监听，监听失败报错退出，已启动的命令按进程组清理。命令结束、超时或通道关闭时清理整个进程组；持续服务需让主进程保持前台，并使用工具的 run_in_background。
 - 命令首行或末行末尾的 `#vps`、单独 cd 不走 Mac 包装。单独 cd 用来保存原生 Bash 的 cwd；export 不跨调用保存。
 - hook 按 shell 词法找出各简单命令的程序（解释器取其脚本，heredoc 正文视为数据）。可识别 `env`、`command`、`timeout` 及它们的组合。无法确定这些包装实际执行的程序，又混有 VPS 专属程序时，拒绝并提示拆分。程序只在 VPS 存在时整条留在 VPS：mac-project、`~/.claude` 下的技能脚本、VPS 家目录或 Claude 临时目录中挂载外的文件。这类程序在 Mac 上必然找不到，路由到 Mac 只会失败。同一条命令若还含项目工具链（包管理、构建、测试或项目脚本）则拒绝并提示拆分，不在 VPS 执行项目工作；其余命令（文本处理、`python3 -c` 等）随之在 VPS 执行。无法解析且含 `mac-project` 的命令会被拒绝，其他解析失败的命令交给 Mac 的 shell 报错。
 
@@ -88,6 +91,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 | 源文件 | 安装位置 | 用途 |
 | --- | --- | --- |
+| [project_gate.py](../scripts/mac/project_gate.py) | Mac 的 `/Library/ClaudeMac/project_gate.py` | 管理员安装，启动账号执行。核对启动器存活状态，对命令和 SFTP 强制应用目录沙箱 |
 | [Mac 启动器](../scripts/mac/claude) | Mac 的 `~/.local/bin/claude` | 传入项目路径，选择对话通道。`claude-ssh` 和 `claude-mosh` 是同目录的链接 |
 | [claude-mac-root.sh](../scripts/vps/claude-mac-root.sh) | `/root/.local/bin/claude-mac` | 兼容旧版管理入口。root 通过 `runuser` 切换到 `claude` |
 | [claude-mac.py](../scripts/vps/claude-mac.py) | `~claude/.local/bin/claude-mac` | 预检、挂载项目、启动 CLI |
@@ -116,18 +120,20 @@ Mac 启动器由当前用户运行。除了兼容旧入口的 root 分发器，�
 
 SSHFS 用 direct_io 避免文件内容缓存；同步写入等待 Mac 返回，元数据缓存仍可能短暂滞后。它避免双向副本同步，却没有解决本地编辑器、多个 Claude 会话同时写同一文件的竞争。
 
-启动器在最终检查和 `execve` 之间短暂持锁，启动后即释放。状态目录的 `session-pids/` 用空文件登记进程号和随机标识，不保存项目路径。查询仅核对登记过的普通账号进程，匹配 `CVM_SESSION_ID` 和挂载目录摘要，排除子进程及被复用的进程号。退出后立即不再计数，下一次启动时清理失效标记。同一目录已有会话时提示，不阻止多开。范围见[多会话与容量](operations.md#多会话与容量)。
+启动器持锁时先检查同目录会话，再进入私有命名空间、登记当前会话，执行 `execve` 时释放锁。读取 [`/proc/<pid>/environ`](https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html) 受 [ptrace 权限检查](https://man7.org/linux/man-pages/man2/ptrace.2.html)约束，进入另一个用户命名空间后即使 UID 相同也可能读不到旧会话。状态目录的 `session-pids/` 用空文件登记进程号和随机标识，不保存项目路径。查询仅核对登记过的普通账号进程，匹配 `CVM_SESSION_ID` 和挂载目录摘要，排除子进程及被复用的进程号。退出后立即不再计数，下一次启动时清理失效标记。同一目录已有会话时提示，不阻止多开。范围见[多会话与容量](operations.md#多会话与容量)。
 
-Mac 回连公钥限制来源地址、禁用转发和 PTY，普通 SSH 仍继承登录账号的文件权限。只挂载项目不能阻止 Bash 访问该账号可读的其他目录。可以使用[独立开发账号](setup-mac.md#独立开发账号)，实际访问范围由 macOS 授权决定。
+Mac 的[受限入口](setup-mac.md#动态目录沙箱)由专用公钥的 `command=` 强制执行。每个启动器持有一把不可继承的系统文件锁。同一真实路径、卷和目录编号的活跃启动器使用相同随机授权。每次回连都核对锁和目录身份，存量通道也定期复查。系统重启或强制退出释放锁，磁盘记录不能单独授权。[Apple 文件锁说明](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)
+
+VPS 上 [Linux 挂载命名空间](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html)隔开不同会话的挂载视图。同一目录、同一轮授权仍用同一个底层挂载。会话只看到自己的项目，旧进程也不会因同路径重挂而自动获得新挂载。授权只传给桥接和相关 VPS 进程，不加入模型提示、挂载名和 Mac 工具环境。项目内代码、同账号下的其他凭据、主动索取其他会话授权的 VPS 管理者仍需信任。
 
 CLI 的 bypassPermissions 不授予 Linux root，也不关闭模型安全规则。VPS 保存订阅令牌、会话记录和读过的代码上下文，项目“不建副本”不等于“内容从不离开 Mac”。
 
 ## 失败与回退
 
-非交互调用、help/version/print、任一端缺少 Mosh、端口池已满或端口检查失败时使用 SSH。Mosh 条件不满足时保留原私网入口和账号。仅预检明确报告私网地址连接超时或网络不可达时才尝试一次公网 SSH，保持严格主机密钥校验。认证失败、主机密钥异常、拒绝连接和无法分类的错误都停止。Mac 操作仍依赖 Tailscale。
+非交互调用、help/version/print、任一端缺少 Mosh、端口池已满或端口检查失败时使用 SSH。Mosh 条件不满足时保留原私网入口和账号。私网 SSH 预检失败直接停止，不尝试公网 SSH。
 
 启动器验证用户配置中的路由命令及 `onFailure=block`，并检查常见的禁用参数与配置。命令路由脚本内部错误返回拒绝，脚本无法启动或超时由已加载该配置的 CLI 处理。启动检查无法覆盖所有受管策略、插件或会话中途的配置变化，升级后仍要核对真实工具行为。
 
-SSHFS 新挂载和复用时都对随机子路径做限时只读查询，避免仅命中挂载根目录的属性缓存。旧版本、登记变化或失效的已有挂载只尝试一次普通卸载，成功后重挂并复查。忙挂载、外部文件系统和非空本地目录不会被强制替换。进入目录后再次核对挂载来源，其他空闲挂载也仅回收能识别为本项目的条目。
+SSHFS 新挂载和复用时都对随机子路径做限时只读查询。挂载来源带本轮授权的摘要。重开同一目录时，只有同一设备、同一项目、不同代次且再次通过 Mac 验证的旧挂载才允许延迟卸载，旧进程占用不会卡住新授权。进入私有挂载视图前，启动器取得项目锁并持有到启动 CLI。其他项目清理空闲挂载时，先取得该项目的排他锁，再查活跃会话。同一轮授权的忙挂载保留，外部文件系统和非空本地目录不会被覆盖。
 
 Mosh 启动后 UDP 握手失败不会自动再启动一个 SSH 会话，避免未知状态下产生重复进程。手动用 claude-ssh 重新进入前，核对遗留会话。Mosh 终端恢复也不代表离线期间的文件操作成功。[Mosh 官方说明](https://mosh.org/)

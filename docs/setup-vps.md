@@ -19,7 +19,7 @@ df -h / /home
 test -c /dev/net/tun && test -c /dev/fuse
 ```
 
-选 VPS 时先确认服务商允许普通用户使用 FUSE。`test -c /dev/fuse` 应退出 0；装了 `sshfs` 和 `fuse3` 并不代表设备可用。设备存在后，还需用 `claude` 用户实际挂载临时项目，见 [首次验收](operations.md#首次验收)。
+选 VPS 时确认普通账号能使用 [Linux 用户与挂载命名空间](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html) 和 FUSE。启动器在私有命名空间里只映射本轮项目，UID/GID 保持不变。系统或服务商禁止创建命名空间时启动会停止，不要为此放宽整机安全策略。`test -c /dev/fuse` 应退出 0；装了 `sshfs` 和 `fuse3` 并不代表设备可用。设备存在后，还需用 `claude` 用户实际挂载临时项目，见 [首次验收](operations.md#首次验收)。
 
 新加入 tailnet 的 VPS 可按下面的设置启用连接：
 
@@ -142,7 +142,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 
 推荐在 Mac 的本仓库目录用 `scripts/cvm` 安装。它经 `launcher.json` 指定的管理入口以 root 写入桥接脚本，替换前备份到 VPS 的 `/var/lib/claude-vps-mac/backups/`，并在同目录的 `manifest.json` 记录所装的提交。需要先完成 [Mac 管理入口](setup-mac.md#3-mac-到-vps-的管理入口) 和 [启动器配置](setup-mac.md#4-准备启动器配置)，暂不需要安装本地启动器。
 
-已有状态目录使用其他名称时，先按[状态目录升级步骤](operations.md#已有部署的状态目录)建立链接，再安装 VPS 脚本，以保留现有登记和会话路径。
+分步安装请先完成[第 4 节的受限密钥与手动登记](#4-vps-到-mac-的-ssh)，再执行本节的安装。已有状态目录使用其他名称时，先按[状态目录升级步骤](operations.md#已有部署的状态目录)建立链接，再安装 VPS 脚本，以保留现有登记和会话路径。
 
 ```bash
 scripts/cvm install vps --dry-run
@@ -151,7 +151,7 @@ scripts/cvm install vps
 
 dry run 逐个列出状态：new、same、update，以及 modified（cvm 安装后被改过）和 unmanaged（不是 cvm 装的，例如已有部署）。后两种核对后加 `--adopt` 才会替换。源文件有未提交的修改时 cvm 拒绝安装，线上因此总能对应到一个提交。
 
-不使用 cvm 时，把本仓库放在 VPS 的 `/opt/claude-vps-mac` 手动安装。先为目标文件留备份；已有部署不要直接覆盖未经核对的文件。已有状态目录使用其他名称时，先按[状态目录升级步骤](operations.md#已有部署的状态目录)建立链接，再执行安装。
+不使用 cvm 时，把本仓库放在 VPS 的 `/opt/claude-vps-mac` 手动安装。先为目标文件留备份；已有部署不要直接覆盖未经核对的文件。分步安装请先完成[第 4 节的受限密钥与手动登记](#4-vps-到-mac-的-ssh)，再执行本节的安装。已有状态目录使用其他名称时，先按[状态目录升级步骤](operations.md#已有部署的状态目录)建立链接，再执行安装。
 
 ```bash
 cd /opt/claude-vps-mac
@@ -170,7 +170,7 @@ install -o claude -g claude -m 700 scripts/vps/mac-rg.py /home/claude/.local/lib
 
 claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 最前，CLI 自身的 git 调用随之在 Mac 执行。缺少该文件时 CLI 回到 VPS git，经挂载执行，查询大型仓库会变慢。项目启动器关闭自动 Git 快照，仍保留内部 Git 路由。
 
-同一目录的 rg 包装负责 Glob/Grep，启动器仅在 Mac 项目会话设置 `USE_BUILTIN_RIPGREP=0`。Mac 的登录环境需已有 rg，VPS 的 `/usr/bin/rg` 负责本机配置、插件等目录的搜索；保留两端正常配置和真实权限。
+同一目录的 rg 包装负责 Glob/Grep，启动器仅在 Mac 项目会话设置 `USE_BUILTIN_RIPGREP=0`。Mac 的受限工具路径需已有 rg，VPS 的 `/usr/bin/rg` 负责本机配置、插件等目录的搜索；保留两端正常配置和真实权限。
 
 不覆盖 `/home/claude/.local/bin/claude`：它必须继续指向官方 CLI。
 
@@ -190,18 +190,18 @@ cat ~/.ssh/claude_mac_ed25519.pub
 
 只把公钥加入 Mac，见 [授权 VPS 公钥](setup-mac.md#2-授权-vps-公钥)。
 
-1. 依据 `examples/vps-ssh.config` 合并当前用户 `~/.ssh/config`，替换 Mac 用户名和 Tailscale IP，保留其他 Host 块。建议填写[独立开发账号](setup-mac.md#独立开发账号)，核对 `ssh -G mac-project` 的 `forwardagent` 为 `no`，包括 SSHFS 使用的连接。
+1. 依据 `examples/vps-ssh.config` 合并当前用户 `~/.ssh/config`，替换 Mac 用户名和 Tailscale IP，保留其他 Host 块。必须填写[启动 claude 的 Mac 账号](setup-mac.md#动态目录沙箱)，核对 `ssh -F ~/.ssh/config -G mac-project` 的 `forwardagent` 为 `no`，包括 SSHFS 使用的连接。
 2. 在 **Mac 本机**读取 `/etc/ssh/ssh_host_ed25519_key.pub`，通过已验证管理路径核对后，在 VPS `~/.ssh/claude_mac_known_hosts` 写入一行：
 
    ```text
    claude-mac-project ssh-ed25519 __VERIFIED_MAC_PUBLIC_HOST_KEY__
    ```
 
-3. **向导安装** 到这里先设置 SSH 文件权限，运行 `ssh -G mac-project` 核对目标，然后返回 Mac 运行向导。它会验证实际回连，并在确认后为首次部署创建登记文件。以下手动登记和安装后的检查可跳过。
+3. **向导安装** 到这里先设置 SSH 文件权限，运行 `ssh -F ~/.ssh/config -G mac-project` 核对目标，然后返回 Mac 运行向导。它会验证实际回连，并在确认后为首次部署创建登记文件。以下手动登记和安装后的检查可跳过。
 
    ```bash
    chmod 600 ~/.ssh/config ~/.ssh/claude_mac_known_hosts ~/.ssh/claude_mac_ed25519
-   ssh -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
+   ssh -F ~/.ssh/config -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
    ```
 
    **手动安装** 全新部署先在当前 `claude` 用户 shell 创建登记目录，再依据 `examples/mac-connection.json` 创建其中的 JSON；模板从 Mac 仓库读取，不假设 VPS 已克隆仓库。已有状态目录先按 [状态目录升级步骤](operations.md#已有部署的状态目录) 核对，不覆盖已有登记。
@@ -220,17 +220,19 @@ cat ~/.ssh/claude_mac_ed25519.pub
    /usr/bin/python3 -m json.tool ~/claude-vps-mac/mac-connection.json >/dev/null
    ```
 
-先验证只读连接：
+安装好 VPS 脚本后，在 VPS 普通账号核对 SSH 参数。
 
 ```bash
-ssh -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
-mac-project check
-mac-project exec '/absolute/Mac/project/path' 'uname -s; pwd; git status --short'
+ssh -F ~/.ssh/config -G mac-project | grep -E '^(hostname|user|port|hostkeyalias|stricthostkeychecking) '
 ```
 
-登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。检查应返回 Darwin、预期 Mac 账号、主目录与真实项目路径。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
+VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.org/ssh.1#F)，包括配置核对、项目命令和 SSHFS。这个文件应属于回连发起用户，建议权限 `0600`。程序拒绝组或其他用户可写的文件。回连不再自动读取系统 `/etc/ssh/ssh_config`，若依赖其中的站点设置，切换前核对项目 Host 块。
 
-在 VPS 普通管理终端运行无参数的 `mac-project check` 还会打印一行 `peer`。这是地址、SSH 端口、主机密钥别名、账号和主目录的摘要，供挂载和体检识别登记变化。它不能代替 SSH 主机公钥核验。在 Claude 项目会话内，这条命令通过时只返回 `OK`。更换回连目标后，从 Mac 重新运行 `scripts/cvm doctor --deep`。
+在[用户命名空间](https://man7.org/linux/man-pages/man7/user_namespaces.7.html)里，系统文件的 root 属主可能显示为 nobody，触发 [OpenSSH 对 Include 文件的属主检查](https://github.com/openssh/openssh-portable/blob/V_9_2_P1/readconf.c#L2152-L2160)。用户配置里显式写的 `Include` 仍会生效。如遇 `Bad owner or permissions`，核对被引用的文件和所属账号，保留权限检查。用 [深检](deploy.md#后续维护)验证隔离后的回连，不要修改系统 SSH 文件来制造测试条件。
+
+登记 JSON 的 `transport` 填 `tailscale`，`tailscale_ip` 和 `user` 与 SSH 生效配置的 `hostname`、`user` 一致，`home` 填该账号的实际主目录。需要显式的 `HostKeyAlias` 和 `StrictHostKeyChecking yes`。在 Mac 运行 `scripts/cvm doctor` 验证 Darwin、启动账号及临时授权。换机或变更登记前退出相关会话并核实主机公钥，旧挂载不应继续使用。
+
+会话外的 VPS 终端没有启动器授权，直接运行 `mac-project check`、`mac-project exec` 或普通 SFTP 应被拒绝。`cvm` 在回连检查期间临时授权，核对项目摘要 `scope` 和设备身份 `peer`。在 Claude 项目会话里 `mac-project check` 成功时只打印 `OK`。不要复制或手填授权值。
 
 ## 5. CLI 设置与全局规则
 
@@ -285,7 +287,7 @@ Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不�
 | Mosh 对话（可选） | Mac → VPS，经 Tailscale | UDP 60001–60004 |
 | Tailscale 直连（按需要） | 到 VPS 的公网 UDP | UDP 41641 |
 
-在自己管理的主机防火墙和 tailnet 访问规则中，按表放行所需方向。Mosh 端口仅向 Mac 的 Tailscale 地址开放。公网 SSH 用于已有管理入口和对话回退，项目脚本不改动该入口或防火墙。
+在自己管理的主机防火墙和 tailnet 访问规则中，按表放行所需方向。Mosh 端口仅向 Mac 的 Tailscale 地址开放。项目对话不回退公网 SSH。已有的管理入口和防火墙由机主维护。
 
 ## 7. 可选中文状态栏
 

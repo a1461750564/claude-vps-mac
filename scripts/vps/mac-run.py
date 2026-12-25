@@ -44,6 +44,59 @@ def check_nested_shell(command, mount):
                 raise SystemExit('嵌套 shell 请使用项目相对路径，命令未执行。')
 
 
+def commit_message_spans(command):
+    """Recognize literal git commit messages, without parsing any script bodies."""
+    if 'commit' not in command or 'git' not in command:
+        return []
+    if '<<' in command:
+        # Only a quoted, literal cat heredoc in a verified message argument.
+        # Never treat a bash/python heredoc or an expanding body as prose.
+        start = re.search(r"""(?<=[ \t])"\$\(cat[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\n""", command)
+        if not start or '<<' in command[:start.start()]:
+            return []
+        end = command.find('\n' + start[2] + '\n', start.end() - 1)
+        if end < 0:
+            return []
+        close = end + len(start[2]) + 2
+        if not re.match(r"""\)"(?=\s|$|[;&|])""", command[close:]):
+            return []
+        prefix = command[:start.start()]
+        spans = commit_message_spans(prefix + 'message')
+        if spans and spans[-1][0] == len(prefix):
+            return spans[:-1] + [(len(prefix), close + 2)]
+        return []
+    # Retain the original spelling and quoting of every word. Command
+    # substitution is intentionally outside this simple-command grammar.
+    word = re.compile(r"""(?:[^\s;&|()<>'"\\`]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+""")
+    fields, end = [], 0
+    for token in word.finditer(command):
+        gap = command[end:token.start()]
+        if gap.strip() or '\n' in gap or '$(' in token[0] or '`' in token[0]:
+            return []
+        fields.append(token)
+        end = token.end()
+    if command[end:].strip() or not fields or os.path.basename(fields[0][0]) != 'git':
+        return []
+    i = 1
+    while i < len(fields) and fields[i][0] in ('-c', '-C'):
+        i += 2
+    if i >= len(fields) or fields[i][0] != 'commit':
+        return []
+    spans, message = [], False
+    for token in fields[i+1:]:
+        value = token[0]
+        if message:
+            spans.append(token.span())
+            message = False
+        elif value == '--':
+            break
+        elif value in ('-m', '--message', '-am'):
+            message = True
+        elif value.startswith(('-m', '--message=', '-am')):
+            spans.append(token.span())
+    return spans
+
+
 def map_paths(command, mount, project):
     """Quote a literal mount prefix for the Bash context where it occurs."""
     if mount not in command:
@@ -51,6 +104,13 @@ def map_paths(command, mount, project):
     prefix = re.compile(r'''(?<![^\s=;|&<>()'":])''' + re.escape(mount) + r'''(?=$|[/\s;|&<>()'":])''')
     if not prefix.search(command):
         return command
+    messages = commit_message_spans(command)
+    if messages:
+        result, start = [], 0
+        for left, right in messages:
+            result.extend((map_paths(command[start:left], mount, project), command[left:right]))
+            start = right
+        return ''.join(result) + map_paths(command[start:], mount, project)
     if re.fullmatch(r'[\w./-]+', project):
         return prefix.sub(lambda _: project, command)
     check_nested_shell(command, mount)

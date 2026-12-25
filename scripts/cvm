@@ -1,10 +1,11 @@
 #!/usr/bin/python3
 """Install this repository's scripts and check the deployment. Run on the Mac, in the repository.
 
-  scripts/cvm setup [--add-mac] [--mac-user USER] [--dry-run]
+  scripts/cvm setup [--add-mac] [--dry-run]
   scripts/cvm install vps|mac [--dry-run] [--adopt]
   scripts/cvm status
   scripts/cvm sessions
+  scripts/cvm list-old-workspaces
   scripts/cvm doctor [--deep]
   scripts/cvm upgrade [--dry-run]
   scripts/cvm rollback VERSION [--dry-run]
@@ -16,6 +17,7 @@ replaced file is backed up first. A file cvm did not install, or one changed sin
 installed it, is replaced only with --adopt, after reading the dry run.
 """
 import base64
+from contextlib import ExitStack
 import datetime
 import hashlib
 import importlib.machinery
@@ -116,6 +118,7 @@ def probe(request):
 
     routing = (run(AS_CLAUDE + [launcher, '--check-routing']) if matches(launcher) and matches(hook)
                else [1, '', 'VPS 启动器或 Hook 与仓库不一致，跳过注册检查'])
+    os.environ['CVM_GRANT'] = request.pop('_grant', '')
     mac = (run(AS_CLAUDE + [bridge, 'check']) if matches(bridge)
            else [1, '', 'mac-project 与仓库不一致，跳过回连检查'])
     mac_tools = None
@@ -123,6 +126,7 @@ def probe(request):
         # Use the same Mac login environment and Bash guard as routed tools.
         mac_tools = run(AS_CLAUDE + ['/usr/local/bin/mac-project', 'exec', request['project'],
                                     'git --version && rg --version'])
+    os.environ.pop('CVM_GRANT', None)
     print(json.dumps({
         'files': files,
         'manifest': load_json(os.path.join(VPS_STATE, 'manifest.json')),
@@ -273,15 +277,28 @@ def remote_command(action, direct=False):
     return '/usr/bin/python3 -c ' + shlex.quote((ROOT / 'scripts/cvm').read_text()) + ' ' + action
 
 
+def check_directory():
+    # Maintenance should never grant access to the checkout, including .git or private files.
+    return tempfile.TemporaryDirectory(prefix='.cvm-', dir=ROOT)
+
+
 def vps(config, action, data, capture):
     alias, address, host_key = config[:3]
     daily = config[4] if action == 'sessions' else None
     pinned = launcher_module().ssh_options(host_key, daily)
-    return subprocess.run(['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                           '-o', 'HostName=' + address, *pinned, daily or alias,
-                           remote_command(action, direct=bool(daily))],
-                          input=json.dumps(data), capture_output=capture, text=True,
-                          timeout=300 if action == 'deep' or action == 'setup' and data['action'] == 'prepare' else 120)
+    check_access = action == 'setup' and data['action'] in (
+        'access', 'peer', 'prepare', 'configure', 'add-plan', 'add-mac')
+    with ExitStack() as stack:
+        if check_access:
+            data = dict(data, project=stack.enter_context(check_directory()))
+        if check_access or action in ('probe', 'deep', 'connection'):
+            token = stack.enter_context(launcher_module().lease(data['project'], temporary=True))
+            data = dict(data, _grant=token)
+        return subprocess.run(['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
+                               '-o', 'HostName=' + address, *pinned, daily or alias,
+                               remote_command(action, direct=bool(daily))],
+                              input=json.dumps(data), capture_output=capture, text=True,
+                              timeout=300 if action == 'deep' or action == 'setup' and data['action'] == 'prepare' else 120)
 
 
 def require_clean(sources):
@@ -293,15 +310,34 @@ def require_clean(sources):
                           text=True, check=True).stdout.strip()
 
 
+def project_account(name=None):
+    import runpy
+    return runpy.run_path(str(ROOT / 'scripts/mac/project_gate.py'))['preflight'](name), ROOT
+
+
+def check_access(config, shared):
+    account, _ = project_account()
+    request = dict(action='access', address=config[1], shared=shared,
+                   peer=dict(transport='tailscale', user=account.pw_name, home=account.pw_dir),
+                   bridge=(ROOT / 'scripts/vps/mac-project.py').read_text())
+    if query(config, 'setup', request) != {'ok': True}:
+        raise ValueError('无法确认目录沙箱和项目权限，未安装。')
+
+
 def install(target, dry_run, adopt, config=None, snapshot=None, prepared=None, revision=None):
     # Check for a native Mac entry before the first launcher.json exists.
     if target == 'vps' or not dry_run:
         config = config or launcher_config()
     if not dry_run:
         files = VPS_FILES if target == 'vps' else MAC_FILES
-        current = require_clean(['scripts/cvm', 'scripts/cvm_files.py'] + [source for source, *_ in files])
+        current = require_clean(['scripts/cvm', 'scripts/cvm_files.py', 'scripts/mac/project_gate.py',
+                                 'scripts/setup_vps.py', 'scripts/vps/mac-project.py'] + [source for source, *_ in files])
         if revision is not None and current != revision:
             raise ValueError('预览后仓库提交已变化，请核对已完成的步骤并重新预检。')
+    # setup validates its proposed registration before the first write. A
+    # standalone install needs the already prepared live registration instead.
+    if prepared is None and (not dry_run or target == 'vps'):
+        check_access(config, shared=target == 'vps')
     data = (payload(target, dry_run, adopt) if prepared is None
             else dict(prepared, dry_run=dry_run, adopt=adopt))
     if snapshot is not None:
@@ -337,11 +373,11 @@ def verified_environment(config):
     return {key: env[key] for key in keys}
 
 
-def deployment_id(config, mac, vps_manifest, peer, env):
+def deployment_id(config, mac, vps_manifest, peer, env, scope=None):
     # A successful check against another target or an earlier installation is not transferable.
     identities = [item['manifest_digest'] if 'manifest_digest' in item else digest(json.dumps(item, sort_keys=True).encode())
                   for item in (mac, vps_manifest)]
-    return digest(json.dumps([config, identities, peer, env], sort_keys=True).encode())
+    return digest(json.dumps([config, identities, peer, env, scope], sort_keys=True).encode())
 
 
 def show_memory(sample):
@@ -378,6 +414,20 @@ def sessions():
     return 0 if show_sessions(query(settings, 'sessions', {'checksums': checksums})) else 1
 
 
+def list_workspaces():
+    import runpy
+    rows = runpy.run_path(str(ROOT / 'scripts/mac/project_gate.py'))['old_workspaces']()
+    print('新版运行目录共 %d 个，仅列出，未删除。' % len(rows))
+    for path, project, used, kib, status in rows:
+        when = (datetime.datetime.fromtimestamp(used).astimezone().isoformat(timespec='seconds')
+                if used is not None else '未记录')
+        size = '%d KiB' % kib if kib is not None else '无法统计'
+        print('[%s] %s' % (status, json.dumps(project, ensure_ascii=False) if project else '路径未记录'))
+        print('  占用 %s    最后使用 %s' % (size, when))
+        print('  运行目录', path)
+    return 0
+
+
 def status():
     local = payload('mac', True, False)
     print('仓库', local['commit'])
@@ -400,7 +450,10 @@ def status():
         print('WARN  两端安装版本不同，请核对最近的维护记录。')
     print('共同历史版本', '、'.join(sorted(common)) or '无')
     checksums = {dest: digest((ROOT / source).read_bytes()) for source, dest, *_ in VPS_FILES}
-    result = query(config, 'connection', {'checksums': checksums})
+    with check_directory() as sample:
+        result = query(config, 'connection', {'checksums': checksums, 'project': sample})
+        if result.get('scope') != digest(os.fsencode(sample)):
+            result['mac'] = False
     print('OK  VPS → Mac 已核验 Darwin 和登记账号' + device_label(result['peer']) if result['mac'] else
           'FAIL  VPS → Mac 未通过，或回连脚本与仓库不同，请运行 doctor。')
     print('官方 CLI', result['cli'] or '不可用')
@@ -419,14 +472,14 @@ def status():
     if result['routing'] != 'Bash|Monitor':
         print('WARN  旧 Bash Hook 未覆盖 Monitor，请按 docs/setup-vps.md 升级后重新深检。')
         return 0
-    pair = deployment_id(settings, mac, remote, result['peer'], env)
+    pair = deployment_id(settings, mac, remote, result['peer'], env, digest(os.fsencode(ROOT)))
     show_deep_result(previous, result['cli'], pair)
     return 0
 
 
 def valid_privacy(result):
-    return (isinstance(result, dict) and set(result) == {'separate', 'admin', 'bypass'}
-            and all(type(v) is bool for v in result.values()))
+    return (isinstance(result, dict) and set(result) == {'sandbox', 'bypass'}
+            and all(type(v) is bool for v in result.values()) and result['sandbox'])
 
 
 def show_deep_result(record, cli, pair):
@@ -436,50 +489,35 @@ def show_deep_result(record, cli, pair):
         print('WARN  缺少与当前部署、回连账号、时区语言及 CLI 匹配的深度体检和隐私检查记录，请运行 scripts/cvm doctor --deep。')
         return
     print('OK    上次深度体检通过（UTC）', record['deep_at'])
-    if not privacy['separate']:
-        print('WARN  上次深检共用日常 Mac 账号，未隔离个人文件。请参阅 docs/setup-mac.md 的独立开发账号。')
-    elif privacy['admin']:
-        print('WARN  上次深检回连账号属于管理员组，建议改用标准开发账号。')
-    else:
-        print('OK    上次深检回连使用独立非管理员账号，不能读取项目外的临时私有文件。')
+    print('OK    上次深检启用动态目录沙箱，项目外目录访问被拒绝。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
 
 def deep_check(config, checksums, peer, cli, mac_user, environment):
-    import pwd
-    account = pwd.getpwnam(mac_user)
-    separate = account.pw_uid != os.getuid()
-    if separate and (account.pw_uid == 0 or
-                     os.path.realpath(account.pw_dir) == os.path.realpath(pwd.getpwuid(os.getuid()).pw_dir)):
-        raise ValueError('回连账号必须为非 root 且使用独立主目录。')
+    _, root = project_account(mac_user)
     token = os.urandom(16).hex()
-    with tempfile.TemporaryDirectory(prefix='cvm-', dir='/private/tmp' if separate else None) as temp:
-        (Path(temp) / 'owner-only').touch(mode=0o600, exist_ok=False)
+    with tempfile.TemporaryDirectory(prefix='.cvm-', dir=root) as temp:
         project = Path(temp).resolve() / ('cvm-check-' + token)
-        project.mkdir(mode=0o700)
-        if separate:
-            # Inherit read access before Git creates its metadata, even with umask 077.
-            access = 'user:' + account.pw_name + ' allow '
-            owner = 'user:' + pwd.getpwuid(os.getuid()).pw_name + ' allow '
-            for rule in (access + 'list,search,readattr,directory_inherit', access + 'read,readattr,file_inherit',
-                         owner + 'read,file_inherit,only_inherit', access + 'add_file'):
-                subprocess.run(['/bin/chmod', '+a', rule, str(project)], check=True, timeout=10)
+        project.mkdir()
         (project / 'source.txt').write_text(token)
+        (project / 'outside').symlink_to(project.parent, target_is_directory=True)
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         subprocess.run(['git', 'init', '--quiet', '--template=', str(project)], check=True,
                        cwd=project, env=clean_env, timeout=10)
-        if separate:
-            # Grant access only to this new fixture. Never relax a home or project directory.
-            subprocess.run(['/bin/chmod', '+a', access + 'search', temp], check=True, timeout=10)
         result = query(config, 'deep', {'project': str(project), 'token': token, 'checksums': checksums,
                                         'peer': peer, 'cli': cli, 'environment': environment})
         privacy = result.get('privacy')
-        if not valid_privacy(privacy) or privacy['separate'] != separate:
-            raise ValueError('隐私检查结果缺失或 Mac 回连账号与发起账号关系不符。')
+        if not valid_privacy(privacy):
+            raise ValueError('回连必须通过动态目录沙箱，隐私检查失败。')
+        if type(result.get('ssh_config_d')) is not bool:
+            raise ValueError('缺少 VPS 私有挂载命名空间 SSH 回连结果。')
         if (project / 'reply.txt').read_text() != token[::-1]:
             raise ValueError('Mac 读回的测试文件与等长改写后的内容不匹配。')
         print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
+        print('OK    私有挂载命名空间内 SSH 回连成功，/etc/ssh/ssh_config.d/*.conf',
+              '存在' if result['ssh_config_d'] else '未发现，含系统片段的场景仍待验证')
+        print('OK    项目专用 HOME、缓存、临时目录均可写，Git 使用独立配置')
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
         print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
@@ -503,7 +541,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
                 print('OK    测试 SSH 通道关闭后 Mac 子进程已退出')
                 return privacy
             except PermissionError:
-                pass  # A live child owned by the separate development account.
+                pass  # Cannot prove the process has exited.
             time.sleep(0.15)
         raise ValueError('测试通道已断开，Mac 子进程仍在，未尝试手动终止。')
 
@@ -532,6 +570,8 @@ def maintain(action, dry_run, version=None):
     print('计划', action, '' if action == 'uninstall' else plans['mac']['commit'], flush=True)
 
     def both(preview):
+        if action == 'upgrade':
+            check_access(config, shared=True)
         for target, data in plans.items():
             print('预览' if preview else '执行', target, flush=True)
             data['dry_run'] = preview
@@ -578,6 +618,11 @@ def maintain(action, dry_run, version=None):
 
 
 def doctor(deep=False):
+    with check_directory() as sample:
+        return _doctor(deep, sample)
+
+
+def _doctor(deep, sample):
     rows = []
     state = Path(os.path.expanduser(MAC_STATE))
     previous = load_json(state / 'doctor.json') or {}
@@ -623,8 +668,11 @@ def doctor(deep=False):
     rows.append(('OK' if shutil.which('mosh') else 'WARN', 'Mosh', shutil.which('mosh') or '未安装，入口使用 SSH'))
     repository = {dest: (digest((ROOT / source).read_bytes()), owner, mode) for source, dest, owner, mode in VPS_FILES}
     checksums = {path: info[0] for path, info in repository.items()}
+    account, project = project_account()
+    scope = digest(os.fsencode(project))
+    result = None
     try:
-        result = vps(config, 'probe', {'checksums': checksums, 'project': str(ROOT)}, capture=True)
+        result = vps(config, 'probe', {'checksums': checksums, 'project': sample}, capture=True)
         if result.returncode:
             raise ValueError('SSH probe failed')
         report = json.loads(result.stdout)
@@ -632,7 +680,9 @@ def doctor(deep=False):
         rows.append(('FAIL', 'VPS 管理入口', '无法完成管理 SSH 体检：%s' % type(error).__name__))
         report = None
     except ValueError:
-        _, reason = launcher.ssh_failure(result.returncode, result.stderr, config[1])
+        if result is None:
+            raise
+        reason = launcher.ssh_failure(result.returncode, result.stderr, config[1])
         rows.append(('FAIL', 'VPS 管理入口', reason + '。' + (result.stderr.strip() or 'probe 无有效输出')))
         report = None
     last = previous.get('cli')
@@ -652,11 +702,17 @@ def doctor(deep=False):
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             detail = str(error) if isinstance(error, ValueError) else type(error).__name__
             rows.append(('FAIL', 'VPS 时钟与语言', detail + ' 请核对 docs/setup-vps.md 第 1、2 节。'))
+    if not any(level == 'FAIL' for level, _, _ in rows):
+        fields = report['mac'][1].splitlines()
+        accounts = [line[6:] for line in fields if line.startswith('user: ')]
+        if (accounts != [account.pw_name] or
+                [line[7:] for line in fields if line.startswith('scope: ')] != [digest(os.fsencode(sample))]):
+            rows.append(('FAIL', '受限回连', '未确认启动账号或临时授权范围，请核对 Mac 受限入口。'))
     if any(level == 'FAIL' for level, _, _ in rows):
         rows.append(('WARN', 'Mac 入口 → VPS CLI', '前置检查未通过，跳过真实入口，避免混用不同版本'))
     else:
         # Only exercise the real entry after both ends and the registration match.
-        entry = run([os.path.expanduser('~/.local/bin/claude'), '--version'], cwd=str(ROOT))
+        entry = run([os.path.expanduser('~/.local/bin/claude'), '--version'], cwd=sample)
         matches_version = entry[0] == 0 and 'Claude Code' in entry[1] and entry[1] == report['cli'][1]
         rows.append(('OK' if matches_version else 'FAIL', 'Mac 入口 → VPS CLI',
                      entry[1] or entry[2]))
@@ -666,19 +722,19 @@ def doctor(deep=False):
     if not failed and report is not None:
         cli = report['cli'][1]
         peer = peer_id(report)
-        pair = deployment_id(settings, mac_manifest, vps_manifest, peer, env)
+        pair = deployment_id(settings, mac_manifest, vps_manifest, peer, env, scope)
         if deep:
-            accounts = [line[6:] for line in report['mac'][1].splitlines() if line.startswith('user: ')]
-            if len(accounts) != 1 or not accounts[0]:
-                raise ValueError('无法核对回连账号。')
             privacy = deep_check(config, checksums, peer, cli, accounts[0], env)
+            if not valid_privacy(privacy):
+                raise ValueError('回连必须通过动态目录沙箱，未记录通过。')
             if verified_environment(config) != env:
                 raise ValueError('体检期间 VPS 时区或语言已变化，核实实际出口后重新运行 doctor --deep。')
             mac_after = manager['status'](local)
             vps_after = query(config, 'status', payload('vps', True, False))
             if (not show_host('Mac', mac_after) or not show_host('VPS', vps_after)
                     or launcher.load_config(include_mosh=True) != settings
-                    or deployment_id(settings, mac_after, vps_after, peer, env) != pair):
+                    or project_account() != (account, project)
+                    or deployment_id(settings, mac_after, vps_after, peer, env, scope) != pair):
                 raise ValueError('体检期间安装文件、记录或启动器配置已变化，请重新运行 doctor --deep。')
             previous.update(deep_cli=cli, deep_deployment=pair, deep_privacy=privacy,
                             deep_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
@@ -703,13 +759,16 @@ def main(argv):
                      deployment_snapshot, installation_plans)
     if argv[:1] == ['probe']:
         return probe(json.load(sys.stdin))
-    if argv[:1] in (['doctor'], ['status'], ['sessions'], ['upgrade'], ['rollback'], ['uninstall']) and ROOT is not None:
+    if argv[:1] in (['doctor'], ['status'], ['sessions'], ['list-old-workspaces'],
+                    ['upgrade'], ['rollback'], ['uninstall']) and ROOT is not None:
         sys.dont_write_bytecode = True
         try:
             if argv == ['status']:
                 return status()
             if argv == ['sessions']:
                 return sessions()
+            if argv == ['list-old-workspaces']:
+                return list_workspaces()
             if argv in (['doctor'], ['doctor', '--deep']):
                 return doctor(deep=len(argv) > 1)
             args = [a for a in argv[1:] if a != '--dry-run']
@@ -726,7 +785,11 @@ def main(argv):
             return 1
     options = set(argv[2:])
     if argv[:1] == ['install'] and argv[1:2] in (['vps'], ['mac']) and options <= {'--dry-run', '--adopt'}:
-        return install(argv[1], '--dry-run' in options, '--adopt' in options)
+        try:
+            return install(argv[1], '--dry-run' in options, '--adopt' in options)
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print('FAIL  安装停止：%s' % error, file=sys.stderr)
+            return 1
     raise SystemExit(__doc__.split('\n\n')[1])
 
 

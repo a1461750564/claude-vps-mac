@@ -3,7 +3,7 @@ import argparse
 import hashlib
 import json
 import os
-import pwd
+import runpy
 import shutil
 import subprocess
 import sys
@@ -78,34 +78,28 @@ def preferences(examples, interactive):
     return choices
 
 
+def project_account(root, name):
+    return runpy.run_path(str(root / 'scripts/mac/project_gate.py'))['preflight'](name), root
+
+
 def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snapshot, installation_plans,
            dry_run, mac_user, add_mac):
     interactive = sys.stdin.isatty()
     if not interactive and not dry_run:
         raise ValueError('写入前需本人确认，请使用交互终端，自动检查可用 --dry-run。')
     print('[1/6] 检查 Mac 和管理入口')
+    account, project = project_account(root, mac_user)
+    print('回连使用本机启动账号，预检仅授权仓库内新建的空临时目录。')
     settings, proposed = local_check(launcher, interactive)
     if add_mac and not settings[4]:
         raise ValueError('第二台 Mac 请先配置独立的 session_ssh_alias，见 docs/setup-mac.md。')
     config = settings[:3]
-    try:
-        owner = pwd.getpwuid(os.getuid())
-        account = owner if mac_user is None else pwd.getpwnam(mac_user)
-    except KeyError:
-        raise ValueError('Mac 回连账号不存在，请先创建普通开发账号。') from None
-    if account.pw_uid == 0 or not account.pw_dir.startswith('/'):
-        raise ValueError('Mac 回连须使用有主目录的普通账号。')
-    if account.pw_uid == os.getuid():
-        print('WARN  回连共用日常 Mac 账号，命令可访问该账号的其他文件。'
-              '建议准备独立开发账号，预览和安装都带 --mac-user dev。')
-    elif os.path.realpath(account.pw_dir) == os.path.realpath(owner.pw_dir):
-        raise ValueError('回连账号与日常账号共用主目录，请使用独立主目录。')
-    else:
-        print('回连使用独立 Mac 账号。请仅授权指定项目，并用 doctor --deep 核对权限。')
     revision = None if dry_run else require_clean(['scripts', 'examples'])
     request = {'address': config[1]}
 
     def recheck():
+        if project_account(root, mac_user) != (account, project):
+            raise ValueError('回连账号或项目目录已变化，请重新预检。')
         if require_clean(['scripts', 'examples']) != revision:
             raise ValueError('预览后仓库提交已变化，请核对已完成的步骤并重新预检。')
         if proposed is not None and os.path.lexists(launcher.config_path()):
@@ -117,7 +111,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         response = vps(config, 'setup', dict(request, action=action), capture=True)
         if response.returncode:
             if response.returncode == 255:
-                _, reason = launcher.ssh_failure(response.returncode, response.stderr, config[1])
+                reason = launcher.ssh_failure(response.returncode, response.stderr, config[1])
                 raise ValueError(reason + '，请核对 docs/setup-mac.md 第 3、4 节。' + response.stderr.strip())
             raise ValueError(response.stderr.strip() or 'VPS 预检失败，请看 docs/setup-vps.md。')
         return json.loads(response.stdout)
@@ -144,13 +138,13 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     print('[3/6] 验证双向 SSH 和 Mac 账号')
     peer = {'transport': 'tailscale', 'user': account.pw_name, 'home': account.pw_dir,
             'tailscale_ip': facts['source_ip']}
-    request.update(env=env, installed=facts['installed'], peer=peer, project=str(root),
+    request.update(env=env, installed=facts['installed'], peer=peer,
                    bridge=(root / 'scripts/vps/mac-project.py').read_text())
     if add_mac:
         request['launcher_hash'] = hashlib.sha256((root / 'scripts/vps/claude-mac.py').read_bytes()).hexdigest()
     request.update(remote('add-plan' if add_mac else 'peer'))
     change = '将备份并增加第二台' if add_mac else '将创建'
-    print('回连 Darwin 已核对 %s@%s %s，部署仓库可读，%s mac-connection.json。' %
+    print('回连 Darwin 已核对 %s@%s %s，临时目录可读写，%s mac-connection.json。' %
           (peer['user'], peer['tailscale_ip'], peer['home'], change if request['new_peer'] else '沿用'))
     # Reuse the exact preview bytes. Installing the official CLI can take
     # minutes, during which even a clean checkout can change to another HEAD.
@@ -263,7 +257,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
 def setup(argv, root, launcher_module, vps, install, require_clean, doctor, deployment_snapshot, installation_plans):
     parser = argparse.ArgumentParser(prog='scripts/cvm setup', description='从 Mac 引导安装 Claude 桥接，详见 docs/deploy.md。')
     parser.add_argument('--dry-run', action='store_true', help='检查双向 SSH，预览文件与设置，不安装或调用 Claude')
-    parser.add_argument('--mac-user', help='VPS 回连的现有 Mac 开发账号，默认使用当前登录账号')
+    parser.add_argument('--mac-user', help='核对当前 Mac 启动账号（默认自动识别）')
     parser.add_argument('--add-mac', action='store_true', help='接入第二台 Mac，保留共享 VPS 脚本与个人配置')
     args = parser.parse_args(argv)
     try:
@@ -271,7 +265,7 @@ def setup(argv, root, launcher_module, vps, install, require_clean, doctor, depl
                       installation_plans, args.dry_run, args.mac_user, args.add_mac)
     except (EOFError, KeyboardInterrupt):
         print('向导已中止。若已确认执行，请核对已完成步骤。', file=sys.stderr)
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, KeyError, TypeError, subprocess.CalledProcessError) as error:
         print('setup 停止：%s' % error, file=sys.stderr)
     except subprocess.TimeoutExpired:
         print('setup 超时，请核对当前步骤和两端实际状态，再重新预检。', file=sys.stderr)

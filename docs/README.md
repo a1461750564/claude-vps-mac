@@ -8,7 +8,7 @@
 
 | 顺序 | 在哪里 | 完成标志 |
 | --- | --- | --- |
-| 1 | [Mac 登录环境](setup-mac.md#1-私网与远程登录) | 远程登录的账号能访问项目盘，能找到 Python 3、Git、rg 和项目工具 |
+| 1 | [Mac 登录环境](setup-mac.md#1-私网与远程登录) | [动态目录沙箱](setup-mac.md#动态目录沙箱)和工具路径就绪，回连使用启动账号 |
 | 2 | [VPS 系统](setup-vps.md#1-系统与网络前提)和[普通账号](setup-vps.md#2-普通账号与官方订阅登录) | 确认实际出口、时区、语言、时间同步和挂载条件，已有普通账号 `claude` |
 | 3 | Mac 上的[管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口)和[日常 SSH](setup-mac.md#日常-ssh-入口) | 从 Mac 经 Tailscale 能分别登录管理账号和 `claude` |
 | 4 | [VPS 回连](setup-vps.md#4-vps-到-mac-的-ssh)与 [Mac 授权](setup-mac.md#2-授权-vps-公钥) | 已核对主机公钥、回连账号和 `mac-project` 别名 |

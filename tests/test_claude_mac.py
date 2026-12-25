@@ -1,3 +1,4 @@
+import fcntl
 import hashlib
 import io
 import json
@@ -45,11 +46,12 @@ class StateDirectory(unittest.TestCase):
             try:
                 with mock.patch.object(claude_mac.Path, 'home', return_value=home), \
                         mock.patch.object(claude_mac.os, 'geteuid', return_value=1000), \
-                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--', *cli_args]), \
+                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64, '--', *cli_args]), \
                         mock.patch.object(claude_mac, 'check_routing', return_value='Bash|Monitor'), \
                         mock.patch.object(claude_mac, 'active_sessions', return_value=[]), \
                         mock.patch.object(claude_mac.subprocess, 'run',
                                           return_value=subprocess.CompletedProcess([], 0, PEER, '')), \
+                        mock.patch.object(claude_mac, 'private_projects') as isolate, \
                         mock.patch.object(claude_mac, 'release_idle_mounts') as release, \
                         mock.patch.object(claude_mac, 'mount_project',
                                           side_effect=lambda _, path, peer: os.chdir(path)) as mount, \
@@ -58,6 +60,7 @@ class StateDirectory(unittest.TestCase):
                         claude_mac.main()
                     expected = session.resolve()
                     self.assertEqual(Path.cwd(), expected)
+                    isolate.assert_called_once_with(expected)
                     release.assert_called_once_with(actual.resolve(), expected, PEER)
                     mount.assert_called_once_with(project, expected, PEER)
                     env = execute.call_args[0][2]
@@ -94,6 +97,26 @@ class StateDirectory(unittest.TestCase):
             with self.subTest(options=options):
                 self.run_project_session(False, *options)
 
+    def test_no_project_launch_with_an_old_or_missing_grant(self):
+        for flags in ([], ['--grant', 'bogus']):
+            with mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', *flags, '--']), \
+                    mock.patch('os.geteuid', return_value=1000), mock.patch('subprocess.run') as run, \
+                    self.assertRaisesRegex(SystemExit, '授权'):
+                claude_mac.main()
+            run.assert_not_called()
+
+    def test_no_cli_after_private_view_failure(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
+                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64, '--']), \
+                mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)), \
+                mock.patch.object(claude_mac, 'mount_project'), mock.patch.object(claude_mac, 'release_idle_mounts'), \
+                mock.patch.object(claude_mac, 'private_projects', side_effect=PermissionError()), \
+                mock.patch('os.execve') as execute, self.assertRaisesRegex(SystemExit, '隔离项目挂载'):
+            (Path(tmp) / 'claude-vps-mac').mkdir()
+            claude_mac.main()
+        execute.assert_not_called()
+
     def test_failed_or_ambiguous_peer_check_never_mounts_or_starts_cli(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
@@ -102,7 +125,7 @@ class StateDirectory(unittest.TestCase):
                        subprocess.CompletedProcess([], 0, 'unexpected output', ''),
                        subprocess.TimeoutExpired('mac-project', 25)]:
             with mock.patch.dict(os.environ, HOME=temp.name), \
-                    mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--']), \
+                    mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'e' * 64, '--']), \
                     mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
                     mock.patch('subprocess.run', side_effect=[result]) as run, mock.patch('os.execve') as execute, \
                     mock.patch.object(claude_mac, 'mount_project') as mount, self.assertRaisesRegex(SystemExit, '回连'):
@@ -241,7 +264,10 @@ class MountHealth(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.session = Path(temporary.name, 'projects', 'b' * 64)
         self.session.mkdir(parents=True)
-        self.source = 'mac-project-' + self.session.name + '-' + PEER
+        patch = mock.patch.dict(os.environ, CVM_GRANT='e' * 64)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.source = claude_mac.mount_source(self.session.name, PEER)
         self.mount = {self.session: ('fuse.sshfs', self.source)}
         self.project = '/Volumes/D/P'
 
@@ -262,7 +288,7 @@ class MountHealth(unittest.TestCase):
         enter.assert_called_once_with(self.session)
 
     def test_stale_or_previous_peer_mount_is_normally_remounted_once(self):
-        for source in (self.source, 'mac-project-' + self.session.name, self.source[:-1] + 'c'):
+        for source in (self.source, 'mac-project-' + self.session.name, self.source.replace(PEER, 'c' * 64)):
             previous = {self.session: ('fuse.sshfs', source)}
             probes = ['disconnected', None] if source == self.source else [None]
             with self.subTest(source=source), mock.patch.object(claude_mac, 'mounts',
@@ -278,6 +304,28 @@ class MountHealth(unittest.TestCase):
             self.assertEqual(commands[1][0], '/usr/bin/sshfs')
             self.assertIn('fsname=' + self.source, commands[1][-1])
 
+    def test_expired_generation_detaches_even_with_an_old_cwd_and_reopens(self):
+        with mock.patch.dict(os.environ, CVM_GRANT='d' * 64):
+            old = {self.session: ('fuse.sshfs', claude_mac.mount_source(self.session.name, PEER))}
+        with mock.patch.object(claude_mac, 'mounts', side_effect=[old, old, old, {}, self.mount]), \
+                mock.patch.object(claude_mac, 'probe_mount', return_value=None) as probe, \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)) as run, \
+                mock.patch('os.chdir'):
+            claude_mac.mount_project(self.project, self.session, PEER)
+        self.assertEqual(run.call_args_list[0].args[0], ['/usr/local/bin/mac-project', 'check', self.project])
+        self.assertEqual(run.call_args_list[1].args[0], ['/usr/bin/fusermount3', '-uz', str(self.session)])
+        self.assertEqual(run.call_args_list[2].args[0][0], '/usr/bin/sshfs')
+        self.assertNotIn('e' * 64, self.source)
+        probe.assert_called_once_with(self.session)
+
+    def test_delayed_old_launch_never_detaches_the_newer_mount(self):
+        with mock.patch.dict(os.environ, CVM_GRANT='0' * 64), \
+                mock.patch.object(claude_mac, 'mounts', return_value=self.mount), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1)) as run, \
+                self.assertRaisesRegex(RuntimeError, '授权'):
+            claude_mac.mount_project(self.project, self.session, PEER)
+        self.assertEqual([c.args[0][0] for c in run.call_args_list], ['/usr/local/bin/mac-project'])
+
     def test_busy_mount_survives_and_blocks_new_session(self):
         with mock.patch.object(claude_mac, 'mounts', return_value=self.mount), \
                 mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
@@ -287,6 +335,29 @@ class MountHealth(unittest.TestCase):
             claude_mac.mount_project(self.project, self.session, PEER)
         self.assertEqual(run.call_count, 1)
         self.assertEqual(run.call_args.args[0], ['/usr/bin/fusermount3', '-u', str(self.session)])
+
+    def test_cleanup_skips_starting_then_registered_project_even_after_private_bind(self):
+        control = self.session.parent.parent
+        mount = claude_mac.project_mount(control, os.fsencode(self.project), PEER)
+        table = {mount: ('fuse.sshfs', claude_mac.mount_source(mount.name, PEER))}
+        (control / 'mounts').mkdir()
+        with mock.patch.object(claude_mac, 'mounts', return_value=table), \
+                mock.patch.object(claude_mac, 'active_sessions', return_value=[]) as active, \
+                mock.patch('subprocess.run') as run:
+            with (control / 'mounts' / (mount.name + '.lock')).open('a') as starting:
+                fcntl.flock(starting, fcntl.LOCK_SH)
+                claude_mac.release_idle_mounts(control, self.session, PEER)
+                active.assert_not_called()
+                active.return_value = [{'project': self.project, 'pid': 100}]
+            claude_mac.release_idle_mounts(control, self.session, PEER)
+            with mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+                    mock.patch.object(claude_mac, 'probe_mount', return_value='timeout'), \
+                    self.assertRaisesRegex(RuntimeError, '保留现有挂载'):
+                claude_mac.mount_project(self.project, mount, PEER)
+            run.assert_not_called()
+            active.return_value = []
+            claude_mac.release_idle_mounts(control, self.session, PEER)
+            self.assertEqual(run.call_args.args[0], ['/usr/bin/fusermount3', '-u', str(mount)])
 
     def test_foreign_mount_never_unmounted(self):
         foreign = {self.session: ('fuse.sshfs', 'another-source')}
@@ -318,6 +389,46 @@ class MountHealth(unittest.TestCase):
                 mock.patch.object(claude_mac, 'probe_mount', return_value=None), mock.patch('os.chdir'), \
                 self.assertRaisesRegex(RuntimeError, '拒绝'):
             claude_mac.mount_project(self.project, self.session, PEER)
+
+
+class SessionView(unittest.TestCase):
+    @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('CVM_TEST_NAMESPACE') == '1',
+                         'requires Linux with unprivileged user and mount namespaces')
+    def test_private_mount_view_uses_same_ids_and_isolates_siblings(self):
+        # Run only in a disposable Linux test environment allowing user namespaces.
+        program = """
+import os, runpy, subprocess, sys
+from pathlib import Path
+launcher = runpy.run_path(sys.argv[1])
+root = Path.cwd()
+identity = (os.getuid(), os.getgid())
+launcher['private_projects'](root)
+assert identity == (os.getuid(), os.getgid())
+assert list(root.parent.iterdir()) == [root]
+assert Path('file').read_text() == root.name
+assert not (root.parent / sys.argv[2] / 'file').exists()
+Path('result').write_text(root.name)
+bridge = runpy.run_path(sys.argv[3])
+ssh_options = bridge['ssh_options']
+ssh_options.__globals__['SSH_CONFIG'] = Path(sys.argv[4])
+result = subprocess.run([*ssh_options(''), '-G', 'mac-project'], stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE, text=True, check=True)
+assert 'hostname 100.64.0.2' in result.stdout.splitlines()
+"""
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp).resolve() / 'config'
+            config.write_text('Host mac-project\n    HostName 100.64.0.2\n    User example\n')
+            config.chmod(0o600)
+            projects = [config.parent / 'projects' / key for key in ('one', 'two')]
+            for project in projects:
+                project.mkdir(parents=True)
+                (project / 'file').write_text(project.name)
+            for project, other in zip(projects, reversed(projects)):
+                subprocess.run([sys.executable, '-I', '-B', '-c', program, claude_mac.__file__, other.name,
+                                ROOT / 'scripts/vps/mac-project.py', config],
+                               cwd=project, timeout=15, check=True)
+                self.assertEqual((project / 'result').read_text(), project.name)
+                self.assertTrue((other / 'file').is_file())
 
 
 class CacheOutdated(unittest.TestCase):
@@ -412,16 +523,20 @@ class ActiveSessions(unittest.TestCase):
     def test_same_project_warns_without_blocking_or_leaking_other_paths(self):
         records = [{'pid': 37, 'project': self.project}]
         for name, warn in [(self.project, True), (self.project + '-other', False)]:
-            with mock.patch.object(claude_mac, 'active_sessions', return_value=records), \
+            with mock.patch.object(claude_mac, 'private_projects') as isolate, \
+                    mock.patch.object(claude_mac, 'active_sessions', side_effect=lambda *a, **kw:
+                                      [] if isolate.called else records), \
                     mock.patch('sys.stderr', new_callable=io.StringIO) as stderr, \
                     mock.patch('os.execve', side_effect=Exec), self.assertRaises(Exec):
-                claude_mac.launch_session(self.control, ['cli'], {'MAC_PROJECT_DIR': name})
+                claude_mac.launch_session(self.control, ['cli'], {'MAC_PROJECT_DIR': name,
+                                                                 'MAC_PROJECT_MOUNT': str(self.mount)})
+            isolate.assert_called_once_with(self.mount)
             self.assertEqual('PID 37' in stderr.getvalue(), warn)
             self.assertNotIn(self.project, stderr.getvalue())
             self.assertEqual(list((self.control / 'session-pids').iterdir()), [])
 
     def test_exec_preserves_marker_and_releases_startup_lock(self):
-        # Two real local processes; no CLI, mount or network connection.
+        # Use real sibling user namespaces on the opt-in Linux test host.
         proc = Path('/proc') if sys.platform == 'linux' else self.control / 'proc'
         child = """
 import os, sys
@@ -444,10 +559,15 @@ import os, runpy, sys
 from pathlib import Path
 launcher = runpy.run_path(sys.argv[1])
 env = launcher['session_env']({}, '/test', sys.argv[3], sys.argv[4])
+if sys.platform == 'linux' and os.environ.get('CVM_TEST_NAMESPACE') == '1':
+    os.chdir(sys.argv[4])
+else:
+    launcher['launch_session'].__globals__['private_projects'] = lambda path: None
 if sys.platform != 'linux':
     launcher['active_sessions'].__defaults__ = (Path(sys.argv[6]),)
 launcher['launch_session'](Path(sys.argv[2]), [sys.executable, '-c', sys.argv[5], sys.argv[6]], env)
 """
+        self.mount.mkdir(parents=True)
         argv = [sys.executable, '-c', code, str(ROOT / 'scripts/vps/claude-mac.py'),
                 str(self.control), self.project, str(self.mount), child, str(proc)]
 
@@ -468,7 +588,9 @@ launcher['launch_session'](Path(sys.argv[2]), [sys.executable, '-c', sys.argv[5]
                 self.assertEqual(job.stdout.readline(), b'ready\n')
         found = claude_mac.active_sessions(self.control, proc)
         self.assertEqual({item['pid'] for item in found}, {job.pid for job in jobs})
-        self.assertIn(str(jobs[0].pid).encode(), jobs[1].communicate(timeout=5)[1])
+        warning = jobs[1].communicate(timeout=5)[1]
+        self.assertIn('同一项目已有会话'.encode(), warning)
+        self.assertIn(str(jobs[0].pid).encode(), warning)
         jobs[0].communicate(timeout=5)
         self.assertEqual(claude_mac.active_sessions(self.control, proc), [])
 

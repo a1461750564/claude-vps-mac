@@ -7,6 +7,7 @@ import os
 import pathlib
 import re
 import shlex
+import stat
 import subprocess
 import sys
 from zoneinfo import ZoneInfo
@@ -14,6 +15,7 @@ from zoneinfo import ZoneInfo
 STATE = pathlib.Path.home() / 'claude-vps-mac/mac-connection.json'
 SETTINGS = pathlib.Path.home() / '.claude/settings.json'
 SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ForwardAgent=no']
+SSH_CONFIG = pathlib.Path.home() / '.ssh/config'
 TAILNET = ipaddress.ip_network('100.64.0.0/10')
 ALIASES = {'': 'mac-project', 'a-': 'mac-project', 'b-': 'mac-project-2'}
 
@@ -79,26 +81,32 @@ def select_mac(data, peer):
                 slot = 'b-'
             else:
                 raise ValueError('Mac 身份与项目挂载不匹配，未执行命令')
-        if peer is None or connection:
-            if (len(connection) != 4 or connection[0] not in sources
-                    or ipaddress.IPv4Address(connection[2]) not in TAILNET
-                    or not all(p.isdecimal() and 0 < int(p) <= 65535 for p in connection[1::2])):
-                raise ValueError('双 Mac 只接受已登记的 Tailscale 直连来源，请检查 SSH_CONNECTION')
-            if peer is not None and sources[connection[0]] != slot:
-                raise ValueError('SSH 来源与会话绑定的 Mac 不符')
-            slot = sources[connection[0]]
     else:
-        # Keep legacy public SSH recovery, but never send an unregistered tailnet client to A.
-        if (len(connection) == 4 and ipaddress.ip_address(connection[0]) in TAILNET
-                and connection[0] not in sources):
-            raise ValueError('此 Mac 尚未登记，请核对来源或使用 cvm setup --add-mac')
         slot = ''
+    if peer is None or connection:
+        if (len(connection) != 4 or connection[0] not in sources
+                or ipaddress.IPv4Address(connection[2]) not in TAILNET
+                or not all(p.isdecimal() and 0 < int(p) <= 65535 for p in connection[1::2])):
+            raise ValueError('来源尚未登记或不是 Tailscale 直连，请检查 SSH_CONNECTION')
+        if peer is not None and sources[connection[0]] != slot:
+            raise ValueError('SSH 来源与会话绑定的 Mac 不符')
+        slot = sources[connection[0]]
     return slot, devices[slot]
 
 
 def ssh_options(slot):
+    # A system Include may have unmapped uid 0 in a user namespace. Use the
+    # same account file for -G, commands and SFTP. With -F, OpenSSH delegates
+    # the top-level file's ownership/mode check to us (not included files).
+    try:
+        info = SSH_CONFIG.stat()
+    except OSError as error:
+        raise SystemExit('无法读取回连用户的 SSH 配置：%s' % error)
+    if not stat.S_ISREG(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+        raise SystemExit('回连 SSH 配置须归当前用户所有，组和其他用户不可写。')
+    options = [*SSH, '-F', str(SSH_CONFIG), '-o', 'ProxyCommand=none']
     # A shared ControlPath in Host * must never reuse the other Mac's master.
-    return [*SSH, '-o', 'ControlPath=~/.ssh/cvm-' + slot + '%C', '-o', 'ProxyCommand=none'] if slot else SSH
+    return [*options, '-o', 'ControlPath=~/.ssh/cvm-' + slot + '%C'] if slot else options
 
 
 def registration(data=None):
@@ -136,13 +144,14 @@ def registration(data=None):
     return user, home, digest
 
 
-# Same SSH channel as the command. Never start Bash if the peer account is unexpected.
+# Only a Mac key with the restricted forced command can run this protocol.
 VERIFY = r'''
 import os, pwd, sys
 account = pwd.getpwuid(os.getuid())
 if (os.uname().sysname != 'Darwin' or account.pw_name != sys.argv[1]
-        or account.pw_dir != sys.argv[2] or os.environ.get('HOME') != sys.argv[2]):
-    sys.exit('Mac 回连系统、实际账号或 home 与登记不一致，未执行命令。')
+        or account.pw_dir != sys.argv[2] or os.environ.get('HOME') == account.pw_dir
+        or not os.environ.get('HOME') or not os.environ.get('CVM_PROJECT_SCOPE')):
+    sys.exit('Mac 受限入口、实际账号或 home 未通过校验，未执行命令。')
 del sys.argv[1:3]
 '''
 
@@ -160,7 +169,7 @@ if len(sys.argv) == 3:
             try:
                 settings = json.loads(path.read_text())
                 env = settings.get('env', {})
-                if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION')):
+                if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION', 'CVM_GRANT')):
                     sys.exit('%s 的 env 不能覆盖 Mac 路由变量。' % name)
                 if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
                     sys.exit('%s 的 env 与关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % name)
@@ -177,17 +186,18 @@ else:
     print('user:', account.pw_name)
     print('system:', os.uname().sysname)
     print('home:', account.pw_dir)
+    print('scope:', os.environ['CVM_PROJECT_SCOPE'])
     for tool in ('git', 'rg', 'node', 'python3'):
         print(tool + ':', shutil.which(tool) or '')
 '''
 
-# Runs on the Mac (system /usr/bin/python3). The login zsh only supplies the
-# environment; the command itself runs in /bin/bash inside its own process group.
+# Runs in the Mac key's restricted environment, in a separate process group.
 # If the SSH channel closes (Claude timeout, interrupt, task stop) the whole group
 # is ended, and leftovers of a finished command are cleaned up as well.
 GUARD = r'''
 import os, select, signal, subprocess, sys, time
 project, script = sys.argv[1], sys.argv[2]
+root = os.getcwd()  # The Mac gate starts in the authorized root, before any subdirectory change.
 try:
     os.chdir(project)
 except OSError as error:
@@ -207,14 +217,20 @@ if sys.argv[3:]:
     except (ValueError, _locale.Error) as error:
         print('mac-project: Mac 不支持 VPS 时区或语言 %s / %s：%s' % (zone, lang, error), file=sys.stderr)
         sys.exit(2)
-    # VERIFY checked HOME against the login account. Git and build caches use it.
-    # Keep PATH for version managers, but never copy the rest of the login env.
+    # The gate supplies the verified account and the allowed toolchain.
     if not os.environ.get('PATH'):
         sys.exit('mac-project: Mac 登录环境缺少 PATH，未执行命令。')
-    env = dict(HOME=os.environ['HOME'], PATH=os.environ['PATH'],
+    env = dict(HOME=os.environ['HOME'], PATH=os.environ['PATH'], TMPDIR=os.environ['TMPDIR'],
+               GIT_CONFIG_GLOBAL=os.environ['GIT_CONFIG_GLOBAL'], XDG_CACHE_HOME=os.environ['XDG_CACHE_HOME'],
+               npm_config_cache=os.environ['npm_config_cache'], PIP_CACHE_DIR=os.environ['PIP_CACHE_DIR'],
                TZ=zone, LANG=lang, LC_ALL=lc_all, LANGUAGE=language)
+    # The checkout belongs to the initiating user. Trust only the exact
+    # root supplied by the Mac gate, never all repositories or a VPS path.
+    if os.environ.get('CVM_PROJECT_SCOPE'):
+        env.update(GIT_CONFIG_COUNT='2', GIT_CONFIG_KEY_0='safe.directory', GIT_CONFIG_VALUE_0=root,
+                   GIT_CONFIG_KEY_1='user.useConfigOnly', GIT_CONFIG_VALUE_1='true')
 shell = ['/bin/bash'] if env is None else ['/bin/bash', '--noprofile', '--norc']
-child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True)
+child = None
 
 def end_group():
     for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
@@ -237,43 +253,75 @@ def end_group():
             time.sleep(0.05)
         if permission_error is not None:
             raise permission_error
+    child.poll()
+    try:
+        os.killpg(child.pid, 0)
+    except ProcessLookupError:
+        return
+    sys.exit('mac-project: 进程组清理超时，仍有任务存在。')
 
 def finish(code):
-    end_group()
+    for number in signals:
+        signal.signal(number, signal.SIG_IGN)
+    if child is not None:
+        end_group()
     os._exit(code)
 
-for number in (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE):
-    signal.signal(number, lambda n, frame: finish(128 + n))
-queue = select.kqueue()
-for event in (select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT),
-              select.kevent(1, select.KQ_FILTER_WRITE, select.KQ_EV_ADD | select.KQ_EV_CLEAR)):
+def interrupted(number, frame):
+    # A signal during Popen must not exit before the PID is available.
+    global pending
+    pending = 128 + number
+    if child is not None:
+        finish(pending)
+
+pending = None
+signals = (signal.SIGHUP, signal.SIGINT, signal.SIGTERM, signal.SIGPIPE)
+for number in signals:
+    signal.signal(number, interrupted)
+try:
+    queue = select.kqueue()
+    queue.control([select.kevent(1, select.KQ_FILTER_WRITE, select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0)
+    if pending:
+        finish(pending)
+    child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True)
+    if pending:
+        finish(pending)
     try:
-        queue.control([event], 0)
-    except OSError:
-        pass
-while child.poll() is None:
-    for event in queue.control(None, 4, 1.0):
-        if event.filter == select.KQ_FILTER_WRITE and event.flags & select.KQ_EV_EOF:
-            finish(129)
-code = child.returncode
-finish(code if code >= 0 else 128 - code)
+        queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
+    except ProcessLookupError:
+        if child.poll() is None:
+            raise
+    while child.poll() is None:
+        for event in queue.control(None, 4, 1.0):
+            if event.filter == select.KQ_FILTER_WRITE and event.flags & select.KQ_EV_EOF:
+                finish(129)
+except (OSError, ValueError) as error:
+    try:
+        print('mac-project: 启动命令或断线监听失败：%s' % error, file=sys.stderr)
+    finally:
+        finish(1)
+finish(child.returncode if child.returncode >= 0 else 128 - child.returncode)
 '''
 
 
 def main(proposed=None):
     action = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]
+    token = os.environ.get('CVM_GRANT', '')
+    if not re.fullmatch('[0-9a-f]{64}', token):
+        raise SystemExit('缺少 Mac 目录授权，请从 Mac 项目目录重新启动。')
     if action == 'sftp':
         # sshfs invokes this transport again on reconnect. Ignore its SSH argv,
-        # recheck the original binding and request only the SFTP subsystem.
+        # recheck the original binding and request the project's restricted SFTP transport.
         if not re.fullmatch('[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
-            raise SystemExit('SSHFS 缺少双 Mac 会话身份。')
-        _, _, identity = registration()
+            raise SystemExit('SSHFS 缺少项目会话身份。')
+        project = os.environ.get('MAC_PROJECT_DIR', '')
+        if not project.startswith('/'):
+            raise SystemExit('SSHFS 缺少项目目录。')
+        user, home, identity = registration()
         slot = peer_slot(identity)
-        if not slot:
-            raise SystemExit('双机登记已变化，无法重连。')
         os.execv(SSH[0], [*ssh_options(slot), '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
-                          '-s', ALIASES[slot], 'sftp'])
+                          ALIASES[slot], shlex.join(['cvm-sftp-v2:' + token, user, home, project])])
     if not (action == 'check' and len(args) <= 1 or action == 'exec' and len(args) == 2):
         raise SystemExit('Usage: mac-project check [PROJECT] | mac-project exec /absolute/project/path "command"')
     if args:
@@ -290,10 +338,7 @@ def main(proposed=None):
         program = VERIFY + GUARD
         if in_session:
             args.extend(tool_environment())
-    # Don't import project modules (e.g. locale.py) after chdir. Tool Python is unaffected.
-    command = 'exec ' + shlex.join(['/usr/bin/python3', '-I', '-c', program, user, home, *args])
-    # Streams and exit status remain those of the Mac command.
-    remote = 'exec /bin/zsh -lc ' + shlex.quote(command)
+    remote = shlex.join(['cvm-tool-v2:' + token, user, home, project if len(args) > 1 else '', program, *args])
     slot = peer_slot(identity)
     os.execv(SSH[0], [*ssh_options(slot), ALIASES[slot], remote])
 

@@ -1,3 +1,4 @@
+from contextlib import nullcontext
 import json
 import os
 import shlex
@@ -158,15 +159,15 @@ class Diagnosis(unittest.TestCase):
         with mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('route', 3)):
             self.assertEqual(launcher.route_status(CONFIG['tailscale_host'])[0], 'WARN')
 
-    def test_only_known_direct_connect_errors_qualify(self):
+    def test_only_known_direct_connect_errors_are_reported_as_network(self):
         prefix = 'ssh: connect to host 100.70.1.2 port 2222: '
         for reason in ('Operation timed out', 'Connection timed out', 'Network is unreachable', 'No route to host'):
-            self.assertTrue(launcher.ssh_failure(255, prefix + reason, '100.70.1.2')[0])
+            self.assertIn('Tailscale', launcher.ssh_failure(255, prefix + reason, '100.70.1.2'))
         for code, message in ((1, prefix + 'Operation timed out'), (255, prefix + 'Connection refused'),
                               (255, prefix + 'Operation timed out\nPermission denied'),
                               (255, 'Connection timed out during banner exchange'),
                               (255, 'ssh: connect to host 100.70.1.3 port 22: Operation timed out')):
-            self.assertFalse(launcher.ssh_failure(code, message, '100.70.1.2')[0])
+            self.assertNotIn('Tailscale', launcher.ssh_failure(code, message, '100.70.1.2'))
 
 
 class Main(unittest.TestCase):
@@ -180,28 +181,28 @@ class Main(unittest.TestCase):
                 mock.patch('shutil.which', return_value=mosh), mock.patch('os.getcwd', return_value=CWD), \
                 mock.patch.object(launcher, 'route_status', return_value=('WARN', 'en1')) as route, \
                 mock.patch('subprocess.run', return_value=ready) as run, \
-                mock.patch('os.execv', side_effect=Exec) as execv, \
-                mock.patch('os.execve', side_effect=Exec) as execve:
+                mock.patch.object(launcher, 'lease', return_value=nullcontext('a' * 64)) as lease, \
+                mock.patch('subprocess.call', side_effect=Exec) as client:
             try:
                 with self.assertRaises(Exec):
                     launcher.main()
             except SystemExit:
-                execv.assert_not_called()
-                execve.assert_not_called()
+                client.assert_not_called()
+                lease.assert_not_called()
                 raise
             finally:
                 self.assertEqual(route.call_count, int(probe[0] != 0))
-        return run, execv, execve
+            lease.assert_called_once_with(CWD, temporary=args in (['--version'], ['-v']))
+            self.assertTrue(client.call_args.kwargs['close_fds'])
+        return run, client.call_args.args[0]
 
     def remote(self, *args):
-        return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--', *args]
+        return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--grant', 'a' * 64, '--', *args]
 
     def test_daily_never_switches_to_root_on_ssh_mosh_or_public_fallback(self):
-        for options in ({}, {'tty': False}, {'probe': (255, ''),
-                         'error': 'ssh: connect to host 100.70.1.2 port 22: Operation timed out\n'}):
-            run, ssh, mosh = self.launch(['-c'], daily='DAILY', **options)
+        for options in ({}, {'tty': False}):
+            run, launch = self.launch(['-c'], daily='DAILY', **options)
             probe = run.call_args.args[0]
-            launch = (ssh if ssh.called else mosh).call_args.args[1]
             for command in (probe, launch):
                 self.assertIn('DAILY', command)
                 self.assertNotIn('CLAUDE-VPS', command)
@@ -212,44 +213,32 @@ class Main(unittest.TestCase):
             self.assertNotIn('/root/', ' '.join(launch))
 
     def test_mosh_can_be_disabled_without_losing_the_explicit_entry(self):
-        _, ssh, mosh = self.launch([], prefer_mosh=False)
-        ssh.assert_called_once()
-        mosh.assert_not_called()
-        _, ssh, mosh = self.launch([], prefer_mosh=False, name='claude-mosh')
-        ssh.assert_not_called()
-        mosh.assert_called_once()
+        self.assertEqual(self.launch([], prefer_mosh=False)[1][0], '/usr/bin/ssh')
+        self.assertTrue(self.launch([], prefer_mosh=False, name='claude-mosh')[1][0].endswith('/mosh'))
 
     def test_interactive_session_starts_mosh_on_the_tailnet(self):
-        run, execv, execve = self.launch(['-c'])
+        run, argv = self.launch(['-c'])
         self.assertIn('BatchMode=no', run.call_args[0][0])
         self.assertIn('ss -Hlun', run.call_args[0][0][-1])
-        argv = execve.call_args[0][1]
         self.assertIn('--port=60001:60004', argv)
         self.assertIn('HostName=100.70.1.2', argv[1])
         self.assertIn('BatchMode=yes', argv[1])  # Reuse the password-authenticated master.
         self.assertEqual(argv[argv.index('--') + 1:], ['CLAUDE-VPS', *self.remote('-c')])
-        execv.assert_not_called()
 
     def test_non_interactive_call_uses_ssh_and_round_trips_arguments(self):
         tricky = ['-p', "it's $HOME; `x` \"q\""]
-        run, execv, execve = self.launch(tricky, tty=False)
-        argv = execv.call_args[0][1]
+        run, argv = self.launch(tricky, tty=False)
         self.assertIn('BatchMode=yes', run.call_args[0][0])
         self.assertIn('BatchMode=yes', argv)
         self.assertIn('-T', argv)
         self.assertIn('HostName=100.70.1.2', argv)
         self.assertEqual(shlex.split(argv[-1]), self.remote(*tricky))
-        execve.assert_not_called()
 
-    def test_tailscale_failure_falls_back_to_the_public_alias(self):
-        run, execv, _ = self.launch([], probe=(255, ''), error='ssh: connect to host 100.70.1.2 port 22: Operation timed out\n')
-        argv = execv.call_args[0][1]
-        self.assertIn('BatchMode=no', run.call_args[0][0])
-        self.assertIn('BatchMode=no', argv)
-        self.assertNotIn('HostName=100.70.1.2', argv)
-        self.assertIn('HostKeyAlias=vps', argv)
-        self.assertIn('StrictHostKeyChecking=yes', argv)
-        self.assertIn('-tt', argv)
+    def test_tailscale_failure_never_uses_public_ssh(self):
+        for daily in (None, 'DAILY'):
+            with self.assertRaises(SystemExit):
+                self.launch([], probe=(255, ''), daily=daily,
+                            error='ssh: connect to host 100.70.1.2 port 22: Operation timed out\n')
 
     def test_no_replay_after_key_authentication_or_ambiguous_failures(self):
         for error in ('Host key verification failed.', 'REMOTE HOST IDENTIFICATION HAS CHANGED!',
@@ -259,24 +248,21 @@ class Main(unittest.TestCase):
             self.assertEqual(raised.exception.code, 255)
 
     def test_full_port_pool_uses_ssh(self):
-        _, execv, execve = self.launch([], probe=(0, '4\n'))
-        self.assertIn('-tt', execv.call_args[0][1])
-        execve.assert_not_called()
+        _, argv = self.launch([], probe=(0, '4\n'))
+        self.assertIn('-tt', argv)
 
     def test_mosh_preflight_does_not_change_account_or_try_public_ssh(self):
         for output in ('missing', 'unknown', 'banner\n0', '-1'):
-            run, ssh, mosh = self.launch(['-c'], daily='DAILY', probe=(0, output))
+            run, argv = self.launch(['-c'], daily='DAILY', probe=(0, output))
             run.assert_called_once()
-            ssh.assert_called_once()
-            argv = ssh.call_args.args[1]
+            self.assertEqual(argv[0], '/usr/bin/ssh')
             self.assertIn('HostName=100.70.1.2', argv)
             self.assertEqual(argv[-2], 'DAILY')
-            mosh.assert_not_called()
 
     def test_forced_ssh_name(self):
-        run, execv, _ = self.launch([], name='claude-ssh')
+        run, argv = self.launch([], name='claude-ssh')
         self.assertEqual(run.call_args[0][0][-1], 'true')
-        self.assertIn('-tt', execv.call_args[0][1])
+        self.assertIn('-tt', argv)
 
     def test_refuses_to_run_off_the_mac(self):
         with mock.patch('sys.platform', 'linux'), self.assertRaises(SystemExit):

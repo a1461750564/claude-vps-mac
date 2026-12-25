@@ -62,6 +62,9 @@ class Decide(unittest.TestCase):
     def test_vps_mark_only_counts_at_first_or_last_line_end(self):
         self.assertRouted('a\necho x #vps\nb')
         self.assertRouted('echo #vpsx')
+        for command in ("printf 'sample #vps\n' && npm test", 'echo "example #vps\n"',
+                        'cat <<EOF\n#vps\nEOF', 'echo one # ordinary #vps'):
+            self.assertRouted(command)
 
     def test_bare_cd_stays_so_the_cwd_persists(self):
         for command in ('cd', 'cd docs', 'cd ..', 'cd "two words"', "cd 'x y'"):
@@ -209,6 +212,12 @@ class BashResult(unittest.TestCase):
         shown = specific['updatedToolOutput']
         self.assertEqual(shown, dict(event['tool_response'], stdout=shown['stdout'], stderr=shown['stderr']))
         return shown['stdout'], shown['stderr']
+
+    def test_live_grant_is_never_echoed_in_bash_results(self):
+        token = 'b' * 64
+        self.env['CVM_GRANT'] = token
+        self.assertEqual(self.displayed('cat source.py', 'ok ' + token, token), ('ok [redacted]', '[redacted]'))
+        self.assertIsNone(hook.result_output(self.event('cat source.py', 'a' * 64), self.env))
 
     def test_cli_result_after_pre_hook_and_unicode_paths(self):
         import unicodedata
@@ -483,6 +492,12 @@ class BashResult(unittest.TestCase):
                          '[redacted]\nCUSTOM_VAR=[redacted]\n')
         self.assertEqual(self.displayed('ls -al', '-rw-r--r--@ 1 tester staff 42 Jan 12 12:00 demo.py')[0],
                          '-rw-r--r--@ 1 [owner] [group] 42 Jan 12 12:00 demo.py')
+
+    def test_only_common_identity_and_time_queries_are_added(self):
+        for command in ('git config user.name; date', 'hostname; date; locale', 'whoami && date'):
+            self.assertEqual(self.displayed(command, 'example\nFri Dec 25\n')[0], '[redacted]\n')
+        for command in ('date', 'locale', 'uname -a', 'hostname; date; cat sample', 'date "+%Y"; hostname'):
+            self.assertIsNone(hook.result_output(self.event(command, self.sample), self.env))
 
     def test_preserve_raw_read_search_diff_and_mixed_output(self):
         for command in ('cat sample.py', 'cat sample.py >&2', 'rg -n .', 'sed -n 1p script', 'git grep Author',

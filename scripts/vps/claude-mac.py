@@ -14,6 +14,7 @@ import sys
 CACHE_OPTIONS = (
     'dir_cache=yes', 'dcache_timeout=2', 'direct_io', 'sshfs_sync',
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
+    'ssh_command=/usr/local/bin/mac-project sftp',
 )
 PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
 PROJECT_HINT = '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。'
@@ -27,7 +28,7 @@ def check_settings(settings, source):
     env = settings.get('env', {})
     if not isinstance(env, dict):
         raise RuntimeError('%s 的 env 必须为 JSON 对象。' % source)
-    if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION')):
+    if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION', 'CVM_GRANT')):
         raise RuntimeError('%s 不能覆盖 Mac 路由变量。' % source)
     if env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') != '1':
         raise RuntimeError('%s 的 env 与项目会话关闭 Git 快照的设置冲突，请核对 CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS。' % source)
@@ -142,6 +143,7 @@ def check_routing(cli, *, diagnostic=False):
     # session_env overrides the inherited Git flag before exec. Settings
     # files, unlike the parent shell, can reintroduce a conflicting value.
     inherited = dict(os.environ, CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS='1')
+    inherited.pop('CVM_GRANT', None)
     inherited.pop('SSH_CONNECTION', None)  # supplied by sshd, never by settings
     check_settings({'env': inherited}, '启动环境')
     managed = Path('/etc/claude-code')
@@ -202,7 +204,7 @@ def mounts():
 def owned(point, mount):
     key = point.name
     return (re.fullmatch('[0-9a-f]{64}', key) is not None and mount[0] == 'fuse.sshfs'
-            and re.fullmatch('mac-project-' + key + '(?:-' + PEER_PATTERN + ')?', mount[1]) is not None)
+            and re.fullmatch('mac-project-' + key + '(?:-' + PEER_PATTERN + ')?(?:-g[0-9a-f]{64})?', mount[1]) is not None)
 
 
 def device_control(control, peer):
@@ -226,9 +228,16 @@ def project_mount(control, project, peer):
     return control / 'projects' / hashlib.sha256(project).hexdigest()
 
 
-def mount_source(key, peer):
+def device_source(key, peer):
     # Keep the existing single-Mac source. Do not put A/B labels in mount tables.
     return 'mac-project-' + key + '-' + project_binding(key.encode(), peer)
+
+
+def mount_source(key, peer):
+    token = os.environ.get('CVM_GRANT', '')
+    if not re.fullmatch('[0-9a-f]{64}', token):
+        raise RuntimeError('SSHFS 缺少有效的 Mac 目录授权。')
+    return device_source(key, peer) + '-g' + hashlib.sha256(token.encode()).hexdigest()
 
 
 def release_idle_mounts(control, current, peer):
@@ -238,16 +247,23 @@ def release_idle_mounts(control, current, peer):
         if point.parent != projects or point == current or not owned(point, mount):
             continue
         # A and B now share a parent directory. Never clean the other device's mounts.
-        if mount[1] != mount_source(point.name, peer):
+        if mount[1].split('-g')[0] != device_source(point.name, peer):
             continue
         try:
             with (control / 'mounts' / (point.name + '.lock')).open('a') as lock:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                if mounts().get(point) == mount:
+                # Read PID records only after acquiring the startup lock.
+                if not project_busy(control, point, peer) and mounts().get(point) == mount:
                     subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
         except (OSError, subprocess.TimeoutExpired):
             continue
+
+
+def project_busy(control, point, peer):
+    # A private mount view need not keep the host mount busy.
+    return any(project_mount(control, os.fsencode(row['project']), peer) == point
+               for row in active_sessions(control, peer=peer))
 
 
 def probe_mount(session):
@@ -288,8 +304,19 @@ def mount_project(project, session, peer):
             if reason:
                 if mounts().get(session) != mount:
                     raise RuntimeError('检查期间挂载已变更，请核对后重新启动。')
+                # Only a verified replacement generation of this exact device
+                # and directory can detach an old mount held by an orphan cwd.
+                expired = mount != expected and mount[1].startswith(device_source(key, peer) + '-g')
+                if mount == expected and project_busy(session.parent.parent, session, peer):
+                    raise RuntimeError('%s，同一轮授权仍有会话，保留现有挂载。' % reason)
+                if expired:
+                    # A delayed, already revoked start must not detach a newer mount.
+                    checked = subprocess.run(['/usr/local/bin/mac-project', 'check', project],
+                                             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=25)
+                    if checked.returncode or checked.stdout.strip() != peer or mounts().get(session) != mount:
+                        raise RuntimeError('更换旧挂载前授权或挂载发生变化。')
                 released = subprocess.run(
-                    ['/usr/bin/fusermount3', '-u', str(session)],
+                    ['/usr/bin/fusermount3', '-uz' if expired else '-u', str(session)],
                     stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=10,
                 )
                 if released.returncode or session in mounts():
@@ -308,16 +335,12 @@ def mount_project(project, session, peer):
                 'ServerAliveInterval=10', 'ServerAliveCountMax=2',
                 *CACHE_OPTIONS, 'nodev', 'nosuid',
             ]
-            transport = {}
-            if peer.startswith(('a-', 'b-')):
-                options.append('ssh_command=/usr/local/bin/mac-project sftp')
-                transport['env'] = dict(os.environ, MAC_PROJECT_PEER=project_binding(project.encode(), peer),
-                                        MAC_PROJECT_DIR=project,
-                                        MAC_PROJECT_MOUNT=str(session))
+            env = dict(os.environ, MAC_PROJECT_PEER=project_binding(project.encode(), peer),
+                       MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session))
             alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
             mounted = subprocess.run(
                 ['/usr/bin/sshfs', alias + ':' + project, str(session), '-o', ','.join(options)],
-                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, **transport,
+                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, env=env,
             )
             if mounted.returncode:
                 raise RuntimeError('SSHFS 挂载失败：' + mounted.stderr.strip())
@@ -328,6 +351,41 @@ def mount_project(project, session, peer):
         os.chdir(session)
         if mounts().get(session) != expected:
             raise RuntimeError('项目挂载已消失或来源不一致，拒绝使用 VPS 本地目录。')
+
+
+def private_projects(session):
+    """Give native file tools a private view of this exact SSHFS instance.
+
+    Keep uid/gid and the stable CLI path. No host mounts or host privileges
+    change. An old process cannot see a replacement mounted at the same name.
+    """
+    import ctypes
+    if sys.platform != 'linux' or not os.geteuid() or not os.path.samefile('.', session):
+        raise RuntimeError('项目挂载上下文无效。')
+    libc = ctypes.CDLL(None, use_errno=True)
+
+    def checked(value):
+        if value == -1:
+            number = ctypes.get_errno()
+            raise OSError(number, os.strerror(number))
+
+    uid, gid = os.geteuid(), os.getegid()
+    # CLONE_NEWUSER | CLONE_NEWNS. Map just the calling user. exec of the
+    # ordinary CLI drops the temporary capabilities in the new user namespace.
+    checked(libc.unshare(0x10000000 | 0x00020000))
+    Path('/proc/self/setgroups').write_text('deny')
+    Path('/proc/self/uid_map').write_text('%d %d 1\n' % (uid, uid))
+    Path('/proc/self/gid_map').write_text('%d %d 1\n' % (gid, gid))
+    checked(libc.mount(None, b'/', None, 0x40000 | 0x4000, None))  # MS_PRIVATE | MS_REC
+    # MS_NOSUID | MS_NODEV | MS_NOEXEC. The staging directory must be writable.
+    checked(libc.mount(b'tmpfs', os.fsencode(session.parent), b'tmpfs', 14, b'mode=0700,size=64k'))
+    session.mkdir(mode=0o700)
+    # cwd pins the original mount even after tmpfs hides its parent.
+    checked(libc.mount(b'.', os.fsencode(session), None, 0x1000, None))  # MS_BIND
+    if not os.path.samefile('.', session) or list(session.parent.iterdir()) != [session]:
+        raise RuntimeError('未能隔离其他项目挂载。')
+    os.chdir(session)
+    checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
 
 
 def project_command(cli, args):
@@ -349,6 +407,7 @@ def session_env(environ, wrappers, project=None, mount=None):
     env.pop('CVM_REQUIRE_MAC_ROUTE', None)
     path = [entry for entry in env.get('PATH', '').split(':') if entry and entry != wrappers]
     if project is None:
+        env.pop('CVM_GRANT', None)
         env.pop('MAC_PROJECT_PEER', None)
         env.pop('MAC_PROJECT_DIR', None)
         env.pop('MAC_PROJECT_MOUNT', None)
@@ -400,6 +459,13 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer=''):
     return sorted(sessions, key=lambda item: (item['project'], item['pid']))
 
 
+def enter_project(session):
+    try:
+        private_projects(session)
+    except (OSError, RuntimeError) as error:
+        raise SystemExit('VPS 无法隔离项目挂载，未启动 Claude。%s' % error)
+
+
 def launch_session(control, argv, env, *, peer=''):
     # Serialize the final check through exec. Python closes the lock on exec,
     # so neither the CLI nor its children keep a lock during the conversation.
@@ -419,6 +485,9 @@ def launch_session(control, argv, env, *, peer=''):
         if others:
             print('提醒：同一项目已有会话（PID %s）。并发写入可能覆盖修改，请指定一个写入者或使用独立工作树。'
                   % ', '.join(others), file=sys.stderr)
+        # Only the parent user namespace can inspect sibling CLI environments.
+        # Keep sessions.lock across unshare and exec to serialize simultaneous starts.
+        enter_project(Path(env['MAC_PROJECT_MOUNT']))
         record = directory / ('%d-%s' % (os.getpid(), os.urandom(16).hex()))
         env['CVM_SESSION_ID'] = record.name
         record.touch(mode=0o600, exist_ok=False)
@@ -434,9 +503,10 @@ def main():
     args = sys.argv[1:]
     project = None
     if args[:1] == ['--mac-project']:
-        if len(args) < 3 or args[2] != '--':
-            raise SystemExit('Usage: claude-mac --mac-project /absolute/Mac/path -- [Claude arguments]')
-        project, args = args[1], args[3:]
+        if (len(args) < 5 or args[2] != '--grant' or args[4] != '--'
+                or not re.fullmatch('[0-9a-f]{64}', args[3])):
+            raise SystemExit('缺少有效的 Mac 目录授权，请更新 Mac 启动器。')
+        project, grant, args = args[1], args[3], args[5:]
         if not project.startswith('/') or '\x00' in project or '\n' in project:
             raise SystemExit('Invalid absolute Mac project path.')
         if too_broad(project):
@@ -448,6 +518,7 @@ def main():
     wrappers = str(Path.home() / '.local/libexec/claude-mac')
     base = dict(os.environ)
     base.pop('CLAUDE_CONFIG_DIR', None)
+    base.pop('CVM_GRANT', None)
     base['PATH'] = str(Path.home() / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin'
     env = session_env(base, wrappers)
     # No tool allowlist: retain the native harness, including file tools and agents.
@@ -473,6 +544,7 @@ def main():
         raise SystemExit('VPS 回连 Mac 失败，无法访问登记目录。%s' % error)
     try:
         fcntl.flock(directory, fcntl.LOCK_SH)
+        os.environ['CVM_GRANT'] = base['CVM_GRANT'] = grant
         try:
             checked = subprocess.run(
                 ['/usr/local/bin/mac-project', 'check', project],
@@ -495,11 +567,18 @@ def main():
         except (OSError, RuntimeError, ValueError) as error:
             raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
         release_idle_mounts(control, session, peer)
-        env = session_env(base, wrappers, project, str(session))
-        env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
-        if not {'--version', '-v', '--help', '-h'} & set(args):
-            return launch_session(control, command, env, peer=peer)
-        os.execve(command[0], command, env)
+        # The cwd pins the host mount until unshare. Keep the per-project lock
+        # from that point through PID registration and exec (close-on-exec).
+        locks = control / 'mounts'
+        locks.mkdir(mode=0o700, exist_ok=True)
+        with (locks / (session.name + '.lock')).open('a') as starting:
+            fcntl.flock(starting, fcntl.LOCK_SH)
+            env = session_env(base, wrappers, project, str(session))
+            env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
+            if not {'--version', '-v', '--help', '-h'} & set(args):
+                return launch_session(control, command, env, peer=peer)
+            enter_project(session)
+            os.execve(command[0], command, env)
     finally:
         os.close(directory)
 
