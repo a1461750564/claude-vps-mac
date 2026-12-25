@@ -1,5 +1,6 @@
 import base64
 import contextlib
+import errno
 import io
 import json
 import os
@@ -642,17 +643,43 @@ class Commands(Temporary):
 
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
-                      deep_privacy=dict(sandbox=True, bypass=False))
+                      deep_privacy=dict(sandbox=True, file_tools=True, symlinks=True, bypass=False))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
         cvm.show_deep_result(dict(record, deep_at=None), 'current', 'pair')
-        for invalid in [None, {}, dict(separate=True, admin=0, bypass='no')]:
+        for invalid in [None, {}, dict(separate=True, admin=0, bypass='no'), dict(sandbox=True, bypass=False),
+                        dict(sandbox=True, file_tools=True, bypass=False),
+                        dict(record['deep_privacy'], symlinks=False), dict(record['deep_privacy'], symlinks=1),
+                        dict(record['deep_privacy'], file_tools=False), dict(record['deep_privacy'], file_tools=1)]:
             cvm.show_deep_result(dict(record, deep_privacy=invalid), 'current', 'pair')
         lines = self.output.getvalue().splitlines()
         self.assertIn(record['deep_at'], lines[0])
         self.assertIn('动态目录沙箱', lines[1])
-        self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[2:]))
+        self.assertIn('原生文件工具', lines[2])
+        self.assertIn('SSHFS', lines[3])
+        self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[4:]))
+
+    def test_file_tool_limits_require_supported_cli_and_both_boolean_flags_even_in_bypass(self):
+        permissions = {'blockReadsOutsideWorkingDirectories': True, 'blockWritesOutsideWorkingDirectories': True}
+        self.assertIs(checks.check_file_tools({'permissions': permissions}, '2.1.314 (Claude Code)'), False)
+        permissions['defaultMode'] = 'bypassPermissions'
+        self.assertIs(checks.check_file_tools({'permissions': permissions}, '2.1.358'), True)
+        for cli in ['2.1.313', 'unknown']:
+            with self.assertRaisesRegex(ValueError, '2.1.314'):
+                checks.check_file_tools({'permissions': permissions}, cli)
+        for key in ('blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories'):
+            for value in (None, False, 1, 'true'):
+                bad = permissions.copy()
+                if value is None:
+                    del bad[key]
+                else:
+                    bad[key] = value
+                with self.subTest(key=key, value=value), self.assertRaisesRegex(ValueError, key):
+                    checks.check_file_tools({'permissions': bad}, '2.1.358')
+        with self.assertRaisesRegex(ValueError, 'additionalDirectories') as error:
+            checks.check_file_tools({'permissions': dict(permissions, additionalDirectories=['/private-path'])}, '2.1.358')
+        self.assertNotIn('private-path', str(error.exception))
 
     def test_privacy_check_rejects_unexpected_export_without_disclosing_it(self):
         project = self.root / 'check'
@@ -668,6 +695,30 @@ class Commands(Temporary):
         self.assertNotIn('PRIVATE_TEST_ONLY', result.stdout)
         self.assertNotIn('synthetic-value', result.stdout + result.stderr)
 
+    def test_link_probe_requires_a_good_relative_read_and_two_specific_denials(self):
+        (self.root / 'source.txt').write_text('token')
+        (self.root / 'relative').symlink_to('source.txt')
+        (self.root / 'links').mkdir()
+        (self.root / 'links/parent').symlink_to('../source.txt')
+        (self.root / 'outside').symlink_to(self.root.parent)
+        # A local filesystem allows READLINK and must never pass as a protected mount.
+        with self.assertRaisesRegex(ValueError, 'outside.*contain_symlinks'):
+            checks.check_sshfs_links(self.root, 'token')
+        denied = OSError(errno.EPERM, 'denied')
+        with mock.patch('os.readlink', side_effect=['source.txt', denied, denied]) as read:
+            checks.check_sshfs_links(self.root, 'token')
+            self.assertEqual([call.args[0].name for call in read.call_args_list], ['relative', 'outside', 'parent'])
+        for result in ('../source.txt', OSError(errno.EACCES, 'denied'), OSError(errno.EIO, 'io'),
+                       FileNotFoundError(errno.ENOENT, 'missing')):
+            with self.subTest(result=result), mock.patch('os.readlink', side_effect=['source.txt', denied, result]), \
+                    self.assertRaisesRegex(ValueError, 'links/parent'):
+                checks.check_sshfs_links(self.root, 'token')
+        with self.assertRaisesRegex(ValueError, '普通相对链接'):
+            checks.check_sshfs_links(self.root, 'wrong')
+        (self.root / 'outside').unlink()
+        with self.assertRaisesRegex(ValueError, '缺少测试链接'):
+            checks.check_sshfs_links(self.root, 'token')
+
     def test_deep_creates_and_reads_back_a_temporary_project(self):
         visited = []
 
@@ -679,10 +730,14 @@ class Commands(Temporary):
             self.assertEqual((p / 'source.txt').read_text(), data['token'])
             self.assertEqual(p.parent.parent, ROOT)
             self.assertEqual((p / 'outside').resolve(), p.parent)
+            self.assertEqual(os.readlink(p / 'outside'), str(p.parent))
+            self.assertEqual(os.readlink(p / 'relative'), 'source.txt')
+            self.assertEqual(os.readlink(p / 'links/parent'), '../source.txt')
+            self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
                     'hook_ms': {'PreToolUse': [25.1] * 5, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
-                    'privacy': {'sandbox': True, 'bypass': True}}
+                    'privacy': {'sandbox': True, 'file_tools': True, 'symlinks': True, 'bypass': True}}
 
         with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
                 mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -697,7 +752,9 @@ class Commands(Temporary):
         self.assertIn('31 32 33', self.output.getvalue())
 
     def test_missing_sandbox_verdict_never_counts_as_deep_success(self):
-        for user in (dict(sandbox=False), dict(sandbox=1)):
+        for user in (dict(sandbox=False, file_tools=True, symlinks=True), dict(sandbox=1, file_tools=True, symlinks=True),
+                     dict(sandbox=True, file_tools=True), dict(sandbox=True, file_tools=True, symlinks=False),
+                     dict(sandbox=True, symlinks=True), dict(sandbox=True, file_tools=False, symlinks=True)):
             result = dict(privacy=dict(user, bypass=False))
             with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
                     self.assertRaisesRegex(ValueError, '动态目录沙箱'):
@@ -717,10 +774,10 @@ class Commands(Temporary):
     def test_deep_stops_on_peer_change_or_cli_update_and_cleans_up(self):
         token = 'b' * 32
         request = {'project': '/tmp/cvm-check-' + token, 'token': token, 'checksums': {},
-                   'peer': 'a' * 64, 'cli': 'old', 'environment': ENV}
+                   'peer': 'a' * 64, 'cli': '2.1.358', 'environment': ENV}
         mount = mock.Mock()
         launcher = runpy.run_path(str(ROOT / 'scripts/vps/claude-mac.py'))
-        launcher.update(mount_project=mount, mounts=lambda: {})
+        launcher.update(mount_project=mount, mounts=lambda: {}, needs_mount_upgrade=lambda *_: False)
         grant = mock.patch.dict(os.environ, CVM_GRANT='b' * 64)
         grant.start()
         self.addCleanup(grant.stop)
@@ -729,9 +786,11 @@ class Commands(Temporary):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         with mock.patch.multiple(checks, HOME=self.root, verified=lambda *_: True), \
+                mock.patch.object(checks, 'check_sshfs_links') as links, \
                 mock.patch.object(checks, 'private_ssh_probe'), \
                 mock.patch.object(checks, 'invoke', side_effect=[
-                    'c' * 64, 'a' * 64, 'new', 'a' * 64, 'old', 'Bash onFailure=block']), \
+                    'c' * 64, 'a' * 64, 'new', 'a' * 64, '2.1.358', 'Bash onFailure=block',
+                    'a' * 64, 'a' * 64, 'a' * 64, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
@@ -757,6 +816,25 @@ class Commands(Temporary):
             with self.assertRaisesRegex(ValueError, '路由 Hook 已变化'):
                 checks.deep(request)
             self.assertEqual(cleanup.call_count, 2)
+            with mock.patch.dict(launcher, needs_mount_upgrade=lambda *_: True), \
+                    self.assertRaisesRegex(ValueError, '无法核实当前 SSHFS'):
+                checks.deep(request)
+            self.assertEqual(cleanup.call_count, 3)
+            links.side_effect = ValueError('contain_symlinks')
+            with self.assertRaisesRegex(ValueError, 'contain_symlinks'):
+                checks.deep(request)
+            self.assertEqual(cleanup.call_count, 4)
+            links.side_effect = None
+            path = self.root / '.claude/settings.json'
+            changed = json.loads(path.read_bytes())
+            del changed['permissions']['blockWritesOutsideWorkingDirectories']
+            cleanup.side_effect = lambda *_: path.write_text(json.dumps(changed))
+            with self.assertRaisesRegex(ValueError, 'blockWritesOutsideWorkingDirectories'):
+                checks.deep(request)
+            self.assertEqual(cleanup.call_count, 5)
+            with self.assertRaisesRegex(ValueError, 'blockWritesOutsideWorkingDirectories'):
+                checks.deep(request)
+            self.assertEqual(mount.call_count, 5)
 
     def test_deep_compares_actual_offsets_and_locale_even_if_variables_match(self):
         expected = dict(ENV, TZ='America/Los_Angeles')

@@ -254,6 +254,25 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
                 self.fail('invalid policy granted project access')
             self.assertFalse(self.state.exists())
 
+    def test_sandboxed_sftp_exposes_link_text_for_sshfs_containment_probe(self):
+        # SSHFS needs to receive the target string before it can reject it.
+        (self.root / 'source.txt').write_text('test')
+        (self.root / 'links').mkdir()
+        links = {'relative': 'source.txt', 'links/parent': '../source.txt', 'outside': str(self.outer)}
+        for name, target in links.items():
+            (self.root / name).symlink_to(target)
+        window, token = self.window(self.root)
+        server = self.channel(token, self.root)
+        self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
+        for name, target in links.items():
+            path = os.fsencode(self.root / name)
+            reply = self.sftp(server, struct.pack('>BII', 19, 1, len(path)) + path)  # SSH_FXP_READLINK
+            self.assertEqual(reply[0], 104, name)
+            size = struct.unpack('>I', reply[9:13])[0]
+            self.assertEqual(reply[13:13 + size], os.fsencode(target))
+        server.communicate(timeout=5)
+        window.communicate(timeout=5)
+
     def test_live_windows_share_only_until_last_exit_then_reject_old_tools_and_sftp(self):
         first, token = self.window(self.root)
         second, same = self.window(self.root)
@@ -310,6 +329,7 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
                 self.assertEqual(env['MAC_PROJECT_DIR'], str(self.root))
                 options = argv[-1].split(',')
                 self.assertIn('ssh_command=/usr/local/bin/mac-project sftp', options)
+                self.assertIn('contain_symlinks', options)
                 table[session] = ('fuse.sshfs', options[0].split('=', 1)[1])
                 servers.append(self.channel(env['CVM_GRANT'], self.root))
                 self.assertEqual(self.sftp(servers[-1], struct.pack('>BI', 1, 3))[0], 2)
@@ -331,7 +351,7 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
         def mount(token):
             with mock.patch.dict(os.environ, CVM_GRANT=token), mock.patch('os.chdir'), \
                     mock.patch.object(launcher, 'mounts', return_value=table), \
-                    mock.patch.object(launcher, 'needs_cache_upgrade', return_value=False), \
+                    mock.patch.object(launcher, 'needs_mount_upgrade', return_value=False), \
                     mock.patch.object(launcher, 'probe_mount', side_effect=probe), \
                     mock.patch('subprocess.run', side_effect=transport):
                 launcher.mount_project(str(self.root), session, peer)

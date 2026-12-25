@@ -186,6 +186,7 @@ class TwoMacs(unittest.TestCase):
             def mount(argv, **kwargs):
                 self.assertEqual(argv[1], alias + ':' + PROJECT)
                 self.assertIn('ssh_command=/usr/local/bin/mac-project sftp', argv[-1])
+                self.assertIn('contain_symlinks', argv[-1].split(','))
                 self.assertEqual(kwargs['env']['MAC_PROJECT_PEER'], self.session(peer)['MAC_PROJECT_PEER'])
                 source = argv[-1].split(',')[0].split('=')[1]
                 self.assertNotIn(peer, source)
@@ -264,19 +265,25 @@ class TwoMacs(unittest.TestCase):
 
         with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]), \
                 mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True, concurrent_channels=channels), \
+                mock.patch.object(checks, 'check_sshfs_links') as links, \
                 mock.patch.object(checks, 'private_ssh_probe') as probe, \
-                mock.patch.object(checks, 'invoke', side_effect=[peer, 'cli', 'Bash|Monitor onFailure=block']), \
+                mock.patch.object(checks, 'invoke', side_effect=[peer, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch.object(checks, 'exercise', return_value=(42, {}, {})) as exercise, \
                 mock.patch.object(checks, 'cleanup') as cleanup, \
+                mock.patch.object(launcher, 'needs_mount_upgrade', return_value=False) as options, \
                 mock.patch.object(launcher, 'mount_project') as mount, mock.patch.object(launcher, 'mounts', return_value={}), \
                 mock.patch('runpy.run_path', return_value=vars(launcher)):
-            checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='cli', environment={}))
+            result = checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='2.1.358', environment={}))
+        self.assertIs(result['privacy']['file_tools'], True)
+        self.assertIs(result['privacy']['symlinks'], True)
+        links.assert_called_once_with(session, token)
         mount.assert_called_once_with(project, session, peer)
         self.assertEqual(probe.call_args.args[0], session)
         self.assertEqual(probe.call_args.args[1]['MAC_PROJECT_PEER'], launcher.project_binding(project.encode(), peer))
         self.assertNotIn('SSH_CONNECTION', probe.call_args.args[1])
         self.assertEqual(exercise.call_args.args[:3], (project, session, launcher.project_binding(project.encode(), peer)))
         source = ('fuse.sshfs', launcher.mount_source(session.name, peer))
+        options.assert_called_once_with(session, source[1])
         self.assertEqual(cleanup.call_args.args[1:], (self.control, session, source))
 
     def test_enrollment_preserves_original_and_rejects_changed_or_third_mac(self):

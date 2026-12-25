@@ -2,6 +2,7 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from datetime import datetime, timezone
+import errno
 import fcntl
 import hashlib
 import json
@@ -353,6 +354,38 @@ os.execv(sys.argv[2], [sys.argv[2], 'check'])
         raise ValueError('VPS 私有挂载命名空间内 SSH 回连失败。' + detail)
 
 
+def check_file_tools(settings, cli):
+    match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', cli)
+    check(match and tuple(map(int, match.groups())) >= (2, 1, 314),
+          'VPS 原生文件工具读写限制要求 Claude Code 2.1.314 或更新版本。')
+    permissions = settings.get('permissions', {})
+    check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
+    for key in ('blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories'):
+        check(permissions.get(key) is True,
+              '请按 docs/setup-vps.md 第 5 节将 VPS 用户 settings.json 的 permissions.' + key + ' 设为 true。')
+    check(permissions.get('additionalDirectories', []) == [],
+          'VPS 用户设置 permissions.additionalDirectories 扩大了工作目录范围，请核对。')
+    return permissions.get('defaultMode') == 'bypassPermissions'
+
+
+def check_sshfs_links(session, token):
+    # READLINK must reject the target itself, even when ".." points back inside.
+    # Never follow a dangerous link or treat an absent fixture as a successful denial.
+    safe = session / 'relative'
+    check(os.readlink(safe) == 'source.txt' and safe.read_text() == token,
+          'SSHFS 项目内普通相对链接读回失败。')
+    for name in ('outside', 'links/parent'):
+        link = session / name
+        check(link.is_symlink(), 'SSHFS 缺少测试链接 ' + name)
+        try:
+            os.readlink(link)
+        except OSError as error:
+            if error.errno == errno.EPERM:
+                continue
+            raise ValueError('SSHFS readlink 未返回 EPERM，无法确认链接保护：%s %s' % (name, error)) from error
+        raise ValueError('SSHFS 未拒绝测试链接 %s，请核对 contain_symlinks。' % name)
+
+
 def deep(request):
     project, token = request['project'], request['token']
     check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
@@ -375,6 +408,7 @@ def deep(request):
     env['MAC_PROJECT_PEER'] = binding
     check(env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS') == '1', '项目启动环境未关闭 Git 快照。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
+    check_file_tools(settings, request['cli'])
     hook_commands = {}
     for stage in ('PreToolUse', 'PostToolUse'):
         [(_, item)] = launcher['hook_entries'](settings, stage, Path(HOOK))
@@ -388,6 +422,9 @@ def deep(request):
     source = ('fuse.sshfs', launcher['mount_source'](session.name, peer))
     try:
         launcher['mount_project'](project, session, peer)
+        check(not launcher['needs_mount_upgrade'](session, source[1]),
+              '无法核实当前 SSHFS 进程的 contain_symlinks 或缓存参数，不能确认挂载可复用。')
+        check_sshfs_links(session, token)
         private_ssh_probe(session, env)
         sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=binding,
                                                    MAC_PROJECT_MOUNT=str(session)))
@@ -399,9 +436,9 @@ def deep(request):
     check(verified(LAUNCHER, request['checksums']) and verified(HOOK, request['checksums'])
           and routing_matcher() == 'Bash|Monitor', '体检期间路由 Hook 已变化，请重新运行 doctor --deep。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
-    permissions = settings.get('permissions', {})
-    check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
-    privacy['bypass'] = permissions.get('defaultMode') == 'bypassPermissions'
+    privacy['bypass'] = check_file_tools(settings, request['cli'])
+    privacy['file_tools'] = True
+    privacy['symlinks'] = True
     return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings,
             'ssh_config_d': any(Path('/etc/ssh/ssh_config.d').glob('*.conf'))}
 

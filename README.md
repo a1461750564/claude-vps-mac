@@ -25,9 +25,9 @@
 | 准备项 | 需要什么 |
 | --- | --- |
 | [Mac](docs/setup-mac.md) | 远程登录、项目专用强制命令、系统 Python 3、`sandbox-exec`、Git 和 ripgrep。项目工具需要在受限环境里复验。 |
-| [VPS](docs/setup-vps.md) | Debian 12，x86_64 或 ARM64，至少 4 GB 内存。需要 root 管理 SSH、TUN 设备和普通用户可用的 FUSE 挂载和私有挂载命名空间。 |
+| [VPS](docs/setup-vps.md) | Debian 12，x86_64 或 ARM64，至少 4 GB 内存。需要 root 管理 SSH、TUN、支持 [`contain_symlinks`](docs/setup-vps.md#检查-sshfs-链接保护) 的 SSHFS 和普通用户可用的 FUSE 挂载及私有挂载命名空间。 |
 | [双向连接](docs/deploy.md#向导开始前) | 两端加入同一 Tailscale 私网。新装分别配置管理、日常登录和 VPS 回连 Mac 的 SSH 密钥与主机校验。Mosh 可选。 |
-| Claude 账号 | 准备自己的账号和可用订阅。等向导提示后，在 VPS 的普通账号 `claude` 下登录。已有 CLI 需为 2.1.295 或更高版本。 |
+| Claude 账号 | 准备自己的账号和可用订阅。等向导提示后，在 VPS 的普通账号 `claude` 下登录。文件工具的读写限制需要 Claude Code 2.1.314 或更高版本。 |
 
 **安装或登录 Claude Code 前**，先核实 VPS 访问 Anthropic 时实际使用的出口 IP 和地区，按该地区设置[时区和 UTF-8 语言环境](docs/setup-vps.md#配置-claude-出口的时区与语言)，确认系统时钟已同步。向导会核对设置，实际出口地区需要自己确认。
 
@@ -65,7 +65,7 @@ scripts/cvm doctor --deep
 scripts/cvm status
 ```
 
-深检用临时项目验证读写、搜索、命令路由和断连清理，不发送模型对话。确认两端版本一致、`status` 显示本次深检通过时间后，再用临时项目完成[真实工具验收](docs/operations.md#首次验收)。
+深检用临时项目验证读写、符号链接限制、搜索、命令路由和断连清理，核对 VPS 文件工具的权限设置，不发送模型对话。确认两端版本一致、`status` 显示本次深检通过时间后，再开新会话完成[真实工具验收](docs/operations.md#首次验收)。
 
 ## 日常使用
 
@@ -100,6 +100,10 @@ claude-mosh     # 临时尝试 Mosh
 | 项目 Hook、MCP、插件 | 取决于各自配置，需单独核对 |
 
 ### Claude 在项目会话里能看到什么
+
+VPS 挂载项目时显式启用 `contain_symlinks`。普通相对链接（如 `src/main.py`）可用。目标为绝对路径或含 `..` 路径段的链接，即使最终指向项目内部，SSHFS 也会拒绝解析。部分依赖目录可能受影响。Mac 上直接运行的项目命令仍按 Mac 沙箱规则访问文件。
+
+向导在 VPS 上启用 Claude Code 的[工作目录外读写限制](docs/setup-vps.md#5-cli-设置与全局规则)。即使启用免确认，原生文件工具也应拒绝读写工作目录外的普通文件。Claude Code 自身需要的部分文件有例外。额外添加的工作目录也在允许范围内。这两项设置不限制 `#vps` 命令、MCP 或 Hook。
 
 回到 Mac 的项目命令及其子进程默认使用 VPS 的时区和语言。每个项目在仓库外有自己的 `HOME`、缓存和临时目录，SSHFS 不共享这些目录。项目盘重新挂载后，只要卷 UUID、路径和目录编号不变，就能复用缓存。临时目录和缓存缺失时自动补建。当前用户重建的目录权限过宽时，下次调用会收紧到 `0700`，保留已有文件。符号链接和其他用户的目录仍会被拒绝。
 
@@ -136,6 +140,7 @@ claude-mosh     # 临时尝试 Mosh
 **升级到 v1.2.1 前**，两台 Mac 都要完成[受限入口迁移和回退准备](docs/operations.md#升级部署)。新版协议和旧的普通 SSH 回连授权不兼容。
 
 - 先退出会话，正常卸载旧挂载并关闭项目专用复用连接。为现有账号配置专用强制命令，撤销该项目以前的宽权限回连授权。
+- 共享 VPS 只需按[第 5 节](docs/setup-vps.md#5-cli-设置与全局规则)合并一次两项文件权限，保留原有确认模式。单独执行 `upgrade` 不会修改 Claude 设置。
 - 在第一台预览 `scripts/cvm upgrade --dry-run`，共享 VPS 只升级一次。两台分别执行深检。未通过前保持项目入口停用。
 
 升级后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。遇到文件冲突时先核对[安装记录与备份](docs/operations.md#维护命令)。

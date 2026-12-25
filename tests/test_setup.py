@@ -18,7 +18,9 @@ wizard = load('scripts/cvm_setup.py', 'wizard')
 server = load('scripts/setup_vps.py', 'setup_vps')
 launcher = cvm.launcher_module()
 EXAMPLES = ROOT / 'examples'
-HOOKS = json.loads((EXAMPLES / 'claude-settings.json').read_text())['hooks']
+SETTINGS = json.loads((EXAMPLES / 'claude-settings.json').read_text())
+HOOKS = SETTINGS['hooks']
+BLOCKS = {'blockReadsOutsideWorkingDirectories': True, 'blockWritesOutsideWorkingDirectories': True}
 GROUP = HOOKS['PreToolUse'][0]
 POST = HOOKS['PostToolUse'][0]
 CLOCK = {'Timezone': 'America/Los_Angeles', 'NTPSynchronized': 'yes'}
@@ -29,6 +31,19 @@ CONFIG = {'ssh_alias': 'CLAUDE-VPS', 'tailscale_host': '100.64.1.3', 'host_key_a
 
 
 class Preflight(unittest.TestCase):
+    def test_sshfs_requires_explicit_containment_support_before_setup(self):
+        for code, output in [(0, '  -o contain_symlinks    reject absolute symlinks\n'),
+                             (0, '  -o no_contain_symlinks   allow symlinks\n'),
+                             (0, '  -o follow_symlinks\n'), (1, '-o contain_symlinks')]:
+            with self.subTest(code=code, output=output), mock.patch('subprocess.run',
+                    return_value=subprocess.CompletedProcess([], code, output)) as run:
+                if not code and '-o contain_symlinks' in output:
+                    server.check_sshfs()
+                else:
+                    with self.assertRaisesRegex(ValueError, 'contain_symlinks'):
+                        server.check_sshfs()
+                self.assertEqual(run.call_args.args[0], ['/usr/bin/sshfs', '-h'])
+
     def test_setup_defaults_to_the_initiating_account(self):
         preflight = mock.Mock()
         with mock.patch.object(wizard.runpy, 'run_path', return_value={'preflight': preflight}):
@@ -46,6 +61,7 @@ class Preflight(unittest.TestCase):
                        bridge='sample', project='/example', shared=True)
             with mock.patch.multiple(server, REGISTRATION=reg, MOUNTINFO=mounts), \
                     mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
+                    mock.patch.object(server, 'check_sshfs') as sshfs, \
                     mock.patch.object(server, 'check_access') as access:
                 with self.assertRaisesRegex(ValueError, '挂载'):
                     server.remote(req)
@@ -54,6 +70,11 @@ class Preflight(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, '登记'):
                     server.remote(dict(req, peer=dict(PEER, user='other')))
                 self.assertEqual(access.call_count, 2)
+                self.assertEqual(sshfs.call_count, 2)
+                sshfs.side_effect = ValueError('contain_symlinks')
+                with self.assertRaisesRegex(ValueError, 'contain_symlinks'):
+                    server.remote(req)
+                self.assertEqual(server.remote(dict(req, shared=False)), {'ok': True})
 
     def test_vps_checks_as_ordinary_user_before_program_calls(self):
         request = dict(action='prepare', address=CONFIG['tailscale_host'], peer=PEER, env=ENV)
@@ -142,7 +163,7 @@ class Settings(unittest.TestCase):
                                     CLI=folder / '.local/bin/claude', REGISTRATION=folder / 'state/mac.json')
         paths.start()
         self.addCleanup(paths.stop)
-        self.choices = wizard.preferences(EXAMPLES, False)
+        self.choices = wizard.preferences(EXAMPLES, False, SETTINGS['permissions'])
         self.request = {'choices': self.choices, 'group': GROUP, 'post': POST, 'peer': PEER, 'new_peer': True, 'installed': False}
         self.facts = {'env': ENV, 'installed': False}
 
@@ -187,7 +208,7 @@ class Settings(unittest.TestCase):
         self.assertEqual(json.loads(server.SETTINGS.read_text()), {'env': {**ENV, **self.choices['env']}})
         self.assertFalse(server.REGISTRATION.exists())
         server.CLI.parent.mkdir(parents=True)
-        server.CLI.write_text('#!/bin/sh\necho "2.1.295 (Claude Code)"\n')
+        server.CLI.write_text('#!/bin/sh\necho "2.1.314 (Claude Code)"\n')
         server.CLI.chmod(0o700)
 
     def test_install_stages_and_repeated_merge(self):
@@ -197,7 +218,7 @@ class Settings(unittest.TestCase):
         self.request['digest'] = plan['digest']
         with mock.patch.object(server, 'install_cli', side_effect=self.fake_install) as install:
             prepared = self.step('prepare')
-            self.assertEqual(prepared['version'], '2.1.295')
+            self.assertEqual(prepared['version'], '2.1.314')
             self.facts['installed'] = self.request['installed'] = True
             self.request.update(digest=prepared['digest'])
             before = server.SETTINGS.read_bytes()
@@ -211,7 +232,7 @@ class Settings(unittest.TestCase):
             self.assertEqual(current['env']['DISABLE_TELEMETRY'], '1')
             self.assertEqual(current['hooks']['PreToolUse'], [GROUP])
             self.assertEqual(current['hooks']['PostToolUse'], [POST])
-            self.assertNotIn('permissions', current)
+            self.assertEqual(current['permissions'], BLOCKS)
             self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', current['env'])
             self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', current['env'])
             repeat = self.step('plan')
@@ -230,9 +251,27 @@ class Settings(unittest.TestCase):
         merged = server.merged_settings(current, ENV, self.choices, GROUP, POST)
         self.assertEqual(merged['hooks']['PreToolUse'], [other, GROUP])
         self.assertEqual(merged['env']['EXISTING'], 'custom')
-        for key in ('permissions', 'model', 'preferences'):
+        self.assertEqual(merged['permissions'], dict(BLOCKS, defaultMode='default'))
+        for key in ('model', 'preferences'):
             self.assertEqual(merged[key], current[key])
         self.assertNotIn('onFailure', old['hooks'][0])
+
+    def test_file_tool_limits_preserve_bypass_and_personal_rules(self):
+        original = {'defaultMode': 'bypassPermissions', 'deny': ['Read(./.env)'], 'additionalDirectories': []}
+        server.SETTINGS.parent.mkdir()
+        server.SETTINGS.write_text(json.dumps({'permissions': original, 'model': 'personal'}))
+        plan = self.step('plan')
+        self.assertTrue(plan['changed'])
+        self.assertTrue(plan['bypass'])
+        self.request.update(digest=plan['digest'], new_peer=False)
+        self.facts['installed'] = True
+        before = server.SETTINGS.read_bytes()
+        with mock.patch.object(server, 'version'):
+            result = self.step('configure')
+        self.assertEqual(Path(result['backup']).read_bytes(), before)
+        updated = json.loads(server.SETTINGS.read_text())
+        self.assertEqual(updated['permissions'], {**original, **BLOCKS})
+        self.assertEqual(updated['model'], 'personal')
 
     def test_model_example_is_optional_and_preserves_personal_effort(self):
         template = json.loads((EXAMPLES / 'claude-preferences.json').read_text())
@@ -303,6 +342,8 @@ class Settings(unittest.TestCase):
                  {'env': {'CLAUDE_CODE_SIMPLE': '1'}}, {'allowManagedHooksOnly': True},
                  {'env': {'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS': '0'}},
                  {'disableAllHooks': True}, {'env': {'DISABLE_TELEMETRY': '0'}}]
+        cases.extend({'permissions': {k: v}} for k in BLOCKS for v in (False, 1, 'true'))
+        cases.append({'permissions': {'additionalDirectories': ['/sensitive']}})
         server.SETTINGS.parent.mkdir()
         for case in cases:
             with self.subTest(case=case):
@@ -345,9 +386,9 @@ class Settings(unittest.TestCase):
         self.request.update(digest=None, installed=True)
         self.facts['installed'] = True
         server.CLI.parent.mkdir(parents=True)
-        server.CLI.write_text('#!/bin/sh\necho "2.1.294 (Claude Code)"\n')
+        server.CLI.write_text('#!/bin/sh\necho "2.1.313 (Claude Code)"\n')
         server.CLI.chmod(0o700)
-        with mock.patch.object(server, 'install_cli') as install, self.assertRaisesRegex(ValueError, '2.1.295'):
+        with mock.patch.object(server, 'install_cli') as install, self.assertRaisesRegex(ValueError, '2.1.314'):
             self.step('prepare')
         install.assert_not_called()
         self.assertFalse(server.SETTINGS.exists())
@@ -361,10 +402,11 @@ class Settings(unittest.TestCase):
 
     def test_explicit_personal_options(self):
         with mock.patch('builtins.input', side_effect=['n', 'n', 'y', 'y', 'y']):
-            choices = wizard.preferences(EXAMPLES, True)
+            choices = wizard.preferences(EXAMPLES, True, SETTINGS['permissions'])
         self.assertEqual(choices, {'env': {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '272000',
                                            'CLAUDE_CODE_PROMPT_CACHE_TTL': '1h'},
-                                   'permissions': {'defaultMode': 'bypassPermissions'}})
+                                   'permissions': dict(BLOCKS, defaultMode='bypassPermissions')})
+        self.assertEqual(SETTINGS['permissions'], BLOCKS)
 
 
 class Wizard(unittest.TestCase):
@@ -377,7 +419,7 @@ class Wizard(unittest.TestCase):
                           installed=False, mosh=False)
         self.report = {'inspect': self.facts, 'peer': {'new_peer': True},
                        'plan': {'digest': None, 'changed': True, 'bypass': False},
-                       'prepare': {'version': '2.1.295', 'digest': 'updated', 'backup': None},
+                       'prepare': {'version': '2.1.314', 'digest': 'updated', 'backup': None},
                        'configure': {'backup': None}, 'auth': {'logged_in': True}}
         self.answers = ['', '', CONFIG['tailscale_host'], CONFIG['host_key_alias'], ENV['TZ'], ENV['LANG'],
                         '', '', '', '', '', 'setup']

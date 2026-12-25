@@ -278,9 +278,47 @@ class MountHealth(unittest.TestCase):
         with mock.patch('subprocess.run', side_effect=subprocess.TimeoutExpired('stat', 12)):
             self.assertIn('超时', claude_mac.probe_mount(self.session))
 
+    def test_process_options_must_match_current_mount_generation(self):
+        proc = self.session.parent.parent / '123'
+        proc.mkdir()
+        cmdline = proc / 'cmdline'
+        args = [b'/usr/bin/sshfs', b'mac-project:/project', os.fsencode(self.session), b'-o']
+        options = ['fsname=' + self.source, *claude_mac.REQUIRED_MOUNT_OPTIONS]
+        with mock.patch.object(Path, 'iterdir', return_value=[proc]):
+            self.assertTrue(claude_mac.needs_mount_upgrade(self.session, self.source))
+            for opts, extra, expected in [(options, [], False), (options, [b'-o', b'no_contain_symlinks'], True),
+                                          (options[1:], [], True), (options + ['no_contain_symlinks'], [], True),
+                                          ([o for o in options if o != 'contain_symlinks'], [], True)]:
+                cmdline.write_bytes(b'\0'.join([*args, ','.join(opts).encode(), *extra, b'']))
+                self.assertEqual(claude_mac.needs_mount_upgrade(self.session, self.source), expected)
+                self.assertTrue(claude_mac.needs_mount_upgrade(self.session, self.source + 'other'))
+
+    def test_implicit_mount_is_replaced_only_when_idle(self):
+        with mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=True), \
+                mock.patch.object(claude_mac, 'project_busy', side_effect=[True, False]), \
+                mock.patch.object(claude_mac, 'mounts', side_effect=[self.mount] * 4 + [{}, self.mount]), \
+                mock.patch.object(claude_mac, 'probe_mount', return_value=None), mock.patch('os.chdir'), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run:
+            with self.assertRaisesRegex(RuntimeError, 'contain_symlinks.*保留现有挂载'):
+                claude_mac.mount_project(self.project, self.session, PEER)
+            run.assert_not_called()
+            claude_mac.mount_project(self.project, self.session, PEER)
+            self.assertEqual(run.call_args_list[0].args[0], ['/usr/bin/fusermount3', '-u', str(self.session)])
+            self.assertIn('contain_symlinks', run.call_args_list[1].args[0][-1].split(','))
+
+    def test_unsupported_containment_never_retries_unprotected(self):
+        failure = subprocess.CompletedProcess([], 1, '', "fuse: unknown option 'contain_symlinks'")
+        with mock.patch.object(claude_mac, 'mounts', return_value={}), \
+                mock.patch('subprocess.run', return_value=failure) as run, mock.patch('os.chdir') as enter:
+            with self.assertRaisesRegex(RuntimeError, 'contain_symlinks.*unknown option'):
+                claude_mac.mount_project(self.project, self.session, PEER)
+            run.assert_called_once()
+            self.assertEqual(run.call_args.args[0][-1].split(',').count('contain_symlinks'), 1)
+            enter.assert_not_called()
+
     def test_reuse_healthy_mount_without_unmounting(self):
         with mock.patch.object(claude_mac, 'mounts', return_value=self.mount), \
-                mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+                mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \
                 mock.patch.object(claude_mac, 'probe_mount', return_value=None), \
                 mock.patch('subprocess.run') as run, mock.patch('os.chdir') as enter:
             claude_mac.mount_project(self.project, self.session, PEER)
@@ -293,7 +331,7 @@ class MountHealth(unittest.TestCase):
             probes = ['disconnected', None] if source == self.source else [None]
             with self.subTest(source=source), mock.patch.object(claude_mac, 'mounts',
                     side_effect=[previous, previous, {}, self.mount]), \
-                    mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+                    mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \
                     mock.patch.object(claude_mac, 'probe_mount', side_effect=probes), \
                     mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run, \
                     mock.patch('os.chdir'):
@@ -328,7 +366,7 @@ class MountHealth(unittest.TestCase):
 
     def test_busy_mount_survives_and_blocks_new_session(self):
         with mock.patch.object(claude_mac, 'mounts', return_value=self.mount), \
-                mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+                mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \
                 mock.patch.object(claude_mac, 'probe_mount', return_value='超时'), \
                 mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, '', 'busy')) as run, \
                 self.assertRaisesRegex(RuntimeError, '无法正常卸载'):
@@ -350,7 +388,7 @@ class MountHealth(unittest.TestCase):
                 active.assert_not_called()
                 active.return_value = [{'project': self.project, 'pid': 100}]
             claude_mac.release_idle_mounts(control, self.session, PEER)
-            with mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+            with mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \
                     mock.patch.object(claude_mac, 'probe_mount', return_value='timeout'), \
                     self.assertRaisesRegex(RuntimeError, '保留现有挂载'):
                 claude_mac.mount_project(self.project, mount, PEER)
@@ -385,7 +423,7 @@ class MountHealth(unittest.TestCase):
 
     def test_lost_mount_stops_before_using_local_directory(self):
         with mock.patch.object(claude_mac, 'mounts', side_effect=[self.mount, {}]), \
-                mock.patch.object(claude_mac, 'needs_cache_upgrade', return_value=False), \
+                mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \
                 mock.patch.object(claude_mac, 'probe_mount', return_value=None), mock.patch('os.chdir'), \
                 self.assertRaisesRegex(RuntimeError, '拒绝'):
             claude_mac.mount_project(self.project, self.session, PEER)
@@ -431,16 +469,19 @@ assert 'hostname 100.64.0.2' in result.stdout.splitlines()
                 self.assertTrue((other / 'file').is_file())
 
 
-class CacheOutdated(unittest.TestCase):
-    current = [option.encode() for option in claude_mac.CACHE_OPTIONS] + [b'reconnect', b'nodev']
+class MountOptions(unittest.TestCase):
+    current = [option.encode() for option in claude_mac.REQUIRED_MOUNT_OPTIONS] + [b'reconnect', b'nodev']
 
     def test_current_policy_is_kept(self):
-        self.assertFalse(claude_mac.cache_outdated(self.current))
+        self.assertFalse(claude_mac.mount_options_outdated(self.current))
+        self.assertIn(b'contain_symlinks', self.current)
+        for option in (b'no_contain_symlinks', b'follow_symlinks', b'transform_symlinks'):
+            self.assertTrue(claude_mac.mount_options_outdated(self.current + [option]))
 
     def test_old_or_content_caching_mounts_are_upgraded(self):
-        self.assertTrue(claude_mac.cache_outdated(self.current + [b'auto_cache']))
-        self.assertTrue(claude_mac.cache_outdated([o for o in self.current if o != b'direct_io']))
-        self.assertTrue(claude_mac.cache_outdated([b'dir_cache=no', b'attr_timeout=0']))
+        self.assertTrue(claude_mac.mount_options_outdated(self.current + [b'auto_cache']))
+        self.assertTrue(claude_mac.mount_options_outdated([o for o in self.current if o != b'direct_io']))
+        self.assertTrue(claude_mac.mount_options_outdated([b'dir_cache=no', b'attr_timeout=0']))
 
 
 class SessionEnv(unittest.TestCase):

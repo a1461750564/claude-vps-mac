@@ -58,10 +58,10 @@ def save_launcher(path, proposed):
         os.unlink(handle.name)
 
 
-def preferences(examples, interactive):
+def preferences(examples, interactive, file_permissions):
     template = json.loads((examples / 'claude-preferences.json').read_text())
     env = template['env']
-    choices = {'env': {}}
+    choices = {'env': {}, 'permissions': dict(file_permissions)}
     if not interactive or ask('启用 Python 中文状态栏？', True):
         choices.update(json.loads((examples / 'claude-statusline.json').read_text()))
     if not interactive or ask('按示例关闭可选遥测、错误报告和反馈？', True):
@@ -74,7 +74,7 @@ def preferences(examples, interactive):
             if ask('采用示例%s %s？' % (label, env[key])):
                 choices['env'][key] = env[key]
         if ask('额外在该 VPS 账号下默认跳过工具权限询问（bypassPermissions，风险高）？'):
-            choices['permissions'] = json.loads((examples / 'claude-auto-approve.json').read_text())['permissions']
+            choices['permissions'].update(json.loads((examples / 'claude-auto-approve.json').read_text())['permissions'])
     return choices
 
 
@@ -189,13 +189,14 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
               '请先退出 Mac A 的会话，双机要求 Tailscale 直连。')
     else:
         examples = root / 'examples'
-        choices = preferences(examples, interactive)
         template = json.loads((examples / 'claude-settings.json').read_text())
+        choices = preferences(examples, interactive, template['permissions'])
         request.update(choices=choices, group=template['hooks']['PreToolUse'][0],
                        post=template['hooks']['PostToolUse'][0])
         plan = remote('plan')
         request['digest'] = plan['digest']
         print('VPS settings.json', '将按键合并并备份已有文件。' if plan['changed'] else '内容已符合。')
+        print('限制 VPS 原生文件工具在工作目录外读写，免确认模式也适用。')
         print('项目会话关闭 Git 快照及内置提交和 PR 提示，保留实际提交身份。')
         print('合并时区语言、Bash|Monitor 路由和 Bash 返回脱敏 Hook。只迁移本项目的两条命令，改为直接执行 Python。所选偏好',
               json.dumps(choices, indent=2, ensure_ascii=False))

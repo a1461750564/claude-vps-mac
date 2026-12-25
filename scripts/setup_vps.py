@@ -91,6 +91,13 @@ def check_environment():
     return expected
 
 
+def check_sshfs():
+    help_text = subprocess.run(['/usr/bin/sshfs', '-h'], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                               text=True, timeout=6)
+    require(help_text.returncode == 0 and re.search(r'(?m)^\s*-o\s+contain_symlinks\b', help_text.stdout),
+            '请按 docs/setup-vps.md 第 1 节安装支持 contain_symlinks 的 SSHFS。')
+
+
 def system_check():
     require(sys.version_info >= (3, 10), '需要 Debian 12 的系统 Python 3。')
     distro = platform.freedesktop_os_release()
@@ -102,6 +109,7 @@ def system_check():
         tools += ['curl', 'bash']
     missing = [name for name in tools if not os.access('/usr/bin/' + name, os.X_OK)]
     require(not missing, '请按 docs/setup-vps.md 第 1 节补齐 ' + ', '.join(missing))
+    check_sshfs()
     require(Path('/dev/net/tun').is_char_device(), '缺少 /dev/net/tun。')
     require(Path('/dev/fuse').is_char_device() and os.access('/dev/fuse', os.R_OK | os.W_OK),
             '请确认 claude 用户有权使用 /dev/fuse。')
@@ -279,6 +287,8 @@ def merged_settings(current, env, choices, group, post):
     require(values.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS', '1') == '1',
             'env.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS 与项目会话设置冲突，未修改。')
     require(isinstance(result.get('permissions', {}), dict), 'permissions 格式错误。')
+    require(result.get('permissions', {}).get('additionalDirectories', []) == [],
+            'permissions.additionalDirectories 扩大了工作目录范围，请先核对。')
     for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
         require(str(values.get(name, '')).lower() not in ('1', 'true', 'on', 'yes'), name + ' 会禁用 Hook。')
     for section, items in [('env', env), ('env', choices['env']), ('permissions', choices.get('permissions', {}))]:
@@ -286,7 +296,9 @@ def merged_settings(current, env, choices, group, post):
             target = result.setdefault(section, {})
             require(isinstance(target, dict), section + ' 格式错误。')
             for key, value in items.items():
-                require(target.setdefault(key, value) == value, section + '.' + key + ' 已有不同值，请先核对。')
+                existing = target.setdefault(key, value)
+                require(type(existing) is type(value) and existing == value,
+                        section + '.' + key + ' 已有不同值，请先核对。')
     if 'statusLine' in choices:
         require(result.setdefault('statusLine', choices['statusLine']) == choices['statusLine'],
                 '已有不同的 statusLine，请取消该选项或先手动合并。')
@@ -331,8 +343,8 @@ def merged_settings(current, env, choices, group, post):
 def version():
     result = subprocess.run([str(CLI), '--version'], text=True, capture_output=True, timeout=10)
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', result.stdout.strip())
-    require(not result.returncode and match and tuple(map(int, match.groups())) >= (2, 1, 295),
-            '请以 claude 账号核对官方 CLI，要求 2.1.295 或更新版本。')
+    require(not result.returncode and match and tuple(map(int, match.groups())) >= (2, 1, 314),
+            'VPS 原生文件工具读写限制要求 Claude Code 2.1.314 或更新版本。')
     return match[0]
 
 
@@ -442,6 +454,7 @@ def remote(request):
                 '登记与本机启动账号不一致，请核对回连入口。')
         check_access(request['bridge'], actual, request['peer'], request['project'])
         if request['shared']:
+            check_sshfs()
             require_unmounted(REGISTRATION.parent.resolve())
         return {'ok': True}
     facts = system_check()

@@ -38,6 +38,19 @@ apt-get update
 apt-get install --no-install-recommends python3 openssh-client git ripgrep curl ca-certificates locales iproute2 sshfs fuse3 mosh
 ```
 
+### 检查 SSHFS 链接保护
+
+在 VPS 运行以下命令。最后一条应输出 `-o contain_symlinks` 选项。
+
+```bash
+dpkg-query -W sshfs
+/usr/bin/sshfs -h 2>&1 | grep -E '^[[:space:]]*-o[[:space:]]+contain_symlinks([[:space:]]|$)'
+```
+
+Debian 12 的 [`3.7.3-1.2~deb12u1`](https://security-tracker.debian.org/tracker/CVE-2026-47187) 已包含此修复。只看 `sshfs --version` 中的 `3.7.3` 无法区分软件包修订版。若缺少该选项，先从 Debian 更新源更新 `sshfs` 并重新核对。向导预检会停止，启动器也不会去掉选项重试。
+
+挂载使用 `-o contain_symlinks`。VPS 上的 `readlink` 应拒绝绝对目标和包含独立 `..` 路径段的目标，返回 `EPERM`。依赖目录中如有这两类链接，优先在 Mac 沙箱内运行项目命令，或让生成工具使用不含 `..` 的相对目标。升级后用 [深检](operations.md#隐私隔离检查) 验证实际挂载。
+
 ### 配置 Claude 出口的时区与语言
 
 **这是本项目的部署前置要求：环境检查通过后，才能安装和登录 Claude Code。** 先确认访问 Anthropic 时实际使用的公网出口 IP 及所在地区，确定对应的 IANA 时区和当地语言的 UTF-8 locale，再配置服务器。不能只按服务器购买地区或 Mac 所在地区填写。服务可用地区以官方列表为准。[Claude 支持地区](https://support.claude.com/en/articles/8461763-where-can-i-access-claude)
@@ -132,7 +145,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 ~/.local/bin/claude
 ```
 
-按 CLI 提示完成官方登录；用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，从 v0.4.0 起桥接要求至少 2.1.295。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
+按 CLI 提示完成官方登录。用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，原生文件工具的读写限制要求至少 2.1.314。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
 
 **已有环境**：复用 claude 用户及其原生 CLI、订阅登录。不要执行 useradd，不调用 logout，不把凭据复制到 Mac 或仓库。不使用原部署的 root→普通用户迁移脚本作为新安装器；需要迁移时另行核对会话、路径和凭据归属。
 
@@ -236,7 +249,22 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 ## 5. CLI 设置与全局规则
 
-将 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的 `PreToolUse` 和 `PostToolUse` 两项 Hook 合并到 `/home/claude/.claude/settings.json`。保留前面固定的环境变量和已有 Hook，不重复添加同一命令；文件由 `claude` 用户持有，权限设为 600。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+以 VPS 的 `claude` 用户备份 `~/.claude/settings.json`，按键合并 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的 `permissions` 和两项 Hook。文件由 `claude` 用户持有，权限设为 600。保留环境变量、已有 Hook 和其他个人设置，避免重复注册。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+
+**原生文件工具的读写范围**　已有同版 Hook 的部署只需在原有 `permissions` 内合并以下两个键。保留原来的 `defaultMode`、允许和拒绝规则。向导默认合并这两个键，遇到冲突会停止。单独运行 `install`、`upgrade` 或接入第二台 Mac 不会代改用户配置。
+
+```json
+{
+  "permissions": {
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true
+  }
+}
+```
+
+同一 VPS 账号的所有项目都受这两项设置影响。`Read` 等文件工具应拒绝读取工作目录外的普通文件，`Write`、`Edit` 和 `NotebookEdit` 应拒绝越界写入。免确认模式同样适用。Claude Code 自身需要的部分文件（如计划文件）有例外。Shell 命令（含 `#vps`）、MCP 和 Hook 运行的程序不受这两项设置限制。[官方权限说明](https://code.claude.com/docs/en/permissions#block-file-tool-reads-and-writes-outside-the-working-directories)
+
+`permissions.additionalDirectories`、`--add-dir` 和 `/add-dir` 会扩大工作目录范围。使用单项目隔离时不要额外添加目录。检查项目和受管配置，运行 `scripts/cvm doctor --deep` 后开新会话做[真实工具验收](operations.md#首次验收)。如需回退，只按备份还原这两个键的原值，原本缺失的键移除，再重开会话。回退后深检将无法确认越界保护。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 

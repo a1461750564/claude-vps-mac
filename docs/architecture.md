@@ -118,7 +118,9 @@ Mac 启动器由当前用户运行。除了兼容旧入口的 root 分发器，�
 
 ## 一致性和权限
 
-SSHFS 用 direct_io 避免文件内容缓存；同步写入等待 Mac 返回，元数据缓存仍可能短暂滞后。它避免双向副本同步，却没有解决本地编辑器、多个 Claude 会话同时写同一文件的竞争。
+SSHFS 用 `direct_io` 避免文件内容缓存，同步写入等待 Mac 返回，元数据缓存仍可能短暂滞后。它避免双向副本同步，却没有解决本地编辑器、多个 Claude 会话同时写同一文件的竞争。
+
+项目挂载显式使用 [`contain_symlinks`](setup-vps.md#检查-sshfs-链接保护)。SSHFS 在 VPS 解析链接前检查 Mac 的 SFTP 返回值。绝对目标和含 `..` 路径段的目标会被拒绝，即使最终仍指向项目内。复用时核对当前用户的 SSHFS 进程、挂载点、本轮挂载来源和参数，跳过同路径的旧授权进程。与此独立，Claude Code [文件工具的读写限制](setup-vps.md#5-cli-设置与全局规则)约束 CLI 原生工具，Mac 沙箱约束回连进程。
 
 启动器持锁时先检查同目录会话，再进入私有命名空间、登记当前会话，执行 `execve` 时释放锁。读取 [`/proc/<pid>/environ`](https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html) 受 [ptrace 权限检查](https://man7.org/linux/man-pages/man2/ptrace.2.html)约束，进入另一个用户命名空间后即使 UID 相同也可能读不到旧会话。状态目录的 `session-pids/` 用空文件登记进程号和随机标识，不保存项目路径。查询仅核对登记过的普通账号进程，匹配 `CVM_SESSION_ID` 和挂载目录摘要，排除子进程及被复用的进程号。退出后立即不再计数，下一次启动时清理失效标记。同一目录已有会话时提示，不阻止多开。范围见[多会话与容量](operations.md#多会话与容量)。
 

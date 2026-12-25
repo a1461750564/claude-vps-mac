@@ -11,7 +11,8 @@ import subprocess
 import sys
 
 
-CACHE_OPTIONS = (
+REQUIRED_MOUNT_OPTIONS = (
+    'contain_symlinks',
     'dir_cache=yes', 'dcache_timeout=2', 'direct_io', 'sshfs_sync',
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
     'ssh_command=/usr/local/bin/mac-project sftp',
@@ -164,13 +165,14 @@ def check_routing(cli, *, diagnostic=False):
     return matcher
 
 
-def cache_outdated(options):
-    """True when an SSHFS option list predates the current cache policy."""
-    return b'auto_cache' in options or any(option.encode() not in options for option in CACHE_OPTIONS)
+def mount_options_outdated(options):
+    """Reject implicit defaults as well as conflicting cache or link options."""
+    conflicts = {b'auto_cache', b'no_contain_symlinks', b'follow_symlinks', b'transform_symlinks'}
+    return not conflicts.isdisjoint(options) or any(o.encode() not in options for o in REQUIRED_MOUNT_OPTIONS)
 
 
-def needs_cache_upgrade(session):
-    """Inspect only our own SSHFS process for outdated cache options."""
+def needs_mount_upgrade(session, source):
+    """Only reuse a mount with a verifiable option list from our SSHFS process."""
     for process in Path('/proc').iterdir():
         if not process.name.isdigit():
             continue
@@ -178,12 +180,16 @@ def needs_cache_upgrade(session):
             if process.stat().st_uid != os.geteuid():
                 continue
             args = (process / 'cmdline').read_bytes().split(b'\0')
-            if args[0] != b'/usr/bin/sshfs' or os.fsencode(session) not in args:
+            if len(args) < 5 or args[0] != b'/usr/bin/sshfs' or args[2:4] != [os.fsencode(session), b'-o']:
                 continue
-            return cache_outdated(args[args.index(b'-o') + 1].split(b','))
-        except (OSError, ValueError, IndexError):
+            options = args[4].split(b',')
+            # A detached generation may still have a process for this same path.
+            if b'fsname=' + os.fsencode(source) not in options:
+                continue
+            return len(args) != 6 or args[-1] != b'' or mount_options_outdated(options)
+        except OSError:
             continue
-    return False
+    return True
 
 
 def too_broad(project):
@@ -297,8 +303,8 @@ def mount_project(project, session, peer):
                 raise RuntimeError('项目挂载点被其他文件系统占用，未卸载。')
             if mount != expected:
                 reason = '挂载属于旧版本或其他 Mac'
-            elif needs_cache_upgrade(session):
-                reason = '挂载缓存策略过旧'
+            elif needs_mount_upgrade(session, source):
+                reason = '无法确认旧挂载的 contain_symlinks 或缓存参数'
             else:
                 reason = probe_mount(session)
             if reason:
@@ -333,7 +339,7 @@ def mount_project(project, session, peer):
                 'fsname=' + source, 'idmap=user', 'reconnect',
                 'BatchMode=yes', 'ConnectTimeout=10',
                 'ServerAliveInterval=10', 'ServerAliveCountMax=2',
-                *CACHE_OPTIONS, 'nodev', 'nosuid',
+                *REQUIRED_MOUNT_OPTIONS, 'nodev', 'nosuid',
             ]
             env = dict(os.environ, MAC_PROJECT_PEER=project_binding(project.encode(), peer),
                        MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session))
@@ -343,6 +349,9 @@ def mount_project(project, session, peer):
                 stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, env=env,
             )
             if mounted.returncode:
+                if 'contain_symlinks' in mounted.stderr:
+                    raise RuntimeError('无法启用 contain_symlinks，请按 docs/setup-vps.md 核对 SSHFS。'
+                                       + mounted.stderr.strip())
                 raise RuntimeError('SSHFS 挂载失败：' + mounted.stderr.strip())
             failure = probe_mount(session)
             if failure:

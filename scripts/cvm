@@ -478,8 +478,9 @@ def status():
 
 
 def valid_privacy(result):
-    return (isinstance(result, dict) and set(result) == {'sandbox', 'bypass'}
-            and all(type(v) is bool for v in result.values()) and result['sandbox'])
+    return (isinstance(result, dict) and set(result) == {'sandbox', 'file_tools', 'symlinks', 'bypass'}
+            and result['sandbox'] is True and result['file_tools'] is True and result['symlinks'] is True
+            and type(result['bypass']) is bool)
 
 
 def show_deep_result(record, cli, pair):
@@ -490,6 +491,8 @@ def show_deep_result(record, cli, pair):
         return
     print('OK    上次深度体检通过（UTC）', record['deep_at'])
     print('OK    上次深检启用动态目录沙箱，项目外目录访问被拒绝。')
+    print('OK    上次深检 VPS 用户设置已启用原生文件工具工作目录外读写限制。')
+    print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -502,6 +505,9 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         project.mkdir()
         (project / 'source.txt').write_text(token)
         (project / 'outside').symlink_to(project.parent, target_is_directory=True)
+        (project / 'relative').symlink_to('source.txt')
+        (project / 'links').mkdir()
+        (project / 'links' / 'parent').symlink_to('../source.txt')
         clean_env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
         subprocess.run(['git', 'init', '--quiet', '--template=', str(project)], check=True,
                        cwd=project, env=clean_env, timeout=10)
@@ -509,7 +515,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
                                         'peer': peer, 'cli': cli, 'environment': environment})
         privacy = result.get('privacy')
         if not valid_privacy(privacy):
-            raise ValueError('回连必须通过动态目录沙箱，隐私检查失败。')
+            raise ValueError('未通过 Mac 动态目录沙箱、VPS 文件工具权限或 SSHFS 链接检查。')
         if type(result.get('ssh_config_d')) is not bool:
             raise ValueError('缺少 VPS 私有挂载命名空间 SSH 回连结果。')
         if (project / 'reply.txt').read_text() != token[::-1]:
@@ -726,7 +732,7 @@ def _doctor(deep, sample):
         if deep:
             privacy = deep_check(config, checksums, peer, cli, accounts[0], env)
             if not valid_privacy(privacy):
-                raise ValueError('回连必须通过动态目录沙箱，未记录通过。')
+                raise ValueError('未通过 Mac 动态目录沙箱、VPS 文件工具权限或 SSHFS 链接检查。')
             if verified_environment(config) != env:
                 raise ValueError('体检期间 VPS 时区或语言已变化，核实实际出口后重新运行 doctor --deep。')
             mac_after = manager['status'](local)
