@@ -13,7 +13,7 @@
 | Claude 出口 | **CLI 安装前的必做项：** 核实实际出口 IP 及地区，配置匹配的服务器时区和语言（UTF-8），确认时钟同步，再固定 CLI 会话环境。未核实就不继续安装或登录。[配置步骤](setup-vps.md#配置-claude-出口的时区与语言) |
 | 连接与登录 | 两台机器加入同一 tailnet，准备双向 SSH 授权和已核对的主机公钥。Claude 由使用者在 VPS 上登录自己的账号。先准备 SSH，Mosh 可选。 |
 
-先部署一台 Mac 和一台 VPS。v1.2.0 支持同一个人的第二台 Mac 复用这台 VPS。每台 Mac 的用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
+先部署一台 Mac 和一台 VPS。需要时再接入同一个人的第二台 Mac。每台 Mac 的用户名、SSH 端口、项目路径和工具安装位置按各自环境填写。
 
 **项目提示**　启动器默认只追加一句「当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。」路由无需写入 `CLAUDE.md`。旧版个人规则和历史会话可能保留环境说明，升级会原样保留。双机用户升级前请看[工作目录变化](operations.md#升级部署)。
 
@@ -27,12 +27,12 @@
 
 ## 安装与验收
 
-本页针对开发中的 v1.3.1。先在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认版本，或核对双方使用同一份经过审查、包含 `scripts/mac/project_gate.py` 的干净提交。保留 `.git` 供安装器校验。
+首次安装请用 Git 获取 [v1.3.1](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.3.1)，保留 `.git` 供安装器校验。共用 VPS 的两台 Mac 选用同一标签。
 
-**从 v1.2.1 更新**　先按[升级与回退](operations.md#升级部署)退出旧窗口并解除空闲挂载。每台 Mac 上单独备份、更新 `/Library/ClaudeMac/project_gate.py`，再升级共享 VPS。无需新增 Hook 或修改 SSH 授权。更新启动器后，先[核对旧版账号级限制](setup-vps.md#5-cli-设置与全局规则)，再逐台执行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。
+**已有部署**　先看[按版本迁移的说明](../README.md#升级到-v131)。从 v1.2.0 或更早版本升级，还要迁移项目专用 SSH 授权。从 v1.2.1 开发版升级，先更新每台 Mac 的受限入口，再更新共享 VPS 并[核对旧版账号级限制](setup-vps.md#5-cli-设置与全局规则)。从 v1.3.0 开发版升级可沿用现有受限入口。[升级与回退](operations.md#升级部署)
 
 ```bash
-git clone https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.3.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 

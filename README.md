@@ -10,7 +10,11 @@
 
 官方 Claude Code 在 VPS 上登录、保存会话，模型请求走 VPS 的网络。Tailscale 负责连通 Mac 和 VPS，Mac 日常上网仍走原来的网络。使用期间，发起会话的 Mac 要保持唤醒，项目盘也要在线。
 
-> **v1.3.1 开发版，尚未发布**　在 Mac 哪个项目目录输入 `claude`，就临时授权哪个目录。同一目录多开共享授权和 SSHFS，最后一个本地启动器退出后授权失效。新版补上了混合日志和 `ls -la` 的返回脱敏。首次使用须配置[受限回连入口](docs/setup-mac.md#动态目录沙箱)。
+> **[v1.3.1](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.3.1) · 按目录授权，减少本机信息外露**
+>
+> 在 Mac 哪个项目目录输入 `claude`，就临时授权哪个目录。最后一个本地启动器退出后，授权失效。Bash 返回的混合日志和常见 `ls -la` 清单会隐藏敏感字段，源码和补丁保留原文。
+>
+> **升级前请看[迁移步骤](#升级到-v131)。** 从 v1.2.0 或更早版本升级，要先在每台 Mac 配置受限回连入口。启动器只走 Tailscale，已移除公网 SSH 回退。
 
 **[两台 Mac 共用一台 VPS](docs/deploy.md#接入第二台-mac)**　在哪台 Mac 输入 `claude`，VPS 就回连哪台。两台可以同时工作，即使项目路径相同，也各自读写、搜索、跑测试和续聊。
 
@@ -33,10 +37,10 @@
 
 ### 2. 在 Mac 下载并预览
 
-本页对应开发中的 v1.3.1。使用前先在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)核对版本，或使用已经审查过、含 `scripts/mac/project_gate.py` 的同一份干净提交。旧版请用随版本附带的文档。安装器依赖 `.git`。
+首次安装用 Git 获取 v1.3.1。安装器依赖 `.git`，请保留仓库元数据。两台 Mac 共用 VPS 时，两边选用同一标签。
 
 ```bash
-git clone https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.3.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -79,9 +83,9 @@ claude-ssh      # 指定使用 SSH
 claude-mosh     # 临时尝试 Mosh
 ```
 
-同一目录可以开多个窗口，避免同时写同一文件。不同项目请从各自目录启动，父子目录不允许同时授权。目录内的隐藏文件、密钥、Git 历史都在可访问范围内。
+同一目录的多个窗口共享授权和 SSHFS 挂载，关闭其中一个不影响其余窗口。避免同时写同一文件。不同项目请从各自目录启动，父子目录不允许同时授权。
 
-`claude` 只走 Tailscale。Mosh 暂时断网但本地进程还在时可恢复。最后一个窗口退出或被强制结束后，重新运行 `claude -c` 会申请新的授权。正常退出用 `/exit`。
+`claude` 只走 Tailscale。Mosh 暂时断网但本地进程还在时可恢复。正常退出用 `/exit`。最后一个本地启动器退出或被强制结束后，VPS 可能暂时保留空闲挂载，但旧授权已经失效。重新运行 `claude -c` 会申请新的授权。
 
 **续接旧会话**　旧会话的提示快照和历史中可能保留以前的环境说明。升级后想确认新的启动行为，请新开会话。启动器保留你手动指定的 CLI 参数。
 
@@ -120,7 +124,7 @@ VPS 挂载项目时显式启用 `contain_symlinks`。普通相对链接（如 `s
 | 用 Bash 查看 Git 历史 | `git log`、`git show` 的常见日期头和 `git blame` 默认时间按 VPS 时区显示，按提交时刻处理夏令时。原始提交、作者身份和时间戳保持不变 |
 | 查询本机环境 | 回连工具不能直接读取 `/etc/localtime` 和常用全局语言偏好。常见主机和网卡查询、单独返回的 IP、可识别的定位 JSON 和认证头会被遮住 |
 | 查看运行日志和文件清单 | 日志前后夹着完整 JSON 或单行 Python 字典时，按字段隐藏 IP、定位、邮箱和令牌等信息。`ls -la` 的常见长列表显示 `[owner]`、`[group]`，保留文件名、权限和大小 |
-| 查看项目文件 | SSHFS 和 Mac 搜索通道拒读[指定的凭据文件](docs/setup-mac.md#凭据文件)。例如 `.env` 受限，`.env.example` 正常。Mac 构建仍可加载项目配置 |
+| 查看项目文件 | SSHFS 和 Mac 搜索通道拒读[指定的凭据文件](docs/setup-mac.md#凭据文件)。例如 `.env` 和 `.npmrc` 受限，`.env.example` 正常。Mac 构建仍可加载项目配置 |
 
 **仍需信任运行的项目代码。** Mac 命令联网仍走本机出口，远端服务可以看到来源 IP。脚本可以读取构建所需的配置并输出或发送内容。个人规则、历史会话、源码和补丁里已有的敏感内容不会被清洗。[返回脱敏](docs/operations.md#bash-返回脱敏)只处理可识别的结果，另对部分失败命令的标准错误提前过滤。不会修改真实文件、Git 署名、管道或重定向。
 
@@ -144,15 +148,19 @@ VPS 挂载项目时显式启用 `contain_symlinks`。普通相对链接（如 `s
 | `scripts/cvm rollback VERSION --dry-run` | 预览回到 `status` 列出的共同历史版本 |
 | `scripts/cvm uninstall --dry-run` | 预览移除桥接脚本和匹配的设置 |
 
-**从 v1.3.0 升级到 v1.3.1**，沿用已有的 Mac 受限入口、Hook 注册和权限模式。按[升级步骤](docs/operations.md#升级部署)更新桥接并重跑深检。新增样例只用虚构数据，不需要让 Claude 查询真实 IP 或账号。
+### 升级到 v1.3.1
 
-**从更早版本升级**，每台 Mac 都要先备份并更新[受限入口](docs/operations.md#升级部署)。`cvm upgrade` 不会替换管理员安装的入口。旧入口不支持新版搜索请求。
+在旧版仓库用 `scripts/cvm status` 记录版本和回退点，备份个人配置。退出项目会话，正常卸载空闲挂载。先按[升级与回退](docs/operations.md#升级部署)核对当前部署，尤其是旧版 SSH 授权和 Hook。
 
-- 先退出会话，正常卸载旧挂载并关闭项目专用复用连接。为现有账号配置专用强制命令，撤销该项目以前的宽权限回连授权。
-- 共享 VPS 更新启动器后，按[第 5 节](docs/setup-vps.md#5-cli-设置与全局规则)核对一次旧版全局开关。保留原有确认模式。`upgrade` 不会修改 Claude 设置。
-- 在第一台预览 `scripts/cvm upgrade --dry-run`，共享 VPS 只升级一次。两台分别执行深检。未通过前保持项目入口停用。
+| 当前部署 | 迁移注意事项 |
+| --- | --- |
+| v1.2.0 或更早 | 确认 Tailscale 双向连通和 [SSHFS 链接保护](docs/setup-vps.md#检查-sshfs-链接保护)。每台 Mac 先配置[受限入口](docs/setup-mac.md#动态目录沙箱)，替换旧的项目专用宽权限授权并关闭旧复用连接。第二台 Mac 已有会话时，提前记下会话 ID |
+| v1.2.1 开发版 | 逐台备份并更新 Mac 受限入口。升级启动器后，按[旧版设置迁移](docs/setup-vps.md#5-cli-设置与全局规则)核对 VPS 的两项文件读写限制 |
+| v1.3.0 开发版 | 保留已有 Mac 受限入口、SSH 授权、Hook 注册和权限模式。预期只有 VPS 的 Bash 路由脚本内容变化 |
 
-升级后运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。遇到文件冲突时先核对[安装记录与备份](docs/operations.md#维护命令)。
+在第一台 Mac 用 v1.3.1 仓库运行 `scripts/cvm upgrade --dry-run`，核对后执行 `scripts/cvm upgrade`。共享 VPS 只升级一次。第二台 Mac 使用同一版本，预览 `scripts/cvm install mac --dry-run` 后执行 `scripts/cvm install mac`。安装器不会替换管理员安装的 Mac 受限入口，也不会改写 Claude 个人设置。
+
+逐台运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`，确认本次深检通过后再启动项目。脱敏检查用虚构样例，无需查询真实 IP 或账号。[验证记录](docs/validation.md#v131-发布前验证) · [安装记录与备份](docs/operations.md#维护命令)
 
 ## 实测效果
 
