@@ -231,7 +231,7 @@ done
 
 
 ENV_PROBE = """
-import json, locale, os, pwd, subprocess, sys, tempfile, time
+import json, locale, os, pwd, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 values = {k: os.environ.get(k) for k in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')}
 values['locale'] = locale.setlocale(locale.LC_ALL, '')
@@ -284,6 +284,24 @@ def private_defaults():
             return False
     return True
 values['private_defaults'] = private_defaults()
+def tool_access():
+    directory = work / 'tools'
+    probe = directory / 'cvm-probe-tool'
+    expected = [str(Path(sys.executable).parent), '/opt/homebrew/bin', '/usr/local/bin',
+                '/usr/bin', '/bin', str(directory)]
+    if (not values['workspace'] or os.get_exec_path() != expected or directory.is_symlink()
+            or shutil.which('cvm-probe-tool') != str(probe) or not probe.is_symlink()
+            or os.access(directory, os.W_OK) or os.access(probe, os.W_OK)):
+        return False
+    # Do not run arbitrary installed CLIs, enumerate private files or return paths.
+    for entry in directory.iterdir():
+        if not entry.is_symlink() or not entry.is_file() or not os.access(entry, os.X_OK) or os.access(entry, os.W_OK):
+            return False
+    result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c',
+                             'test "$(command -v cvm-probe-tool)" = "$1" && cvm-probe-tool',
+                             'doctor', str(probe)], capture_output=True, timeout=5)
+    return result.returncode == 0 and result.stdout == b'ok'
+values['tools'] = tool_access()
 print(json.dumps(values))
 """
 
@@ -306,7 +324,8 @@ def check_tool_environment(env, expected):
     check(not actual['readable'], 'Mac 沙箱可打开项目外目录，检查强制命令和访问限制。')
     check(actual.get('workspace') is True, '项目专用 HOME、缓存、临时目录或 Git 配置检查失败。')
     check(actual.get('private_defaults') is True, '无法确认 Mac 本机时区链接和语言偏好受到限制。')
-    return {'sandbox': True}
+    check(actual.get('tools') is True, 'Mac 开发工具目录、只读权限或按名称执行失败，请核对受限入口。')
+    return {'sandbox': True, 'tools': True}
 
 
 def check_result_hook(env, run_hook, zone):
@@ -350,6 +369,8 @@ def check_result_hook(env, run_hook, zone):
             ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
             ('echo start && python3 api.py', mixed, masked),
             ('mkdir -p demo && ls -la demo', row, safe_row),
+            ('command -v moli && moli --version', '/Users/demo/.local/state/claude-mac/projects/v2-'
+             + 'a' * 64 + '/tools/moli\nmoli 1.0', '[tools]/moli\nmoli 1.0'),
             ('ls -la && cat sample.py', row + fixture, safe_row + fixture),
             ('npm test', 'Error: request Authorization: Bearer synthetic', 'Error: request Authorization: [redacted]'),
             ('pwd && cat source.txt', env['MAC_PROJECT_DIR'] + '\n' + fixture, '[project]\n' + fixture),

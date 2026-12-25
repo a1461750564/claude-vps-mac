@@ -271,6 +271,8 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 从 v1.3.0 [升级到 v1.3.1](operations.md#升级部署)时，只需按现有流程更新桥接并重跑深检。返回脱敏复用同步 `PostToolUse`，不新增进程或网络往返，不修改 `bypassPermissions` 或其他权限设置。
 
+**v1.4.0 开发版**　按[升级步骤](operations.md#v140-本机开发工具)更新 Mac 受限入口和 VPS 路由脚本。工具由发起会话的 Mac 识别，VPS 无需配置 Mac 的 PATH 或安装同名工具。保留原有 Hook 注册、个人权限模式和启动提示。
+
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
 ```json

@@ -8,6 +8,7 @@ import pwd
 import re
 import selectors
 import shlex
+import shutil
 import struct
 import socket
 import subprocess
@@ -29,6 +30,73 @@ hook = load('scripts/vps/route-bash-hook.py', 'gate_hook')
 
 
 class Gate(unittest.TestCase):
+    def test_tool_discovery_only_follows_recognized_targets(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            folder = home / '.local/bin'
+            folder.mkdir(parents=True)
+
+            def executable(path, sample=b'\xcf\xfa\xed\xfe'):
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(sample)
+                path.chmod(0o755)
+                return path
+
+            binary = executable(folder / 'local-cli')
+            (folder / 'alias').symlink_to(binary)
+            (folder / 'cycle').symlink_to('cycle')
+            (folder / 'broken').symlink_to('missing')
+            (folder / 'external').symlink_to(executable(home / 'Documents/tool'))
+            (folder / 'secret').symlink_to(executable(home / '.ssh/private'))
+            (folder / 'claude-ssh').symlink_to(binary)
+            (folder / 'cvm-probe-tool').symlink_to(binary)
+            executable(folder / 'my-helper', b'#!/bin/bash\nprivate=sample')
+            executable(folder / 'writable').chmod(0o777)
+            os.link(home / 'Documents/tool', folder / 'hardlink')
+            for name in ('.bun/bin', '.cargo/bin', 'go/bin'):
+                user_tool = executable(home / name / 'custom')
+                self.assertEqual(gate.discover_tools(home)['custom'][0], user_tool)
+                user_tool.unlink()
+            for prefix in ('.nvm/versions/node/v20.1.0', '.local/share/fnm/node-versions/v22.2.1/installation'):
+                node = executable(home / prefix / 'bin/node')
+                npm = executable(home / prefix / 'lib/node_modules/npm/bin/npm-cli.js', b'#!/usr/bin/env node\n')
+                (npm.parent.parent / 'package.json').write_text('{}')
+                (node.parent / 'npm').symlink_to(npm)
+                with mock.patch.dict(os.environ, PATH=str(home / 'Documents') + ':' + str(node.parent)):
+                    tools = gate.discover_tools(home)
+                self.assertEqual(set(tools), {'local-cli', 'alias', 'node', 'npm'})
+                self.assertEqual(tools['npm'][1], {'package': [npm.parent.parent]})
+                self.assertEqual(tools['local-cli'][1], {'metadata': [binary]})
+                self.assertEqual(tools['alias'][0], binary)
+            folder.chmod(0o777)
+            with mock.patch.dict(os.environ, PATH=str(folder)):
+                self.assertEqual(gate.discover_tools(home), {})
+
+    def test_tool_directory_never_overwrites_other_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp).resolve()
+            (work / 'tools').symlink_to(work)
+            with self.assertRaises(ValueError):
+                gate.prepare_tools(work, {})
+            (work / 'tools').unlink()
+            (work / 'tools').mkdir()
+            existing = work / 'tools/other'
+            existing.write_text('keep')
+            with self.assertRaises(ValueError):
+                gate.prepare_tools(work, {})
+            self.assertEqual(existing.read_text(), 'keep')
+
+    def test_user_tool_installations_cannot_be_the_writable_project(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp).resolve()
+            with mock.patch.object(gate, 'HOME', home):
+                for name in (*gate.USER_BINS, *gate.PY_TOOLS, *gate.NODE_VERSIONS,
+                             '.local/share/uv/python', '.local/lib/node_modules'):
+                    tool = home / name / 'example'
+                    tool.mkdir(parents=True, exist_ok=True)
+                    with self.assertRaises(ValueError):
+                        gate.approved_root(tool, home / 'state/grants')
+
     def test_private_filenames_agree_across_standalone_scripts(self):
         protected = set(mac_rg.PRIVATE_GLOB[2:-1].split(','))
         profile = re.search(r'#"([^"]+)"', gate.FILES)[1]
@@ -197,10 +265,15 @@ class MacProfile(unittest.TestCase):
         self.addCleanup(env.stop)
         self.work = gate.workspace(gate.identity(self.root), self.state)
         self.env = gate.environment(self.root, self.work)
+        # Normal fixtures should never discover the developer's own tools.
+        home = mock.patch.object(gate, 'HOME', self.login)
+        home.start()
+        self.addCleanup(home.stop)
 
     def helper(self, code, *args):
-        program = ('import runpy,sys\nfrom pathlib import Path\n'
-                   'gate = runpy.run_path(sys.argv[1])\nstate = Path(sys.argv[2])\n' + code)
+        program = ('import os,runpy,sys\nfrom pathlib import Path\n'
+                   'gate = runpy.run_path(sys.argv[1])\nstate = Path(sys.argv[2])\n'
+                   'gate["grant"].__globals__["HOME"] = Path.home()\n' + code)
         proc = subprocess.Popen([sys.executable, '-I', '-B', '-c', program, gate.__file__, self.state, *args],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         def cleanup():
@@ -449,6 +522,13 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
                     self.fail('overlap')
                 self.assertEqual(gate.authorized(token, self.state), a)
 
+    def test_live_pre_upgrade_lease_requires_reopening_the_project(self):
+        legacy = {'root': gate.identity(self.root), 'token': 'a' * 64, 'workspace': self.work.name}
+        with mock.patch.object(gate, 'live_records', return_value=[legacy]), \
+                self.assertRaisesRegex(ValueError, '旧版会话'), gate.grant(self.root, self.state):
+            self.fail('incompatible lease reused')
+        self.assertFalse((self.work / 'tools').exists())
+
     def test_network_without_host_ipc(self):
         # Use real sockets in an allowed directory. No access to actual Docker,
         # ssh-agent, GUI applications or outside hosts.
@@ -591,6 +671,114 @@ npx --offline --no-install cvm-example
 """)
             self.assertIn(b'local-package', output.splitlines())
 
+    def test_real_binary_alias_private_neighbors_and_isolated_path(self):
+        folder = self.login / '.local/bin'
+        folder.mkdir(parents=True)
+        tool = folder / 'local-tool'
+        shutil.copyfile('/usr/bin/true', tool)
+        tool.chmod(0o755)
+        (folder / 'alias-tool').symlink_to(tool.name)
+        personal = folder / 'personal'
+        personal.write_text('#!/bin/sh\nexit 99\n')
+        personal.chmod(0o755)
+        with mock.patch.dict(os.environ, PATH=str(self.login) + ':' + os.environ['PATH'],
+                             PERSONAL_SAMPLE='ignored'), gate.grant(self.root, self.state) as token:
+            self.assertEqual(self.routed(token, """
+tool=$(command -v local-tool)
+test "$tool" = "${HOME%%/*}/tools/local-tool"
+test -z "${PERSONAL_SAMPLE+x}"
+python3 -c 'import sys; assert not sys.flags.no_site and "site" in sys.modules'
+local-tool
+alias-tool
+for p in "$tool" %s; do
+    test -e "$p"
+    test -x "$p"
+    ls -l "$p" >/dev/null
+    if cat "$p" >/dev/null || echo change > "$p"; then exit 6; fi
+done
+if cat %s || command -v personal || touch %s; then exit 7; fi
+echo ok
+""" % tuple(shlex.quote(str(p)) for p in (tool, personal, folder / 'created'))), b'ok\n')
+        self.assertEqual(tool.read_bytes(), Path('/usr/bin/true').read_bytes())
+        self.assertFalse((folder / 'created').exists())
+
+    def test_real_global_node_tool_without_reading_neighbors(self):
+        package = self.login / '.local/lib/node_modules/@example/cvm-sample'
+        package.mkdir(parents=True)
+        (package / 'package.json').write_text('{"name":"@example/cvm-sample"}')
+        (package / 'helper.js').write_text('module.exports = "local-node"')
+        (package / '.npmrc').write_text('synthetic')
+        (package / '.env').write_text('synthetic')
+        program = package / 'run.js'
+        program.write_text('#!/usr/bin/env node\nconsole.log(require("./helper"))\n')
+        program.chmod(0o755)
+        folder = self.login / '.local/bin'
+        folder.mkdir()
+        (folder / 'sample-node').symlink_to(program)
+        private = package.parent / 'unrelated'
+        private.write_text('private')
+        (folder / 'hidden').symlink_to(private)
+        (package / 'other').symlink_to(private)
+        (folder / 'git').symlink_to(program)
+        with gate.grant(self.root, self.state) as token:
+            with mock.patch.object(gate, 'discover_tools', side_effect=AssertionError('rescanned')):
+                with gate.grant(self.root, self.state) as same:
+                    self.assertEqual(same, token)
+            self.assertEqual(self.routed(token, '''
+bin="${HOME%%/*}/tools"
+test "$(command -v sample-node)" = "$bin/sample-node"
+test -e "$bin/sample-node" && test -x "$bin/sample-node"
+test -x "$bin/git" && test "$(command -v git)" != "$bin/git"
+ls -ld "$bin/sample-node" >/dev/null
+if command -v hidden || ls %s || cat %s || echo bad > "$bin/sample-node" || touch "$bin/new"; then exit 5; fi
+for f in .npmrc .env other; do if cat %s/"$f"; then exit 6; fi; done
+sample-node
+''' % tuple(shlex.quote(str(p)) for p in (folder, private, package))), b'local-node\n')
+            self.assertFalse((self.work / 'tools/new').exists())
+            self.assertEqual(program.read_text(), '#!/usr/bin/env node\nconsole.log(require("./helper"))\n')
+            _, tools = gate.authorized(token, self.state, with_tools=True)
+            for path in (program, self.work / 'tools/sample-node'):
+                search = gate.sandbox(self.root, self.work, ['/bin/cat', str(path)], search=True, tools=tools)
+                denied = subprocess.run(search, cwd=self.root, env=self.env, capture_output=True, timeout=5)
+                self.assertNotEqual(denied.returncode, 0)
+                self.assertIn(b'Operation not permitted', denied.stderr)
+            server = self.channel(token, self.root)
+            self.sftp(server, struct.pack('>BI', 1, 3))
+            self.assertEqual(self.stat_packet(server, self.work / 'tools/sample-node'), 101)
+            server.communicate(timeout=5)
+            (folder / 'sample-node').unlink()
+            (folder / 'sample-node').symlink_to(private)
+            self.assertEqual(self.routed(token, 'sample-node'), b'local-node\n')
+            # Replacing a previously approved package must never grant access to a different tree.
+            package.rename(package.with_name('old'))
+            package.symlink_to(self.login, target_is_directory=True)
+            self.routed(token, 'if cat %s; then exit 8; fi' % shlex.quote(str(package / '.gitconfig')))
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, 'if command -v sample-node; then exit 1; fi')
+
+    @unittest.skipUnless(shutil.which('pipx') and shutil.which('uv'), 'requires local pipx and uv')
+    def test_real_offline_python_tools(self):
+        # Build local wheels with console entry points. No package index, login or shared cache.
+        env = dict(PATH=gate.BASE_PATH, HOME=str(self.login), UV_OFFLINE='1', UV_NO_CONFIG='1',
+                   UV_PYTHON_DOWNLOADS='never', UV_CACHE_DIR=str(self.login / 'cache'),
+                   PIPX_HOME=str(self.login / 'Library/Application Support/pipx'),
+                   PIPX_BIN_DIR=str(self.login / '.local/bin'), PIP_NO_INDEX='1')
+        for manager in ('pipx', 'uv'):
+            name = 'demo' + manager
+            wheel = self.outer / (name + '-1.0-py3-none-any.whl')
+            with zipfile.ZipFile(wheel, 'w') as archive:
+                prefix = name + '-1.0.dist-info/'
+                archive.writestr(name + '.py', 'def run(): print("sample-' + manager + '")\n')
+                archive.writestr(prefix + 'METADATA', 'Metadata-Version: 2.1\nName: ' + name + '\nVersion: 1.0\n')
+                archive.writestr(prefix + 'WHEEL', 'Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n')
+                archive.writestr(prefix + 'entry_points.txt', '[console_scripts]\n%s = %s:run\n' % (name, name))
+                archive.writestr(prefix + 'RECORD', ''.join(p + ',,\n' for p in archive.namelist()) + prefix + 'RECORD,,\n')
+            install = ['install', '--backend', 'uv'] if manager == 'pipx' else ['tool', 'install']
+            subprocess.run([shutil.which(manager), *install, '--python', shutil.which('python3', path=gate.BASE_PATH),
+                            str(wheel)], cwd=self.outer, env=env, capture_output=True, check=True, timeout=25)
+        with gate.grant(self.root, self.state) as token:
+            self.assertEqual(self.routed(token, 'demopipx\ndemouv'), b'sample-pipx\nsample-uv\n')
+
     def test_homebrew_libraries_read_only_without_writing_host_files(self):
         libraries = [p for p in ('/opt/homebrew/lib', '/usr/local/lib') if Path(p).is_dir()]
         if not libraries:
@@ -715,6 +903,8 @@ python3 -I -c 'import tempfile, os; assert tempfile.gettempdir() == os.environ["
                 (work_b / name / 'readme').write_text('other')
             for current, root, foreign in ((token, self.root, work_b), (other, peer, self.work)):
                 forbidden = [foreign / 'gitconfig', self.config] + [foreign / d / 'readme' for d in ('home', 'tmp', 'cache')]
+                (foreign / 'tools' / 'test').write_text('other')
+                forbidden.append(foreign / 'tools' / 'test')
                 script = """
 import pathlib
 for target in %r:
@@ -726,6 +916,7 @@ print('ok')
                 proc = self.channel(current, root, script)
                 out, err = proc.communicate(timeout=5)
                 self.assertEqual(out, b'ok\n', err)
+                (foreign / 'tools' / 'test').unlink()
             sftp = self.channel(token, self.root)
             self.assertEqual(self.sftp(sftp, struct.pack('>BI', 1, 3))[0], 2)
             for path in (self.work / 'project', self.work / 'gitconfig', self.work / 'home/readme', work_b / 'tmp/readme'):
@@ -824,23 +1015,45 @@ printf keep > "$TMPDIR/marker"
             self.assertTrue(any(line.startswith(tool + ': /') for line in lines))
 
     def test_actual_deep_probe_in_nested_fixture(self):
-        gate.prepare_workspace(self.work, gate.git_identity(self.root))
-        project = self.root / 'parent' / 'fixture'
+        project = self.root / 'parent' / ('cvm-check-' + 'a' * 32)
         project.mkdir(parents=True)
         (project / 'source.txt').write_text('test')
         (project / 'outside').symlink_to(self.outer)
         command = checks.EXPORT_PROBE + shlex.join(['python3', '-I', '-c', checks.ENV_PROBE]) + ' "$clean"'
-        args = ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
-        request = shlex.join(['cvm-tool-v2', self.account.pw_name, self.account.pw_dir, str(project),
-                              bridge.VERIFY + bridge.GUARD, str(project), command, *args])
-        result = subprocess.run(gate.plan(shlex.split(request), self.account, project, self.work), cwd=project, capture_output=True,
-                                env=self.env, input=b'', timeout=15)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        actual = json.loads(result.stdout)
+        self.root = project
+        with gate.grant(project, self.state, temporary=True) as token:
+            actual = json.loads(self.routed(token, command))
+            self.assertTrue(actual['tools'])
+            self.assertNotIn(str(self.login), json.dumps(actual))
+            self.assertFalse(json.loads(self.routed(token, 'export PATH="/bin:$PATH"\n' + command))['tools'])
+            work = gate.workspace(gate.identity(project), self.state)
+            (work / 'tools/cvm-probe-tool').unlink()
+            self.assertFalse(json.loads(self.routed(token, command))['tools'])
+        self.assertFalse(work.exists())
         self.assertTrue(actual['clean'])
         self.assertTrue(actual['workspace'])
         self.assertFalse(actual['readable'])
         self.assertTrue(actual['private_defaults'])
+
+    @unittest.skipUnless(os.environ.get('CVM_TEST_MOLI') == '1', 'requires opt-in for local Moli')
+    def test_installed_moli_on_offline_page(self):
+        with mock.patch.object(gate, 'HOME', Path(self.account.pw_dir)), \
+                gate.grant(self.root, self.state) as token:
+            output = self.routed(token, """
+tool=$(command -v moli)
+test "$tool" = "${HOME%/*}/tools/moli"
+target=$(readlink "$tool")
+for entry in "$tool" "$target"; do
+    test -e "$entry"
+    test -x "$entry"
+    test ! -w "$entry"
+    ls -l "$entry" >/dev/null
+done
+test ! -w "${HOME%/*}/tools"
+moli --version
+moli fetch 'data:text/html,<title>before</title><button onclick="document.title=123">X</button>' --eval 'document.querySelector("button").click();document.title'
+""")
+            self.assertRegex(output, rb'^moli [0-9][^\n]*\n123\n$')
 
     def test_host_time_zone_is_private_but_selected_zone_and_locale_work(self):
         with gate.grant(self.root, self.state) as token:

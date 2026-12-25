@@ -17,7 +17,9 @@
 
 **项目提示**　启动器默认只追加一句「当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。」路由无需写入 `CLAUDE.md`。旧版个人规则和历史会话可能保留环境说明，升级会原样保留。双机用户升级前请看[工作目录变化](operations.md#升级部署)。
 
-**项目环境**　Mac 项目命令使用固定工具路径和[项目专用的 HOME、缓存、临时目录](setup-mac.md#动态目录沙箱)，只继承 Mac 全局 Git 姓名和邮箱，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，在沙箱内核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。常见 Git 提交时间按 VPS 用户设置中的 `env.TZ` 换算，不用改 Git 配置或 Mac 系统时区。若两项 Hook 已按当前模板注册，无需重复注册。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
+**项目环境**　Mac 项目命令优先查找系统和 Homebrew 工具，使用[项目专用的 HOME、缓存、临时目录](setup-mac.md#动态目录沙箱)，只继承 Mac 全局 Git 姓名和邮箱，另按 [VPS 用户设置](setup-vps.md#固定-claude-会话环境)指定时区和语言。先确认 [Mac 支持对应设置](setup-mac.md#1-私网与远程登录)，在沙箱内核对 Git、rg、构建与测试依赖。项目启动器自动关闭 [Git 快照及内置提交和 PR 提示](operations.md#自动注入的上下文)，不用修改 Git 姓名、邮箱或全局环境。向导还会注册 [Bash 返回脱敏](operations.md#bash-返回脱敏)。常见 Git 提交时间按 VPS 用户设置中的 `env.TZ` 换算，不用改 Git 配置或 Mac 系统时区。若两项 Hook 已按当前模板注册，无需重复注册。旧部署升级时保留已匹配的四项设置，部署两端同一版本后按[隐私隔离检查](operations.md#隐私隔离检查)和[运行环境验收](operations.md#运行环境验收)复验。
+
+**v1.4.0 开发版**　每台 Mac 自动识别[本机开发工具](setup-mac.md#本机开发工具)。不用把工具或个人 PATH 复制到 VPS。已有部署需要[单独更新每台 Mac 的受限入口](operations.md#v140-本机开发工具)。下方稳定版安装命令仍对应 v1.3.1。
 
 **续接会话**　v1.1.1 恢复 Claude Code 默认的[系统提示快照](operations.md#续接旧会话)。它与 Git 快照相互独立，无需修改用户设置。
 

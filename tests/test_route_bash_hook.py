@@ -158,7 +158,10 @@ class Decide(unittest.TestCase):
 
     def test_vps_program_mixed_with_mac_work_is_refused(self):
         env = dict(ENV, HOME='/home/claude')
+        self.assertRouted('moli --version')
+        self.assertRouted('command -v moli && moli --version')
         for command in ('pnpm test && sh ~/.claude/skills/c/s.sh', 'mac-project exec /x true; npm run build',
+                        'moli --version && ~/.claude/skills/test.sh', 'pipx list; mac-project check',
                         'mac-project check; ./scripts/build.sh',
                         'mac-project check; ' + ENV['MAC_PROJECT_MOUNT'] + '/scripts/build.sh',
                         'mac-project check; python3 scripts/report.py', 'node build.mjs | sh ~/.claude/skills/c/s.sh'):
@@ -222,6 +225,22 @@ class BashResult(unittest.TestCase):
         shown = specific['updatedToolOutput']
         self.assertEqual(shown, dict(event['tool_response'], stdout=shown['stdout'], stderr=shown['stderr']))
         return shown['stdout'], shown['stderr']
+
+    def test_discovery_hides_user_and_project_identifier_without_rewriting_source(self):
+        directory = '/Users/demo/.local/state/claude-mac/projects/v2-' + 'b' * 64 + '/tools'
+        for cmd in ('command -v moli', 'command -V moli', 'type -p moli', 'which moli',
+                    'command -v moli && moli --version', 'command -v moli || echo missing', 'readlink "$(which moli)"'):
+            stdout = 'moli is ' + directory + '/moli\nmoli 1.1.35\n'
+            self.assertEqual(self.displayed(cmd, stdout)[0], stdout.replace(directory, '[tools]'))
+        self.assertEqual(self.displayed('command -v other', '/Users/demo/.local/bin/other')[0],
+                         '~/.local/bin/other')
+        listing = 'lrwxr-xr-x  1 demo  staff  14 Jan 12 12:00 ' + directory + '/moli -> /Users/demo/.local/bin/moli'
+        self.assertEqual(self.displayed('ls -l "$(command -v moli)"', listing)[0],
+                         'lrwxr-xr-x  1 [owner]  [group]  14 Jan 12 12:00 [tools]/moli -> ~/.local/bin/moli')
+        mixed = directory + '/moli\nconst path = "' + directory + '";\n'
+        self.assertEqual(self.displayed('command -v moli && cat demo.py', mixed)[0],
+                         mixed.replace(directory, '[tools]', 1))
+        self.assertIsNone(hook.result_output(self.event('cat demo.py', directory), self.env))
 
     def test_live_grant_is_never_echoed_in_bash_results(self):
         token = 'b' * 64
@@ -702,7 +721,8 @@ class HookProcess(unittest.TestCase):
             self.assertEqual(shlex.split(output['updatedInput']['command'])[1], 'ls')
 
     def test_return_filter_does_not_change_permissions_or_shell_input(self):
-        for cmd in ('mkdir -p demo && ls -la demo', 'echo start && python3 api.py | tee saved.log'):
+        for cmd in ('mkdir -p demo && ls -la demo', 'echo start && python3 api.py | tee saved.log',
+                    'command -v moli && moli --version'):
             for mode, decision in [('default', 'ask'), ('bypassPermissions', 'allow')]:
                 event = dict(tool_name='Bash', permission_mode=mode, tool_input=dict(command=cmd))
                 out = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']

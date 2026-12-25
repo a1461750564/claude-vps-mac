@@ -20,6 +20,15 @@ import tempfile
 ENTRY = Path('/Library/ClaudeMac/project_gate.py')
 HOME = Path(pwd.getpwuid(os.getuid()).pw_dir)
 STATE = HOME / '.local/state/claude-mac/grants'
+PY_TOOLS = ('Library/Application Support/pipx/venvs', '.local/pipx/venvs',
+            '.local/share/pipx/venvs', '.local/share/uv/tools')
+NODE_VERSIONS = ('.nvm/versions/node', '.local/share/fnm/node-versions',
+                 'Library/Application Support/fnm/node-versions')
+NATIVE_BINS = ('.bun/bin', '.cargo/bin', 'go/bin')
+USER_BINS = ('.local/bin', '.npm-global/bin', *NATIVE_BINS)
+LAUNCHERS = {'claude', 'claude-ssh', 'claude-mosh', 'claude-local', 'cvm-probe-tool'}
+TOOL_NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._+-]*')
+BASE_PATH = str(Path(sys.executable).parent) + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin'
 
 
 def approved_root(value, state=STATE):
@@ -28,10 +37,12 @@ def approved_root(value, state=STATE):
             or len(root.parts) < 4 or os.path.ismount(root) or '\n' in str(root)):
         raise ValueError('请在具体项目目录启动，不能授权整个用户目录或磁盘。')
     for protected in (state.resolve(), (state.parent / 'projects').resolve(),
-                      HOME / '.ssh', HOME / '.local/bin', HOME / '.config/claude-mac',
-                      ENTRY.parent):
+                      HOME / '.ssh', HOME / '.config/claude-mac',
+                      ENTRY.parent, *(HOME / name for name in (
+                          *USER_BINS, *PY_TOOLS, *NODE_VERSIONS, '.local/share/uv/python',
+                          '.npm-global', '.local/lib/node_modules'))):
         if protected.is_relative_to(root) or root.is_relative_to(protected):
-            raise ValueError('项目不能包含 SSH、启动器或授权文件。')
+            raise ValueError('项目不能与 SSH、启动器、受保护的工具或授权目录重叠。')
     return root
 
 
@@ -158,6 +169,161 @@ def prepare_workspace(path, signature):
         write_private(path / 'gitconfig', signature)
 
 
+def trusted(path, *, directory=False, executable=True):
+    """Only grant real paths. Never chase a package directory into another tree."""
+    try:
+        info = path.lstat()
+        return (info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022
+                and (stat.S_ISDIR(info.st_mode) if directory else
+                     stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+                     and (not executable or os.access(path, os.X_OK)))
+                and path.resolve(strict=True) == path)
+    except (OSError, RuntimeError):
+        return False
+
+
+def tool_bins(home):
+    # A terminal can have several Node versions installed. Only use the selected
+    # version, never import the terminal's PATH or run shell startup files.
+    for name in USER_BINS:
+        yield home / name
+    for raw in os.get_exec_path():
+        if (not raw.startswith('/') or not raw.rstrip('/').endswith('/bin')
+                or not ('fnm' in raw or '.nvm/' in raw)):
+            continue
+        try:
+            folder = Path(raw).resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+        for prefix in NODE_VERSIONS:
+            base = home / prefix
+            if folder.is_relative_to(base):
+                parts = folder.relative_to(base).parts
+                if (parts[1:] in (('bin',), ('installation', 'bin'))
+                        and re.fullmatch(r'v?\d+\.\d+\.\d+', parts[0])):
+                    yield folder
+                    return
+
+
+def tool_access(folder, target, home):
+    """Return exact metadata, script and package reads, or None for unknown layouts."""
+    if not target.is_relative_to(home) or not trusted(target):
+        return None
+    if target.parent == folder:
+        # Inspect the magic only. Personal shell helpers can embed credentials.
+        with os.fdopen(os.open(target, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb', buffering=0) as handle:
+            magic = handle.read(4)
+        if magic in (b'\xcf\xfa\xed\xfe', b'\xca\xfe\xba\xbe', b'\xca\xfe\xba\xbf'):
+            return {'metadata': [target]}
+        return None
+    for prefix in PY_TOOLS:
+        base = home / prefix
+        if not target.is_relative_to(base):
+            continue
+        parts = target.relative_to(base).parts
+        if (len(parts) != 3 or parts[1] != 'bin' or not TOOL_NAME.fullmatch(parts[0])
+                or not TOOL_NAME.fullmatch(target.name) or target.name.startswith('id_')):
+            return None
+        venv = target.parent.parent
+        if not all(trusted(p, directory=True) for p in (base, venv, target.parent, venv / 'lib')):
+            return None
+        if not trusted(venv / 'pyvenv.cfg', executable=False):
+            return None
+        runtime = (venv / 'bin/python').resolve(strict=True)
+        libraries = [venv / 'lib']
+        if runtime.is_relative_to(home):
+            versions = home / '.local/share/uv/python'
+            if not runtime.is_relative_to(versions):
+                return None
+            parts = runtime.relative_to(versions).parts
+            if (len(parts) != 3 or parts[1] != 'bin' or not parts[0].startswith(('cpython-', 'pypy-'))
+                    or not trusted(runtime.parent.parent, directory=True) or not trusted(runtime)):
+                return None
+            libraries.append(runtime.parent.parent)
+        elif not str(runtime).startswith(('/usr/bin/', '/usr/local/', '/opt/homebrew/',
+                                           '/Library/Developer/CommandLineTools/', '/Applications/Xcode.app/')):
+            return None
+        return {'script': [target, venv / 'pyvenv.cfg'], 'package': libraries,
+                'metadata': [venv, venv / 'bin', venv / 'bin/python', venv / 'bin/python3']}
+    modules = folder.parent / 'lib/node_modules'
+    if modules in target.parents and str(folder.relative_to(home)) not in NATIVE_BINS:
+        parts = target.relative_to(modules).parts
+        depth = 2 if parts[0].startswith('@') else 1
+        if len(parts) > depth and all(TOOL_NAME.fullmatch(p.lstrip('@')) for p in parts[:depth]):
+            package = modules.joinpath(*parts[:depth])
+            if (all(trusted(p, directory=True) for p in (modules, package.parent, package))
+                    and trusted(package / 'package.json', executable=False) and not os.path.lexists(package / '.git')):
+                return {'package': [package]}
+    return None
+
+
+def discover_tools(home):
+    """Run once per live project, in the local launcher only. No tool is executed."""
+    tools = {}
+    for folder in tool_bins(home):
+        if not trusted(folder, directory=True):
+            continue
+        try:
+            entries = sorted(folder.iterdir())
+        except OSError:
+            continue
+        for path in entries:
+            if not TOOL_NAME.fullmatch(path.name) or path.name in tools or path.name in LAUNCHERS:
+                continue
+            try:
+                if path.is_symlink():
+                    first = Path(os.path.normpath(folder / os.readlink(path)))
+                    if not (first.parent == folder or folder.parent / 'lib/node_modules' in first.parents
+                            or any(home / prefix in first.parents for prefix in PY_TOOLS)):
+                        continue
+                target = path.resolve(strict=True)
+                if target.name in LAUNCHERS:
+                    continue
+                access = tool_access(folder, target, home)
+            except (OSError, RuntimeError):
+                continue  # Broken links and incomplete installs do not break other tools.
+            if access:
+                tools[path.name] = (target, access)
+    return tools
+
+
+def prepare_tools(work, tools, *, sample=False):
+    # This directory and the lease are outside all sandbox-writable paths.
+    directory = work / 'tools'
+    private_directory(directory)
+    if sample:
+        # Exercise real package/link discovery without installing or running
+        # any third-party command. Only a disposable check project gets this.
+        package = work / '.local/lib/node_modules/cvm-probe-tool'
+        package.mkdir(parents=True, mode=0o700)
+        package.parent.chmod(0o700)
+        (package / 'package.json').write_text('{}')
+        (package / 'package.json').chmod(0o600)
+        path = package / 'run'
+        path.write_text('#!/bin/sh\nprintf "ok"\n')
+        path.chmod(0o700)
+        folder = work / '.local/bin'
+        folder.mkdir(mode=0o700)
+        (folder / 'probe').symlink_to(path)
+        probe = discover_tools(work).get('probe')
+        if probe is None:
+            raise ValueError('未识别临时检查工具。')
+        tools['cvm-probe-tool'] = probe
+    previous = list(directory.iterdir())
+    if any(not link.is_symlink() for link in previous):
+        raise ValueError('项目工具目录含非链接文件，未覆盖。')
+    for link in previous:
+        if link.name not in tools or os.readlink(link) != str(tools[link.name][0]):
+            link.unlink()
+    reads = {'metadata': set(), 'script': set(), 'package': set()}
+    for name, (target, access) in tools.items():
+        if not (directory / name).is_symlink():
+            (directory / name).symlink_to(target)
+        for kind, paths in access.items():
+            reads[kind].update(map(str, paths))
+    return {k: sorted(v) for k, v in reads.items()}
+
+
 @contextmanager
 def registry(state, *, create=False):
     if create:
@@ -268,9 +434,13 @@ def grant(project, state=STATE, *, temporary=False):
     signature = None if temporary else git_identity(root)
     with registry(state, create=True):
         token = secrets.token_hex(32)
+        tools = None
         for entry in live_records(state):
             if entry['root'] == key:
+                if 'tools' not in entry:
+                    raise ValueError('当前项目仍有旧版会话，请先退出该项目的所有窗口再重开。')
                 token = entry['token']
+                tools = entry['tools']
             elif Path(entry['root'][0]) in root.parents or root in Path(entry['root'][0]).parents:
                 raise ValueError('已有父目录或子目录会话，授权范围不能重叠。')
         if identity(root) != key:
@@ -279,13 +449,16 @@ def grant(project, state=STATE, *, temporary=False):
         # an existing workspace. Only dispose of a workspace this probe created.
         disposable = temporary and not os.path.lexists(work)
         prepare_workspace(work, '[user]\n' if disposable else signature)
+        if tools is None:
+            sample = disposable and re.fullmatch('cvm-check-[0-9a-f]{32}', root.name)
+            tools = prepare_tools(work, discover_tools(HOME), sample=sample)
         if not temporary:
             write_private(work / 'project', str(root))
         path = state / (secrets.token_hex(16) + '.lease')
         handle = os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb')
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            handle.write(json.dumps(dict(root=key, token=token, workspace=work.name)).encode())
+            handle.write(json.dumps(dict(root=key, token=token, workspace=work.name, tools=tools)).encode())
             handle.flush()
         except BaseException:
             handle.close()
@@ -302,14 +475,14 @@ def grant(project, state=STATE, *, temporary=False):
                 shutil.rmtree(work)
 
 
-def authorized(token, state=STATE):
+def authorized(token, state=STATE, *, with_tools=False):
     if re.fullmatch('[0-9a-f]{64}', token):
         with registry(state):
             for entry in live_records(state):
                 if secrets.compare_digest(entry['token'], token):
                     root = Path(entry['root'][0])
                     if entry['root'] == identity(root) and root.resolve(strict=True) == root:
-                        return root
+                        return (root, entry['tools']) if with_tools else root
     raise ValueError('当前目录没有有效的启动器授权。')
 
 
@@ -376,12 +549,10 @@ SFTP = r"""
     "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership"))
 (allow file-read* file-map-executable (literal "/usr/libexec/sftp-server"))
 """
-FILES = r"""
-; Keep credentials out of the file projection. Programs in TOOLS can still
-; consume their own project configuration. Public templates remain available.
-(deny file-read-data file-write*
-    (regex #"/([.]env([.]local|[.](development|production|test|staging)([.]local)?)?|[.]npmrc|[.]pypirc|id_rsa|id_ed25519|id_ecdsa|id_dsa)$"))
-"""
+# Keep credentials out of file projections and installed tool packages.
+# Programs in TOOLS can still consume their own project configuration.
+PROTECTED = r'(regex #"/([.]env([.]local|[.](development|production|test|staging)([.]local)?)?|[.]npmrc|[.]pypirc|id_rsa|id_ed25519|id_ecdsa|id_dsa)$")'
+FILES = f'(deny file-read-data file-write* {PROTECTED})\n'
 
 # system.sb grants metadata access to the localtime link. Keep the shared
 # zoneinfo database readable for TZ and deny the host's choice in both profiles.
@@ -390,13 +561,32 @@ PRIVATE = r"""
 """
 
 
-def sandbox(root, work, command, *, sftp=False, search=False):
+def sandbox(root, work, command, *, sftp=False, search=False, tools=None):
     argv = ['/usr/bin/sandbox-exec', '-D', 'PROJECT=' + str(root)]
     if not sftp:
         for key, path in (('WORK', work), ('HOME', work / 'home'), ('CACHE', work / 'cache'),
                           ('TEMP', work / 'tmp'), ('GITCONFIG', work / 'gitconfig')):
             argv.extend(['-D', key + '=' + str(path)])
     policy = PROFILE + (SFTP if sftp else TOOLS) + PRIVATE
+    if tools is not None and not (search or sftp):
+        argv.extend(['-D', 'TOOLS=' + str(work / 'tools')])
+        policy += '(allow file-read* (subpath (param "TOOLS")))\n'
+        for group, rights, match in (('metadata', 'file-read-metadata', 'literal'),
+                                     ('script', 'file-read*', 'literal'),
+                                     ('package', 'file-read* file-map-executable', 'subpath')):
+            if not tools[group]:
+                continue
+            rules = []
+            for i, path in enumerate(tools[group]):
+                key = group + str(i)
+                argv.extend(['-D', key + '=' + path])
+                if group == 'package':
+                    policy += f'(allow file-read-metadata (path-ancestors (param "{key}")))\n'
+                rules.append(f'({match} (param "{key}"))')
+            paths = ' '.join(rules)
+            if group == 'package':
+                paths = f'(require-all (require-any {paths}) (require-not {PROTECTED}))'
+            policy += f'(allow {rights} {paths})\n'
     if sftp or search:
         policy += FILES
     if search:
@@ -404,7 +594,7 @@ def sandbox(root, work, command, *, sftp=False, search=False):
     return [*argv, '-p', policy, *command]
 
 
-def plan(args, account, root, work):
+def plan(args, account, root, work, *, tools=None):
     if len(args) < 4 or args[1:3] != [account.pw_name, account.pw_dir]:
         raise ValueError('需要项目专用命令及匹配的账号。')
     action, project = args[0], args[3]
@@ -418,12 +608,15 @@ def plan(args, account, root, work):
     if (action not in ('cvm-tool-v2', 'cvm-search-v3') or len(args) < 6 or (not project and len(args) != 6)
             or project and args[5] != project):
         raise ValueError('不支持的回连请求。')
-    return sandbox(root, work, [sys.executable, '-I', '-B', '-c', args[4], *args[1:3], *args[5:]],
-                   search=action == 'cvm-search-v3')
+    # Only the bridge uses the standard library exclusively. Do not change
+    # Python startup flags or site-packages for the user's child processes.
+    return sandbox(root, work, [sys.executable, '-I', '-S', '-B', '-c', args[4], *args[1:3], *args[5:]],
+                   search=action == 'cvm-search-v3', tools=tools)
 
 
-def environment(root, work):
-    return dict(HOME=str(work / 'home'), PATH=str(Path(sys.executable).parent) + ':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin',
+def environment(root, work, *, tools=False):
+    path = BASE_PATH + (':' + str(work / 'tools') if tools else '')
+    return dict(HOME=str(work / 'home'), PATH=path,
                 TMPDIR=str(work / 'tmp'), XDG_CACHE_HOME=str(work / 'cache'),
                 npm_config_cache=str(work / 'cache/npm'), PIP_CACHE_DIR=str(work / 'cache/pip'),
                 GIT_CONFIG_GLOBAL=str(work / 'gitconfig'),
@@ -447,12 +640,13 @@ def serve(original, state=STATE):
     if not args or ':' not in args[0]:
         raise ValueError('需要动态目录授权。')
     args[0], token = args[0].split(':', 1)
-    root = authorized(token, state)
+    root, tools = authorized(token, state, with_tools=True)
     work = workspace(identity(root), state)
     if args[0] in ('cvm-tool-v2', 'cvm-search-v3'):
         check_workspace(work)
-    argv = plan(args, pwd.getpwuid(os.getuid()), root, work)
-    child = subprocess.Popen(argv, cwd=root, env=environment(root, work), start_new_session=True)
+    argv = plan(args, pwd.getpwuid(os.getuid()), root, work, tools=tools)
+    env = environment(root, work, tools=args[0] == 'cvm-tool-v2')
+    child = subprocess.Popen(argv, cwd=root, env=env, start_new_session=True)
     try:
         while True:
             try:

@@ -38,6 +38,7 @@ TOOLCHAIN = {
     'npm', 'npx', 'pnpm', 'yarn', 'bun', 'deno', 'corepack', 'make', 'cmake', 'cargo', 'go', 'swift',
     'xcodebuild', 'xcrun', 'pod', 'pip', 'pip3', 'uv', 'poetry', 'pytest', 'tox', 'tsc', 'vite', 'vitest',
     'jest', 'playwright', 'electron-forge', 'envkit', 'brew', 'open', 'osascript', 'launchctl', 'sudo',
+    'moli', 'pipx', 'uvx',
 }
 INLINE = {'-c', '-e', '-', '--eval'}
 ASSIGNMENT = re.compile(r'[A-Za-z_][A-Za-z0-9_]*=')
@@ -327,6 +328,8 @@ def file_dump(code):
 def producer(args, *, nested=False):
     """Only opt in producers whose output has a known metadata format."""
     start = next((i for i, arg in enumerate(args) if not ASSIGNMENT.match(arg)), len(args))
+    if args[start:start + 2] in (['command', '-v'], ['command', '-V']):
+        return 'paths'
     pos = command_index(args, start)
     if pos is None:
         if start < len(args) and os.path.basename(args[start]) == 'env':
@@ -334,6 +337,8 @@ def producer(args, *, nested=False):
         return 'source'
     name = os.path.basename(args[pos])
     args = args[pos + 1:]
+    if args == ['--version'] and name in TOOLCHAIN:
+        return 'paths'
     if name in ('cd', 'true', 'false'):
         return None
     if name == 'mkdir' and all(a == '-p' or not a.startswith('-') for a in args):
@@ -456,13 +461,21 @@ def output_kind(command, *, nested=False):
             if len(argv) != 2 or argv[0] != MAC_RUN:
                 return 'source'
             command = argv[1]
-    if is_vps_command(command) or '$(' in command or '`' in command:
+    if is_vps_command(command):
+        return 'source'
+    if '$(' in command and re.fullmatch(
+            r'\s*(?:ls\s+-[A-Za-z]*l[A-Za-z]*|stat|readlink|realpath)\s+"?\$\((?:command -v|which) [\w.+-]+\)"?\s*',
+            command):
+        return 'paths'
+    if '$(' in command or '`' in command:
         return 'source'
     # tokens() only sees the command lines. Keep file dumps and arbitrary
     # shell heredocs out of the runtime data path.
     if '<<' in command and file_dump(command):
         return 'source'
     words = tokens(command)
+    if re.fullmatch(r'\s*command -v [\w.+-]+\s*\|\|\s*(?:true|echo [\w. -]+)\s*', command):
+        return 'paths'
     # Date/locale only join known identity queries. Do not classify arbitrary
     # formats or broaden the standalone or mixed-source rules.
     if any(token in ('date', 'locale') for token in words):
@@ -524,6 +537,9 @@ def output_kind(command, *, nested=False):
                 for arg in args):
             kind = 'patch' if kind == 'history' else 'named-patch'
         if kind == 'source':
+            if (words[:2] == ['command', '-v'] and len(words) >= 4 and words[3] == '&&'
+                    and kinds == {'paths'} and not piped):
+                return 'leading-pwd'
             if words[0] == 'pwd' and words[1] in (';', '&&') and kinds == {'paths'}:
                 return 'pwd-listing' if listing and not piped else 'leading-pwd'
             if listing and kinds <= {'paths', 'message'} and not piped:
@@ -935,6 +951,9 @@ def display_text(text, environ, kind, command='', *, records=True):
     patch = False
     hunk = 0
     for line in text.splitlines(keepends=True):
+        if kind in ('paths', 'environment', 'diagnostic', 'trace'):
+            line = re.sub(r'/Users/[^/\r\n]+/\.local/state/claude-mac/projects/v2-[0-9a-f]{64}/tools(?=[/:\s]|$)',
+                          '[tools]', line)
         if kind in ('history', 'named-history'):
             plain = color.sub('', line) if '\x1b' in line else line
             # Custom pretty formats can omit the "commit HASH" delimiter.

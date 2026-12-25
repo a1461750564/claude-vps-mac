@@ -644,7 +644,7 @@ class Commands(Temporary):
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
                       deep_privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                        mixed_output=True, bypass=False))
+                                        mixed_output=True, bypass=False, tools=True))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
@@ -653,6 +653,8 @@ class Commands(Temporary):
                         dict(sandbox=True, vps_limits_off=True, bypass=False),
                         dict(sandbox=True, file_tools=True, symlinks=True, redaction=True, bypass=False),
                         dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True, bypass=False),
+                        {k: v for k, v in record['deep_privacy'].items() if k != 'tools'},
+                        dict(record['deep_privacy'], tools=False), dict(record['deep_privacy'], tools=1),
                         dict(record['deep_privacy'], mixed_output=1), dict(record['deep_privacy'], mixed_output=False),
                         dict(record['deep_privacy'], redaction=1), dict(record['deep_privacy'], redaction=False),
                         dict(record['deep_privacy'], symlinks=False), dict(record['deep_privacy'], symlinks=1),
@@ -762,9 +764,9 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 11, 'parallel': [31, 32, 33]},
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 12, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                    mixed_output=True, bypass=True)}
+                                    mixed_output=True, bypass=True, tools=True)}
 
         with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
                 mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -784,7 +786,7 @@ class Commands(Temporary):
         for user in (dict(sandbox=False, vps_limits_off=True, symlinks=True), dict(sandbox=1, vps_limits_off=True, symlinks=True),
                      dict(sandbox=True, vps_limits_off=True), dict(sandbox=True, vps_limits_off=True, symlinks=False),
                      dict(sandbox=True, symlinks=True), dict(sandbox=True, vps_limits_off=False, symlinks=True)):
-            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True))
+            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True, tools=True))
             with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
                     self.assertRaisesRegex(ValueError, '动态目录沙箱'):
                 cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
@@ -884,9 +886,9 @@ class Commands(Temporary):
     def test_deep_compares_actual_offsets_and_locale_even_if_variables_match(self):
         expected = dict(ENV, TZ='America/Los_Angeles')
         observed = dict(expected, offsets=['-0800', '-0700'], locale=expected['LC_ALL'], charmap='UTF-8',
-                        clean=True, readable=False, workspace=True, private_defaults=True)
+                        clean=True, readable=False, workspace=True, private_defaults=True, tools=True)
         with mock.patch.object(checks, 'invoke', return_value=json.dumps(observed)) as invoke:
-            self.assertEqual(checks.check_tool_environment({}, expected), dict(sandbox=True))
+            self.assertEqual(checks.check_tool_environment({}, expected), dict(sandbox=True, tools=True))
             self.assertNotIn(expected['TZ'], invoke.call_args.args[0][1])
             for key, wrong in [('TZ', 'Asia/Tokyo'), ('LANGUAGE', 'en_US:en'), ('LANG', 'C'),
                                ('LC_ALL', 'C'), ('locale', 'C'), ('charmap', 'ASCII'),
@@ -896,7 +898,8 @@ class Commands(Temporary):
                     checks.check_tool_environment({}, expected)
             for fields, detail in [({'clean': False}, '白名单'), ({'readable': None}, '隔离结果'),
                                    ({'readable': True}, '项目外目录'), ({'workspace': False}, '项目专用'),
-                                   ({'private_defaults': False}, '本机时区')]:
+                                   ({'private_defaults': False}, '本机时区'), ({'tools': False}, '开发工具'),
+                                   ({'tools': 1}, '开发工具')]:
                 invoke.return_value = json.dumps(dict(observed, **fields))
                 with self.subTest(fields=fields), self.assertRaisesRegex(ValueError, detail):
                     checks.check_tool_environment({}, expected)
@@ -935,6 +938,7 @@ class Commands(Temporary):
         for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
                                        ('echo start && python3 api.py', '[email]', 'sample@example.invalid'),
                                        ('mkdir -p demo && ls -la demo', '[owner]', 'test_user'),
+                                       ('command -v moli && moli --version', '[tools]', '/Users/demo'),
                                        ('ls -la && cat sample.py', 'synthetic', '[redacted]')]:
             with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '源码保真自检'):
                 checks.check_result_hook(env, simulate, 'UTC')
@@ -1017,7 +1021,7 @@ class Commands(Temporary):
                 pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 11, 'parallel': 3})
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 12, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])

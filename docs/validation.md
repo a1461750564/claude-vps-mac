@@ -65,6 +65,12 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -v
 CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests
 ```
 
+本机同时有支持 `--backend uv` 的 pipx 和 uv 时，会使用临时 HOME 和本地 wheel 验证入口。另有 Moli 的可选实测。确认本机已安装可信的 Moli 后，用下面的命令在沙箱中检查版本、文件基本信息、只读权限和内嵌网页按钮点击。测试无需外部站点或登录。
+
+```bash
+CVM_TEST_SANDBOX=1 CVM_TEST_MOLI=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests -p test_project_gate.py -k installed_moli
+```
+
 需要验证公网时，显式启用以下测试。它在独立的临时项目和缓存中解析 npm、PyPI、GitHub 域名，安装 `is-number@7.0.0` 和 `six==1.17.0` 并检查版本，再读取公开仓库的 HEAD。使用 HTTPS，保持 TLS 校验，不运行 npm 安装脚本，不使用真实 Git 凭据。
 
 ```bash
@@ -84,6 +90,19 @@ CVM_TEST_NAMESPACE=1 python3 -B -m unittest discover -s tests -p 'test_claude_ma
 ## 本地验证结果
 
 以下按开发阶段保留当时的测试范围和样本。各阶段的“未部署”仅指当轮本地验证，后续实机结果见 [v1.3.1 发布前验证](#v131-发布前验证)。
+
+### v1.4.0 · 本机开发工具
+
+- 本地用系统 Python 3.9.6、真实 macOS 沙箱和 `CVM_TEST_MOLI=1` 跑完 393 项测试，391 项通过，跳过公网和 Linux 挂载命名空间测试。另用 Python 3.14.10 复测 Mac 深检探针、独立程序、Node 和 Python 工具。
+- 实测 Moli 1.1.35。按名查询、直接运行、检查文件存在和权限、打开内嵌测试页并点击按钮均通过。用临时工具副本验证写入失败，未尝试修改本机已安装的工具。未连接 VPS、登录网站或发送模型对话。
+- 用临时安装目录验证 npm 包及依赖、pipx 和 uv 离线工具、独立程序和别名。nvm、fnm 仅用模拟目录验证识别。验证工具文件不可写，拒读个人脚本、包外文件和包内指定凭据。SFTP 和搜索不获得读取工具包的权限。同项目多窗口复用，退出重开后刷新。深检在本机执行 Mac 探针，故意破坏 PATH 和入口可检出错误。返回脱敏与两种权限模式用本机 Hook 进程验证。
+- 与 `c20d419` 对照，本机 18 个入口的扫描耗时中位数 3.66 毫秒（预热 1 次、测 11 次）。新旧实现交替各预热 2 次、各测 41 次。下表从核对授权开始，含工作目录检查、真实沙箱、Python 守护和 Bash，止于子进程退出。未计 SSH、VPS、模型和外层进程启动，不能据此推算跨机耗时。仅桥接内部的 Python 跳过 `site`，项目 Python、venv 和工具依赖照常加载。
+
+| 命令 | 原中位数 | 新中位数 | 原 P95 | 新 P95 |
+| --- | ---: | ---: | ---: | ---: |
+| `true` | 57.53 ms | 57.77 ms | 58.00 ms | 58.41 ms |
+| `git --version` | 60.42 ms | 60.76 ms | 62.52 ms | 62.40 ms |
+| `rg --version`（搜索通道） | 60.31 ms | 58.30 ms | 65.21 ms | 63.11 ms |
 
 ### v1.3.1 · 混合日志与目录清单
 

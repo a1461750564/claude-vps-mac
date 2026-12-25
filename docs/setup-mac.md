@@ -12,7 +12,7 @@
 
 登录账号必须对项目及外置盘有真实读写权限。系统隐私权限可能限制远程进程访问特定目录；不能由 Unix mode 或提示词推断已获得 macOS 授权。
 
-在 Mac 上先确认 `/usr/bin/python3 --version` 能运行，且已安装 Git 和 ripgrep。启动器与回连守护使用系统 Python 的绝对路径。项目命令由受限入口启动 Bash，使用固定的工具路径。通过 [首次验收](operations.md#首次验收) 的回连命令核对。
+在 Mac 上先确认 `/usr/bin/python3 --version` 能运行，且已安装 Git 和 ripgrep。启动器与回连守护使用系统 Python 的绝对路径。项目命令由受限入口启动 Bash，优先使用系统与 Homebrew 的工具。通过 [首次验收](operations.md#首次验收) 的回连命令核对。
 
 项目会话会给回连命令单独设置时区和语言。用实际 VPS 的 `TZ` 和 `LC_ALL` 替换下面的示例，在 Mac 验证时区文件和语言可用。结果应包含对应的时区偏移和 `UTF-8`。无需修改系统设置、`.zprofile` 或普通终端的环境。
 
@@ -42,6 +42,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 | `home/` | `HOME`，不指向个人主目录 |
 | `cache/` | `XDG_CACHE_HOME`，npm 和 pip 分别使用 `npm/` 和 `pip/` 子目录 |
 | `tmp/` | `TMPDIR`，临时文件不放在项目根目录 |
+| `tools/` | v1.4.0 开发版给普通命令提供的只读入口，不加入 SFTP 和搜索通道 |
 | `gitconfig` | 仅启动器写入，权限为 `0600`，项目命令只读 |
 | `project` | Mac 启动器记录项目绝对路径，权限为 `0600`。仅供本机清单使用，项目命令和 SFTP 都不能读取 |
 
@@ -50,6 +51,22 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 每次正常启动仅从 Mac [全局 Git 配置](https://git-scm.com/docs/git-config)提取 `user.name` 和 `user.email`。项目自己的配置优先，缺少有效署名时 Git 会要求补齐。项目命令能读到署名，真实提交也会包含它。不会复制个人凭据、签名密钥、全局钩子或其他 Git 选项。依赖这些设置的流程需单独核对。
 
 回连沙箱限制读取本机 `/etc/localtime` 及其 `/private` 路径、全局偏好和定位服务的注册入口。保留时区数据库供 `TZ` 换算。Mac 日常终端、系统设置和网络路由不变。用系统偏好读取应用语言的项目要在临时目录核对实际行为。
+
+### 本机开发工具
+
+v1.4.0 开发版在每个项目的第一个窗口启动时识别本机工具，不运行这些工具。普通命令的 PATH 先查原有系统和 Homebrew 目录，再查项目专用的 `tools/`。同项目多窗口共用这份结果。安装、升级或切换版本后，退出该项目的所有窗口再打开。两台 Mac 各自识别。
+
+| 安装方式 | 识别范围 |
+| --- | --- |
+| 独立程序，如 Moli | `~/.local/bin`、`~/.npm-global/bin`、`~/.bun/bin`、`~/.cargo/bin`、`~/go/bin` 内的 macOS 二进制程序及指向同目录程序的链接 |
+| npm 全局命令 | 前缀为 `~/.local`、`~/.npm-global` 或终端 PATH 中选中的常规 nvm、fnm 版本。支持链接到该前缀下 `lib/node_modules` 的包，包括 `@scope`。原有 Node 优先 |
+| pipx、uv 工具 | 常见的 `~/.local/bin` 入口链接。pipx 使用 `~/Library/Application Support/pipx/venvs`、`~/.local/pipx/venvs` 或 `~/.local/share/pipx/venvs`，uv 使用 `~/.local/share/uv/tools` |
+
+独立程序只增加查看文件基本信息的权限。脚本需要读取自身及依赖，命令沙箱按安装布局开放对应 npm 包，或 Python 入口、虚拟环境配置、库和所需的 uv 解释器目录。它们只读，[指定凭据文件](#凭据文件)仍受保护。项目命令能读取这些已开放的包文件，只用可信工具，不把私人配置写进安装包。工具沿用项目沙箱和网络权限。工具可用不代表它能访问个人浏览器资料或登录状态。
+
+不会导入完整 PATH、个人 shell 配置或真实 HOME。启动器自身、散放的私人脚本、断链、未知目标、硬链接和权限过宽的入口会跳过。工具入口清单只影响命令查找和新增读取权限，不限制所有按绝对路径执行的程序。
+
+**排查找不到命令**　在日常终端和项目会话各执行一次 `command -v moli && moli --version`。会话中看到的 `[tools]/moli` 是脱敏显示，继续用 `moli` 调用。没找到时先核对安装位置、链接目标、权限和项目是否重开。会话中的 `~` 指向隔离 HOME，不能据此断定本机没安装。Git 和 rg 仍需安装在原有固定路径，供搜索和基础检查使用。
 
 ### 凭据文件
 
