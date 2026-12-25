@@ -92,7 +92,8 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 本机信息 | Mac 命令沙箱中 `readlink` 和打开两处 `localtime` 均须返回权限错误。`defaults read -g` 不能返回 `AppleLanguages` 或 `AppleLocale`。只回传检查结论，不回传偏好值。 |
 | 凭据文件 | 临时项目的 `.env` 和 `.env.example` 只含随机测试标记。SSHFS 和 Mac 搜索沙箱应拒读前者，后者可读，递归搜索只命中模板。普通命令仍可读取两者。模拟免确认 `cat .env` 必须在执行前被拒。 |
 | Bash 返回 | 通过已安装脚本模拟 Git 身份和冬夏时间换算、网络 JSON、主机名、认证头、混合输出和源码保真。另经 `mac-run` 运行退出码为 17 的临时 Python 命令，验证标准错误的认证头被遮住，退出码不变。不会请求真实 IP 查询服务。 |
-| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。六次 `PreToolUse`、八次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
+| 混合日志与清单 | 将虚构的 IP、城市、时区、令牌和邮箱放在日志之间的嵌套 JSON 与 Python 字典中。另模拟 `mkdir -p demo && ls -la demo` 和 `ls -la && cat sample.py`。漏掉属主或属组、改动普通字段或后接源码均判失败。无需实际列出本机文件。 |
+| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。六次 `PreToolUse`、十一次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 核对项目专用 `HOME`、缓存、`TMPDIR` 的位置和可写性，以及固定 `PATH`、独立 Git 配置、时区语言、Bash 自身和桥接变量。额外导出项会导致失败。 |
 | 目录沙箱 | 在临时项目通过 `..` 和指向父目录的链接尝试打开项目外目录，不枚举内容。能打开任一路径或缺少结果都判 `FAIL`。 |
 | SSHFS 链接保护 | 核对本轮挂载进程显式带有 `contain_symlinks`。从 VPS 挂载点读取普通相对链接并核对随机内容。绝对链接和 `links/parent → ../source.txt` 必须在 `readlink` 时都返回 `EPERM`。后者仍指向项目内，专门验证 `..` 限制。链接缺失、读取成功或其他错误都不能算作成功拦截。 |
@@ -128,6 +129,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
 | `scutil --get ComputerName`、`uname -a`、`networksetup` | 常见身份和设备查询整段替换，单独的 `uname -s` 仍能确认 Darwin。 |
 | `curl`、Python 等返回的地址或 JSON | 单独的非回环 IP 显示为 `[ip]`，常见令牌、主机名和时区字段会被替换。含 IP 的定位响应中，常见城市、坐标等字段显示为 `[location]`。同名业务字段也可能被遮住。 |
+| `ls -la`、`mkdir -p demo && ls -la demo` | 常见长列表的两列显示为 `[owner]` 和 `[group]`。保留文件名、大小和权限。`ls -la && cat sample.py` 只处理开头连续的清单，遇到正文即停止。 |
 | `pwd && cat example.py` | 将首行项目路径替换为 `[project]`，保留后续文件正文。 |
 | 直接展示凭据文件 | 调用前拒绝常见 `cat .env`、`head .npmrc`、`cat "$GIT_CONFIG_GLOBAL"` 等读取请求。简单查看命令使用与原生搜索相同的沙箱。构建、测试和任意脚本仍需信任。 |
 
@@ -136,6 +138,8 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 **Git 时间。** [Git 默认日期](https://git-scm.com/docs/git-log)保留提交时的时区。返回 Hook 才按 VPS 用户 `~/.claude/settings.json` 的 `env.TZ` 换算，按提交当时的夏令时规则处理。例如 `America/Los_Angeles` 下，`Mon Dec 21 15:18:55 2026 +0800` 显示为 `Sun Dec 20 23:18:55 2026 -0800`。两者是同一时刻。无法读取目标时区时，可识别的日期字段显示 `[date]`。
 
 覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
+
+**混合输出。** v1.3.1 在可识别的程序输出和日志中按记录处理完整 JSON（可跨行）和单行 Python 字典（最多 32,768 个字符）。支持记录独占一行、前后另有日志，以及 `[INFO]`、`response:` 等常见前缀。只替换命中的值，保留原有缩进、普通字段及字符串内的代码。输出被截断、带未知前缀、文件列表缺列或多个工具输出交错时，仍可能漏过。查看普通文件名可用 `ls -A`，避免输出属主和属组。
 
 **原文优先。** 普通源码的 `cat`、`git show HEAD:file`、`git diff`、源码搜索和无法可靠分类的混合输出保留原文。显式读取单一日志类型（`.log`、`.jsonl`）时会尝试过滤诊断和结构化字段。原生文件工具通过 Mac 沙箱限制[指定凭据文件](setup-mac.md#凭据文件)，普通文件内容和搜索命中不会做全文替换。CLI 内部 Git、`#vps`、Monitor、后台流、图片和二进制结果没有 Bash 成功返回过滤。自定义脚本、截断、命令参数和代码里的敏感内容仍可能进入上下文。不要用真实密钥测试。
 
@@ -309,6 +313,12 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 - 状态路径：保留原目录和实际挂载路径，按上节建立名称链接；不要直接改名或搬移 projects，改变 cwd 身份会影响会话恢复。
 
 ## 升级部署
+
+### v1.3.1 混合输出脱敏
+
+从 v1.3.0 升级时，Mac 受限入口、SSH 授权、个人配置和两条 Hook 注册沿用原值。先用原版本记录 `scripts/cvm status`，退出项目会话并正常卸载空闲挂载。用同一份已提交的代码在第一台 Mac 执行 `scripts/cvm upgrade --dry-run`。预期只有 VPS 的 `route-bash-to-mac.py` 内容变化。核对后执行 `scripts/cvm upgrade`。若有第二台 Mac，只在该机预览并执行 `scripts/cvm install mac` 更新安装记录。
+
+逐台执行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。确认显示混合日志和属主脱敏通过，旧深检记录不能替代本次检查。回退按[定点回退](#定点回退)恢复上一版桥接，旧版会失去这两项修复。从更早版本升级先看下节。
 
 ### v1.3.0 隐私保护
 

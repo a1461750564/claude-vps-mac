@@ -324,7 +324,7 @@ def file_dump(code):
                      r'sys\.stdin\.read\(|process\.stdin\b)', code) is not None
 
 
-def producer(args):
+def producer(args, *, nested=False):
     """Only opt in producers whose output has a known metadata format."""
     start = next((i for i, arg in enumerate(args) if not ASSIGNMENT.match(arg)), len(args))
     pos = command_index(args, start)
@@ -335,6 +335,11 @@ def producer(args):
     name = os.path.basename(args[pos])
     args = args[pos + 1:]
     if name in ('cd', 'true', 'false'):
+        return None
+    if name == 'mkdir' and all(a == '-p' or not a.startswith('-') for a in args):
+        return None
+    if name == 'cat' and len(args) == 4 and '<<' in args[::2] and ('>' in args[::2] or '>>' in args[::2]):
+        # The heredoc goes to a file. Only the following command produces output.
         return None
     if name in ('cat', 'head', 'tail', 'grep', 'rg') and args and args[-1].endswith(('.log', '.jsonl')):
         # Never interpret source mixed into a list of logs as diagnostics.
@@ -382,6 +387,8 @@ def producer(args):
     if name in ('realpath', 'readlink', 'ls', 'stat') and any(
             arg in ('/etc/localtime', '/private/etc/localtime') for arg in args):
         return 'private'
+    if name == 'ls' and any(arg.startswith('-') and 'l' in arg for arg in args):
+        return 'listing'
     if name in ('pwd', 'realpath', 'readlink', 'which', 'ls', 'type', 'dirname', 'du', 'stat'):
         return 'paths'
     if name == 'find' and not set(args).intersection(('-exec', '-execdir', '-ok', '-okdir')):
@@ -403,11 +410,18 @@ def producer(args):
         variables = [re.fullmatch(r'\$\{?([A-Za-z_]\w*)\}?', arg) for arg in values]
         if variables and all(variables):
             return variable_kind([var[1] for var in variables])
+        return 'message'
     if name in ('curl', 'wget'):
         return 'http'
     if name in INTERPRETERS:
-        if name in ('python', 'python3', 'node') and len(args) == 2 and args[0] in ('-c', '-e'):
-            code = restore_punctuation(args[1])
+        if name in SHELLS and len(args) >= 2 and re.fullmatch('-[a-zA-Z]*c', args[0]):
+            # One shell wrapper is common. Deeper nesting is ambiguous.
+            return 'source' if nested else output_kind(restore_punctuation(args[1]), nested=True)
+        if name in ('python', 'python3', 'node'):
+            option = next((i for i, arg in enumerate(args) if arg in ('-c', '-e', '--eval')), None)
+            if option is None or option + 1 == len(args):
+                return 'frames'
+            code = restore_punctuation(args[option + 1])
             if file_dump(code):
                 return 'source'
             if re.fullmatch(r'(?:import [\w.]+;\s*)?(?:print|console\.log)\('
@@ -428,7 +442,7 @@ def variable_kind(names):
     return 'paths'
 
 
-def output_kind(command):
+def output_kind(command, *, nested=False):
     # Claude versions may report the original command or the PreToolUse rewrite.
     if len(command) > 16384:
         return 'source'
@@ -444,13 +458,9 @@ def output_kind(command):
             command = argv[1]
     if is_vps_command(command) or '$(' in command or '`' in command:
         return 'source'
-    if '<<' in command:
-        # Do not parse heredoc bodies. A single interpreter printing JSON
-        # is still a structured producer; a literal cat heredoc is source.
-        if not file_dump(command) and re.fullmatch(
-                r"\s*(?:python3?|node|ruby|perl)\s+(?:-\s+)?<<\s*['\"]?(\w+)['\"]?\s*\n.*\n\1\s*",
-                command, re.DOTALL):
-            return 'frames'
+    # tokens() only sees the command lines. Keep file dumps and arbitrary
+    # shell heredocs out of the runtime data path.
+    if '<<' in command and file_dump(command):
         return 'source'
     words = tokens(command)
     # Date/locale only join known identity queries. Do not classify arbitrary
@@ -465,13 +475,14 @@ def output_kind(command):
             else:
                 part.append(token)
         if (len(groups) > 1 and any(g in (['date'], ['locale']) for g in groups)
-                and any(producer(g) == 'private' for g in groups)
+                and any(producer(g, nested=nested) == 'private' for g in groups)
                 and all(g in (['date'], ['locale'], ['pwd'], ['hostname'], ['whoami'], ['id'], ['uname', '-n'],
                               ['git', 'config', 'user.name'], ['git', 'config', '--get', 'user.name'],
                               ['git', 'config', 'user.email'], ['git', 'config', '--get', 'user.email'])
                         for g in groups)):
             return 'private'
     kinds = set()
+    listing = False
     start = 0
     for end, token in enumerate(words):
         if token not in (';', '&&', '||', '|', '&', '|&'):
@@ -482,6 +493,8 @@ def output_kind(command):
         if not args:
             continue
         if piped and '<' not in args:
+            if args in (['cat'], ['cat', '-']):
+                continue
             if kinds == {'http'} and token == ';' and end == len(words) - 1 and args[0] == 'jq' and (len(args) == 2 or
                     len(args) == 3 and args[1] in ('-r', '-c', '--raw-output')):
                 if re.fullmatch(r'\.(?:city|country|region|loc|lat|lon|timezone|hostname|access_token|token)', args[-1]):
@@ -500,23 +513,36 @@ def output_kind(command):
                 if (args[0] in ('grep', 'rg') and len(args) >= 2
                         and all(re.fullmatch('-[EiFiv]+', arg) for arg in args[1:-1])):
                     continue
-        kind = producer(args)
+        if '<<' in args and os.path.basename(args[0]) not in ('cat', 'python', 'python3', 'node', 'ruby', 'perl'):
+            return 'source'
+        kind = producer(args, nested=nested)
+        if kind == 'listing':
+            listing = True
+            kind = 'paths'
         if kind in ('history', 'named-history') and any(
                 re.fullmatch('-[A-Za-z]*[pu][A-Za-z]*', arg) or arg.startswith(('--patch', '--diff-merges', '-L'))
                 for arg in args):
             kind = 'patch' if kind == 'history' else 'named-patch'
         if kind == 'source':
             if words[0] == 'pwd' and words[1] in (';', '&&') and kinds == {'paths'}:
-                return 'leading-pwd'
+                return 'pwd-listing' if listing and not piped else 'leading-pwd'
+            if listing and kinds <= {'paths', 'message'} and not piped:
+                return 'leading-listing'
             return kind  # A compound command can include arbitrary source text.
         if kind:
             kinds.add(kind)
+    if 'message' in kinds:
+        if not listing and not kinds.intersection(('frames', 'http', 'log', 'diagnostic')):
+            return 'source'
+        kinds.discard('message')
     if kinds == {'patch'}:
         return 'history'
     if kinds == {'named-patch'}:
         return 'named-history'
     if len(kinds) == 1:
         return kinds.pop()
+    if kinds and kinds <= {'frames', 'http', 'log', 'diagnostic', 'paths'}:
+        return 'records-and-listing' if listing else 'records'
     if 'private' in kinds and kinds <= {'paths', 'private', 'network', 'config', 'history', 'named-history'}:
         return 'private'
     if 'environment' in kinds and kinds <= {'paths', 'environment', 'private'}:
@@ -668,56 +694,169 @@ def address(value):
     return value if parsed.is_loopback or parsed.is_unspecified else '[ip]'
 
 
-def structured(text, environ):
-    """Replace only selected JSON values. Preserve unrelated bytes, including number spelling."""
-    try:
-        json.loads(text)
-    except (ValueError, RecursionError):
-        return None
-    # Consume each whole string, including string values with escaped quotes.
-    # Only a string followed by a colon is a field name in validated JSON.
-    fields = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:\s*)?')
-    decoder = json.JSONDecoder()
-    network = re.search(r'(?i)"(?:ip|ip_address|ipv[46]|public_ip|client_ip)"\s*:|'
-                        r'"(?:query|origin)"\s*:\s*"[0-9a-f:.]+"', text)
+def field_mask(name, network):
+    key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
+    if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
+                 r'authorization|cookies?|set_cookie|ssh_connection|ssh_client|ssh_auth_sock)$', key):
+        return '[redacted]'
+    if key in ('ip', 'ip_address', 'ipv4', 'ipv6', 'public_ip', 'client_ip', 'local_ip',
+               'remote_ip', 'x_forwarded_for', 'x_real_ip'):
+        return '[ip]'
+    if key in ('mac', 'mac_address', 'hostname', 'host_name', 'computername', 'computer_name',
+               'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'username', 'user_name',
+               'realname', 'real_name', 'timezone', 'time_zone', 'apple_locale', 'apple_languages',
+               'applelocale', 'applelanguages', 'locale', 'email'):
+        return '[email]' if key == 'email' else '[redacted]'
+    if network and key in ('city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location',
+                           'latitude', 'longitude', 'lat', 'lon', 'postal', 'zip', 'isp', 'org', 'asn'):
+        return '[location]'
+    if key in ('origin', 'query', 'address', 'cwd', 'home', 'pwd', 'tmpdir', 'path', 'url'):
+        return key
+
+
+def masked_string(key, value, environ):
+    return address(value) if key in ('origin', 'query', 'address') else display_text(value, environ, 'paths')
+
+
+def structured(text, environ, decoder):
+    """Patch only value spans in a validated JSON record, including duplicate keys."""
+    fields = re.compile(r'("(?:[^"\\]|\\.)*")([ \t\r\n]*:[ \t\r\n]*)?')
+    network = network_record(text)
     pieces, start = [], 0
     for match in fields.finditer(text):
         if match[2] is None or match.start() < start:
             continue
         raw_key = match[1]
         name = json.loads(raw_key) if '\\' in raw_key else raw_key[1:-1]
-        key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
-        if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
-                     r'authorization|cookies?|set_cookie|ssh_connection|ssh_client|ssh_auth_sock)$', key):
-            shown = '[redacted]'
-        elif key in ('ip', 'ip_address', 'ipv4', 'ipv6', 'public_ip', 'client_ip', 'local_ip',
-                     'remote_ip', 'x_forwarded_for', 'x_real_ip'):
-            shown = '[ip]'
-        elif key in ('mac', 'mac_address', 'hostname', 'host_name', 'computername', 'computer_name',
-                     'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'username', 'user_name',
-                     'realname', 'real_name', 'timezone', 'time_zone', 'apple_locale', 'apple_languages',
-                     'applelocale', 'applelanguages', 'locale', 'email'):
-            shown = '[email]' if key == 'email' else '[redacted]'
-        elif network and key in ('city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location',
-                                  'latitude', 'longitude', 'lat', 'lon', 'postal', 'zip', 'isp', 'org', 'asn'):
-            shown = '[location]'
-        elif key in ('origin', 'query', 'address', 'cwd', 'home', 'pwd', 'tmpdir', 'path', 'url'):
-            if text[match.end()] != '"':
+        shown = field_mask(name, network)
+        if not shown:
+            continue
+        value, end = decoder.raw_decode(text, match.end())
+        if not shown.startswith('['):
+            if not isinstance(value, str):
                 continue
-            value, end = decoder.raw_decode(text, match.end())
-            shown = (address(value) if key in ('origin', 'query', 'address')
-                     else display_text(value, environ, 'paths'))
+            shown = masked_string(shown, value, environ)
             if shown == value:
                 continue
-        else:
-            continue
-        _, end = decoder.raw_decode(text, match.end())
         pieces.extend((text[start:match.end()], json.dumps(shown)))
         start = end
     return ''.join(pieces) + text[start:] if pieces else text
 
 
-def display_text(text, environ, kind, command=''):
+def network_record(text):
+    return re.search(r"""(?i)["'](?:ip|ip_address|ipv[46]|public_ip|client_ip)["']\s*:|"""
+                     r"""["'](?:query|origin)["']\s*:\s*["'][0-9a-f:.]+["']""", text)
+
+
+def python_record(text, environ):
+    """Only Python repr of plain data. AST offsets are UTF-8 bytes, not characters."""
+    if (len(text) > 32768 or not text.endswith(('}', ']')) or "'" not in text or '\r' in text
+            or not text.startswith(('{', '['))):
+        return None
+    # Use CPython's built-in parser only. Never execute the input or load the
+    # Python AST visitors and their dependencies in the short-lived hook.
+    import _ast as ast
+    try:
+        root = compile(text, '<record>', 'eval', ast.PyCF_ONLY_AST, dont_inherit=True).body
+    except (ValueError, SyntaxError, RecursionError):
+        return None
+    network = network_record(text)
+    changes = []
+    pending = [root]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.Dict):
+            for key, value in zip(node.keys, node.values):
+                if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
+                    return None
+                pending.append(value)
+                shown = field_mask(key.value, network)
+                if not shown:
+                    continue
+                if not shown.startswith('['):
+                    if not isinstance(value, ast.Constant) or not isinstance(value.value, str):
+                        continue
+                    shown = masked_string(shown, value.value, environ)
+                    if shown == value.value:
+                        continue
+                changes.append((value.col_offset, value.end_col_offset, repr(shown).encode()))
+        elif isinstance(node, (ast.List, ast.Tuple)):
+            pending.extend(node.elts)
+        elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+            pending.append(node.operand)
+        elif not isinstance(node, ast.Constant):
+            return None
+    if not changes:
+        return text
+    raw, parts, start = text.encode(), [], 0
+    for left, right, replacement in sorted(changes):
+        if left >= start:
+            parts.extend((raw[start:left], replacement))
+            start = right
+    return (b''.join(parts) + raw[start:]).decode()
+
+
+def runtime_records(text, environ, kind):
+    """Match data at line starts or after log labels, never scan for arbitrary embedded braces."""
+    if '{' not in text or ':' not in text:
+        return None
+
+    def gap(s):
+        if not s.strip() or kind in ('frames', 'records'):
+            return s
+        return display_text(s, environ, kind, records=False)
+
+    decoder = json.JSONDecoder()
+    boundary = re.compile(r'[ \t]*(?:\r?\n|$)')
+    record = re.compile(
+        r'(?im)^[ \t]*(?:\[[\w .:+-]{1,72}\][ \t]*)?'
+        r'(?:(?:info|debug|error|warn(?:ing)?)\b[:：]?[ \t]+)?'
+        r'(?:(?:response|result|payload|data|响应|结果)[ \t]*[:：][ \t]*)?'
+        r'(?P<start>[\[{])')
+    start, pieces = 0, []
+    for match in record.finditer(text):
+        pos = match.start('start')
+        if pos < start:
+            continue
+        try:
+            _, end = decoder.raw_decode(text, pos)
+        except (ValueError, RecursionError):
+            end = text.find('\n', pos)
+            if end < 0:
+                end = len(text)
+            end = pos + len(text[pos:end].rstrip())
+            value = python_record(text[pos:end], environ)
+            if value is None:
+                continue
+        else:
+            if not boundary.match(text, end):
+                continue
+            value = structured(text[pos:end], environ, decoder)
+        pieces.extend((gap(text[start:match.start()]), text[match.start():pos], value))
+        start = end
+    return ''.join(pieces) + gap(text[start:]) if pieces else None
+
+
+LIST_ROW = (r'([ \t]*[bcdlps-][rwxStTs-]{9}[@+.]?[ \t]+\d+[ \t]+)'
+            r'\S+([ \t]+)\S+(?=[ \t]+\d)')
+
+
+def leading_listing(text):
+    """An ls followed by a source reader has no delimiter. Stop at the first non-listing line."""
+    header = re.match(r'[ \t]*total[ \t]+\d+[ \t]*\r?\n', text)
+    pos = header.end() if header else 0
+    row = re.compile(LIST_ROW + r'([^\n]*(?:\n|$))')
+    masked = [text[:pos]]
+    while True:
+        match = row.match(text, pos)
+        if not match:
+            break
+        masked.extend((match[1], '[owner]', match[2], '[group]', match[3]))
+        pos = match.end()
+    return ''.join(masked) + text[pos:]
+
+
+def display_text(text, environ, kind, command='', *, records=True):
     """Filter only display metadata. Never feed a replacement back into the shell."""
     if not text:
         return text
@@ -726,17 +865,23 @@ def display_text(text, environ, kind, command=''):
     if kind == 'network':
         # Interface dumps include IPv6, hardware addresses and device identifiers.
         return '[local network]' + text[len(text.rstrip('\r\n')):]
-    if kind == 'leading-pwd':
+    if kind in ('leading-pwd', 'pwd-listing'):
         first, nl, rest = text.partition('\n')
         if first.startswith('/'):
+            if kind == 'pwd-listing':
+                rest = leading_listing(rest)
             return display_text(first, environ, 'paths') + nl + rest
         return text
-    if kind in ('frames', 'http', 'trace', 'log', 'diagnostic') and text.lstrip().startswith(('{', '[')):
-        filtered = structured(text, environ)
+    if kind == 'leading-listing':
+        return leading_listing(text)
+    if records and kind in ('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing'):
+        filtered = runtime_records(text, environ, kind)
         if filtered is not None:
             return filtered
-        if '\n' in text and all(line.lstrip().startswith('{') for line in text.splitlines() if line.strip()):
-            return ''.join(structured(line, environ) or line for line in text.splitlines(keepends=True))
+    if kind == 'records':
+        return text
+    if kind == 'records-and-listing':
+        return re.sub('^' + LIST_ROW, r'\1[owner]\2[group]', text, flags=re.MULTILINE)
     if kind in ('frames', 'http'):
         value = text.strip()
         if address(value) != value:
@@ -790,11 +935,6 @@ def display_text(text, environ, kind, command=''):
     patch = False
     hunk = 0
     for line in text.splitlines(keepends=True):
-        if kind in ('log', 'http') and line.lstrip().startswith(('{', '[')):
-            filtered = structured(line, environ)
-            if filtered is not None:
-                lines.append(filtered)
-                continue
         if kind in ('history', 'named-history'):
             plain = color.sub('', line) if '\x1b' in line else line
             # Custom pretty formats can omit the "commit HASH" delimiter.
@@ -861,9 +1001,8 @@ def display_text(text, environ, kind, command=''):
             line = re.sub(r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|'
                           r'(?<![\w:])[0-9a-fA-F:]{2,45}:[0-9a-fA-F:]{1,39}(?:%\w+)?(?![\w:])',
                           lambda m: address(m[0]), line)
-        if kind == 'paths':
-            line = re.sub(r'^([bcdlps-][rwxStTs-]{9}[@+.]?\s+\d+\s+)\S+(\s+)\S+(?=\s+\d+)',
-                          r'\1[owner]\2[group]', line)
+        if kind in ('paths', 'history', 'config'):
+            line = re.sub('^' + LIST_ROW, r'\1[owner]\2[group]', line)
         if kind in ('history', 'shortlog', 'config'):
             line = git_identity(line, kind)
             if dates and (kind == 'history' or line.startswith(('GIT_AUTHOR_IDENT=', 'GIT_COMMITTER_IDENT='))):
@@ -892,7 +1031,7 @@ def result_output(event, environ):
     updated = result.copy()
     if kind != 'source':
         updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
-        if kind != 'leading-pwd':
+        if kind not in ('leading-pwd', 'pwd-listing', 'leading-listing'):
             diagnostic = 'trace' if kind == 'frames' else 'http' if kind == 'http' else 'diagnostic'
             updated['stderr'] = display_text(result['stderr'], environ, diagnostic)
     token = environ.get('CVM_GRANT')

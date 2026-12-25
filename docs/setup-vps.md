@@ -267,7 +267,9 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 **回退**　退出会话，按备份恢复这两个键的原值，原来缺失的键保持缺失。恢复匹配版本的桥接后重新启动 CLI。
 
-v1.3.0 对项目**内部**的[指定凭据文件](setup-mac.md#凭据文件)另由 Mac 入口限制访问。已有的 `PreToolUse` 和 `PostToolUse` 注册保持不变。升级前先逐台更新 Mac 入口，再一起更新 VPS 的 `mac-project`、`mac-run`、`rg` 包装和路由脚本。不要为新版搜索报错而回退到不受限的命令通道。
+从 v1.3.0 起，项目**内部**的[指定凭据文件](setup-mac.md#凭据文件)另由 Mac 入口限制访问。已有的 `PreToolUse` 和 `PostToolUse` 注册保持不变。从更早版本升级，先逐台更新 Mac 入口，再一起更新 VPS 的 `mac-project`、`mac-run`、`rg` 包装和路由脚本。不要为新版搜索报错而回退到不受限的命令通道。
+
+从 v1.3.0 [升级到 v1.3.1](operations.md#升级部署)时，只需按现有流程更新桥接并重跑深检。返回脱敏复用同步 `PostToolUse`，不新增进程或网络往返，不修改 `bypassPermissions` 或其他权限设置。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 

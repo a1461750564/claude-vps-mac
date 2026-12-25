@@ -643,7 +643,8 @@ class Commands(Temporary):
 
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
-                      deep_privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True, bypass=False))
+                      deep_privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
+                                        mixed_output=True, bypass=False))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
@@ -651,6 +652,8 @@ class Commands(Temporary):
         for invalid in [None, {}, dict(separate=True, admin=0, bypass='no'), dict(sandbox=True, bypass=False),
                         dict(sandbox=True, vps_limits_off=True, bypass=False),
                         dict(sandbox=True, file_tools=True, symlinks=True, redaction=True, bypass=False),
+                        dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True, bypass=False),
+                        dict(record['deep_privacy'], mixed_output=1), dict(record['deep_privacy'], mixed_output=False),
                         dict(record['deep_privacy'], redaction=1), dict(record['deep_privacy'], redaction=False),
                         dict(record['deep_privacy'], symlinks=False), dict(record['deep_privacy'], symlinks=1),
                         dict(record['deep_privacy'], vps_limits_off=False), dict(record['deep_privacy'], vps_limits_off=1)]:
@@ -759,8 +762,9 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 8, 'parallel': [31, 32, 33]},
-                    'privacy': {'sandbox': True, 'vps_limits_off': True, 'symlinks': True, 'redaction': True, 'bypass': True}}
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 11, 'parallel': [31, 32, 33]},
+                    'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
+                                    mixed_output=True, bypass=True)}
 
         with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
                 mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -770,6 +774,7 @@ class Commands(Temporary):
         self.assertIn('私有挂载命名空间内 SSH 回连成功', self.output.getvalue())
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
+        self.assertIn('属主和属组脱敏', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
@@ -779,7 +784,7 @@ class Commands(Temporary):
         for user in (dict(sandbox=False, vps_limits_off=True, symlinks=True), dict(sandbox=1, vps_limits_off=True, symlinks=True),
                      dict(sandbox=True, vps_limits_off=True), dict(sandbox=True, vps_limits_off=True, symlinks=False),
                      dict(sandbox=True, symlinks=True), dict(sandbox=True, vps_limits_off=False, symlinks=True)):
-            result = dict(privacy=dict(user, bypass=False, redaction=True))
+            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True))
             with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
                     self.assertRaisesRegex(ValueError, '动态目录沙箱'):
                 cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
@@ -911,6 +916,29 @@ class Commands(Temporary):
         with self.assertRaisesRegex(ValueError, 'Git 用户名'):
             checks.check_result_hook(env, mock.Mock(side_effect=[reply, '', '']), 'UTC')
 
+    def test_deep_rejects_mixed_record_leaks_or_corrupted_listing_suffix(self):
+        hook = load('scripts/vps/route-bash-hook.py', 'check_mixed_output')
+        hook.MAC_RUN = checks.RUN
+        env = dict(MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/mount', HOME=str(self.root))
+        (self.root / '.claude').mkdir()
+        (self.root / '.claude/settings.json').write_text('{"env":{"TZ":"UTC"}}')
+
+        def simulate(event):
+            result = hook.result_output(event, env)
+            if not result:
+                return ''
+            if shlex.split(event['tool_input']['command'])[1] == command:
+                output = result['hookSpecificOutput']['updatedToolOutput']
+                output['stdout'] = output['stdout'].replace(before, after)
+            return json.dumps(result)
+
+        for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
+                                       ('echo start && python3 api.py', '[email]', 'sample@example.invalid'),
+                                       ('mkdir -p demo && ls -la demo', '[owner]', 'test_user'),
+                                       ('ls -la && cat sample.py', 'synthetic', '[redacted]')]:
+            with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '源码保真自检'):
+                checks.check_result_hook(env, simulate, 'UTC')
+
     def test_private_projection_requires_permission_error_and_readable_template(self):
         (self.root / '.env.example').write_text('test')
         with self.assertRaises(FileNotFoundError):
@@ -988,7 +1016,8 @@ class Commands(Temporary):
                     mock.patch.object(checks, 'check_failed_command'):
                 pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
             self.assertTrue(privacy['redaction'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 8, 'parallel': 3})
+            self.assertTrue(privacy['mixed_output'])
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 11, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])

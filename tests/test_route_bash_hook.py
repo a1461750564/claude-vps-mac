@@ -540,6 +540,82 @@ class BashResult(unittest.TestCase):
         raw = '{"city":"Example","location":"warehouse","code":"token=unchanged"}'
         self.assertIsNone(hook.result_output(self.event('python3 report.py', raw), self.env))
 
+    def test_structured_records_in_runtime_output(self):
+        raw = ('{"ip":"203.0.113.9","city":"Demo","timezone":"Test/Zone",\n'
+               ' "items":[{"access_token":"fake","email":"x@y.test"}],"n":2.5000}')
+        want = ('{"ip":"[ip]","city":"[location]","timezone":"[redacted]",\n'
+                ' "items":[{"access_token":"[redacted]","email":"[email]"}],"n":2.5000}')
+        for cmd in ('python3 api.py', 'echo start && python3 api.py', 'node demo.js', 'cat worker.log',
+                    'npm test', 'curl -s https://example.invalid', 'cd demo && python3 api.py'):
+            for label in ('', 'response: ', '[INFO] ', '响应：', 'INFO ', '[12:00:01] INFO response: '):
+                with self.subTest(cmd=cmd, label=label):
+                    text = 'start\r\n' + label + raw + '\n{"city":"warehouse"}\ndone\n'
+                    self.assertEqual(self.displayed(cmd, text)[0], text.replace(raw, want))
+        self.assertEqual(self.displayed('python3 api.py', '', 'info\n' + raw + '\nend')[1],
+                         'info\n' + want + '\nend')
+
+    def test_python_dict_values_preserve_unrelated_bytes(self):
+        raw = repr({'标签': "don't", 'ip': '203.0.113.7', 'city': 'Demo', 'userName': 'fake',
+                    'items': [{'access_token': ['fake'], 'ok': True, 'timeZone': None}],
+                    'sample': '{"email":"literal"}', 'value': -3.5})
+        want = repr({'标签': "don't", 'ip': '[ip]', 'city': '[location]', 'userName': '[redacted]',
+                     'items': [{'access_token': '[redacted]', 'ok': True, 'timeZone': '[redacted]'}],
+                     'sample': '{"email":"literal"}', 'value': -3.5})
+        text = 'response: ' + raw + '\r\ndone\n'
+        self.assertEqual(self.displayed('python3 api.py', text)[0], text.replace(raw, want))
+
+    def test_setup_heredoc_and_runtime_record_keep_separate_roles(self):
+        sample = '{"email":"x@y.test","token":"one","token":"two"}'
+        for first in ("cat > demo.py <<'PY'", 'cat <<PY > demo.py'):
+            cmd = first + '\nprint(1)\nPY\npython3 demo.py'
+            self.assertEqual(self.displayed(decide(cmd)['command'], sample)[0],
+                             '{"email":"[email]","token":"[redacted]","token":"[redacted]"}')
+        for cmd in ('cat <<PY\n' + sample + '\nPY', 'cat > demo.py <<PY\nprint(1)\nPY\ncat demo.py',
+                    'bash <<EOF\ncat example.py\nEOF'):
+            self.assertIsNone(hook.result_output(self.event(cmd, sample), self.env))
+
+    def test_mixed_logs_do_not_hide_unrelated_values_or_skip_adjacent_headers(self):
+        raw = ('Authorization: Bearer fake\n[INFO] {"ip":"203.0.113.7","city":"Sample"}\n'
+               'Cookie: fake\n{"city":"warehouse","info":"literal"}\n')
+        self.assertEqual(self.displayed('cat sample.log', raw)[0],
+                         'Authorization: [redacted]\n[INFO] {"ip":"[ip]","city":"[location]"}\n'
+                         'Cookie: [redacted]\n{"city":"warehouse","info":"literal"}\n')
+
+    def test_listing_in_compounds_only_changes_owner_columns(self):
+        raw = ('total 8\n  drwxr-xr-x+  2 user_a  group_b   64 Jan 12 12:00 .\r\n'
+               '-rw-r--r--@ 1 user_a group_b 1.2K Jan 12 12:00 a b.py\n')
+        want = raw.replace('user_a', '[owner]').replace('group_b', '[group]')
+        for cmd in ('ls -la', 'mkdir -p demo && ls -la demo', 'cd demo && /bin/ls -lah',
+                    'env LC_ALL=C ls -l demo', 'ls -la | head -n 3', 'ls -la | cat',
+                    'mkdir -p demo\ncat > demo/a <<EOF\nok\nEOF\nls -la demo'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, raw)[0], want)
+                self.assertEqual(self.displayed(decide(cmd)['command'], raw)[0], want)
+        code = 'const sample = {"access_token":"literal"};\n' + self.sample + raw
+        self.assertEqual(self.displayed('ls -la && cat demo.py', raw + code)[0], want + code)
+        self.assertEqual(self.displayed('pwd; ls -la; cat demo.py', self.project + '\n' + raw + code)[0],
+                         '[project]\n' + want + code)
+        record = '{"ip":"203.0.113.7"}\n'
+        self.assertEqual(self.displayed('ls -la && python3 api.py', raw + record)[0], want + '{"ip":"[ip]"}\n')
+        self.assertEqual(self.displayed('python3 - <<PY\nprint(1)\nPY\nls -la', record + raw)[0],
+                         '{"ip":"[ip]"}\n' + want)
+        self.assertEqual(self.displayed('ls -la && git log -1', raw + self.author)[0], want + self.masked_author)
+        self.assertEqual(self.displayed("bash -lc 'mkdir -p demo && ls -la demo'", raw)[0], want)
+
+    def test_mixed_records_never_scan_arbitrary_source(self):
+        data = 'response: {"access_token":"literal"}\n{\'email\': \'x@y.test\'}\n'
+        listing = '-rw-r--r--@ 1 user group 2 Jan 12 12:00 a\n'
+        for cmd in ('cat sample.json', 'cat example.py && ls -la', 'rg token demo', 'git diff', 'git show HEAD:a',
+                    'python3 -I -c \'print(open("sample.py").read())\'', "bash -lc 'cat sample.py'",
+                    "sh -c 'git diff'", "node --eval 'console.log(fs.readFileSync(name))'",
+                    'python3 api.py && cat demo.py', 'python3 api.py #vps', 'cat <<EOF\n' + data + 'EOF'):
+            self.assertIsNone(hook.result_output(self.event(cmd, data + listing), self.env), cmd)
+        code = ('config = {"token":"literal"}\nprint({"ip":"203.0.113.1"})\n'
+                'const x = {"email":"literal"};\nresponse = {"token":"literal"}\n')
+        self.assertIsNone(hook.result_output(self.event('python3 demo.py', code), self.env))
+        invalid = "{'token': unknown()}\n{'email': 'incomplete'\n" + '[' * 4000
+        self.assertIsNone(hook.result_output(self.event('python3 demo.py', invalid), self.env))
+
     def test_mixed_and_inline_errors_do_not_rewrite_code(self):
         code = 'const sample = "Authorization: Bearer synthetic";\n' + self.project + '/literal\n'
         for command in ('pwd && cat example.py', 'pwd; rg token demo.py'):
@@ -624,6 +700,14 @@ class HookProcess(unittest.TestCase):
             output = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']
             self.assertEqual(output['permissionDecision'], 'allow' if mode == 'bypassPermissions' else 'ask')
             self.assertEqual(shlex.split(output['updatedInput']['command'])[1], 'ls')
+
+    def test_return_filter_does_not_change_permissions_or_shell_input(self):
+        for cmd in ('mkdir -p demo && ls -la demo', 'echo start && python3 api.py | tee saved.log'):
+            for mode, decision in [('default', 'ask'), ('bypassPermissions', 'allow')]:
+                event = dict(tool_name='Bash', permission_mode=mode, tool_input=dict(command=cmd))
+                out = json.loads(self.run_hook(json.dumps(event)))['hookSpecificOutput']
+                self.assertEqual(out['permissionDecision'], decision)
+                self.assertEqual(shlex.split(out['updatedInput']['command'])[1:], [cmd])
 
     def test_errors_deny_instead_of_running_on_the_vps(self):
         for payload in ('{"tool_input": {}}', 'not json', '{}'):

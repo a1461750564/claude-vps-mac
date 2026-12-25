@@ -27,7 +27,7 @@
 
 ## 安装与验收
 
-本页针对开发中的 v1.3.0。先在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认版本，或核对双方使用同一份经过审查、包含 `scripts/mac/project_gate.py` 的干净提交。保留 `.git` 供安装器校验。
+本页针对开发中的 v1.3.1。先在[发布页](https://github.com/a1461750564/claude-vps-mac/releases)确认版本，或核对双方使用同一份经过审查、包含 `scripts/mac/project_gate.py` 的干净提交。保留 `.git` 供安装器校验。
 
 **从 v1.2.1 更新**　先按[升级与回退](operations.md#升级部署)退出旧窗口并解除空闲挂载。每台 Mac 上单独备份、更新 `/Library/ClaudeMac/project_gate.py`，再升级共享 VPS。无需新增 Hook 或修改 SSH 授权。更新启动器后，先[核对旧版账号级限制](setup-vps.md#5-cli-设置与全局规则)，再逐台执行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。
 
@@ -138,7 +138,9 @@ scripts/cvm status
 scripts/cvm doctor --deep
 ```
 
-深检要求两端的安装清单完整、版本一致，文件内容、链接目标、属主和权限符合仓库要求，且没有未完成的操作。先核对日常登录、双向 SSH 和 `Bash|Monitor` 路由注册。深检会在 VPS 私有挂载命名空间内实际回连，报告 `/etc/ssh/ssh_config.d/*.conf` 是否存在，再在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。深检还会检查 Git 快照开关，模拟三次 Bash 返回，核对用户名、提交头、路径脱敏和源码保真。1 月和 7 月的提交样例都应按目标时区换算。若失败，先核对 VPS 用户的 `env.TZ` 和时区数据库。对照[独立与三路并发计时](operations.md#hook-耗时排查)，耗时只反映模拟调用。另用全新的临时会话[检查实际注入内容](operations.md#自动注入的上下文)。完成后再运行 `scripts/cvm status`，查看本次深检的 UTC 时间。
+深检要求两端的安装清单完整、版本一致，文件内容、链接目标、属主和权限符合仓库要求，且没有未完成的操作。先核对日常登录、双向 SSH 和 `Bash|Monitor` 路由注册。深检会在 VPS 私有挂载命名空间内实际回连，报告 `/etc/ssh/ssh_config.d/*.conf` 是否存在，再在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。
+
+深检还会检查 Git 快照开关，用虚构数据模拟 Bash 返回，核对用户名、提交头、路径及[混合日志和文件清单脱敏](operations.md#隐私隔离检查)。确认 `ls` 后接的源码保持原文。不要让模型查询真实设备信息或使用真实密钥做对照。1 月和 7 月的提交样例都应按目标时区换算。若时间换算失败，先核对 VPS 用户的 `env.TZ` 和时区数据库。对照[独立与三路并发计时](operations.md#hook-耗时排查)，耗时只反映模拟调用。另用全新的临时会话[检查实际注入内容](operations.md#自动注入的上下文)。完成后再运行 `scripts/cvm status`，查看本次深检的 UTC 时间。
 
 深检还会比较 Mac 项目与 VPS 直登两条入口生成的 CLI 参数，并在检查前后核对 VPS 用户设置中两项旧限制均未启用。使用临时文件[验收 Harness 维护](operations.md#首次验收)，不要直接改动真实规则。更换回连账号、重装桥接、更新 CLI 或调整权限、时区与语言后要重新深检。若 CLI 在检查中自动更新，等版本稳定后重跑。最后按[更新后复检](operations.md#cli-更新后复检)验证真实 Claude 工具和 SSH、Mosh 会话。多开终端前用 [`scripts/cvm sessions`](operations.md#多会话与容量) 查看使用中的项目和内存。
 

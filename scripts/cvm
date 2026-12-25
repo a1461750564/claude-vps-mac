@@ -478,8 +478,9 @@ def status():
 
 
 def valid_privacy(result):
-    return (isinstance(result, dict) and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'bypass'}
-            and result['redaction'] is True
+    return (isinstance(result, dict)
+            and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'mixed_output', 'bypass'}
+            and result['redaction'] is True and result['mixed_output'] is True
             and result['sandbox'] is True and result['vps_limits_off'] is True and result['symlinks'] is True
             and type(result['bypass']) is bool)
 
@@ -494,7 +495,7 @@ def show_deep_result(record, cli, pair):
     print('OK    上次深检 Mac 动态目录沙箱拒绝访问项目外的测试目录。')
     print('OK    上次深检启动器和 VPS 用户设置均未启用原生文件工具的工作目录外读写限制。')
     print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
-    print('OK    上次深检 Mac 时区链接、语言偏好、凭据文件访问限制和 Bash 脱敏样例通过。')
+    print('OK    上次深检 Mac 时区链接、语言偏好、凭据文件保护和 Bash 混合日志、文件属主脱敏样例通过。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -532,8 +533,9 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
         print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
-        print('OK    Mac 时区链接、语言偏好受限，SSHFS 和搜索拒读测试凭据，构建仍可读取，Bash 返回脱敏样例通过')
-        for stage, count in (('PreToolUse', 6), ('PostToolUse', 8), ('parallel', 3)):
+        print('OK    Mac 时区链接、语言偏好受限，SSHFS 和搜索拒读测试凭据，构建仍可读取')
+        print('OK    Bash 混合日志中的 JSON、Python 字典及 ls 属主和属组脱敏，后接源码保持原文')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 11), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):

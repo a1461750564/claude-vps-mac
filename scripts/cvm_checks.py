@@ -338,8 +338,19 @@ def check_result_hook(env, run_hook, zone):
         'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout='[redacted]')}},
         'Git 用户名脱敏自检失败。')
     fixture = '{"ip":"203.0.113.7","access_token":"synthetic","ok":true}'
+    mixed = ('start\nresponse: {"ip":"203.0.113.7","city":"Sample","timezone":"Test/Zone",'
+             '"items":[{"access_token":"synthetic"}]}\n'
+             "{'email': 'sample@example.invalid', 'ok': True}\nend")
+    masked = ('start\nresponse: {"ip":"[ip]","city":"[location]","timezone":"[redacted]",'
+              '"items":[{"access_token":"[redacted]"}]}\n'
+              "{'email': '[email]', 'ok': True}\nend")
+    row = 'total 8\n  -rw-r--r--@ 1 test_user test_group  8 Jan 12 12:00 sample.py\n'
+    safe_row = row.replace('test_user test_group', '[owner] [group]')
     for command, raw, wanted in [
             ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
+            ('echo start && python3 api.py', mixed, masked),
+            ('mkdir -p demo && ls -la demo', row, safe_row),
+            ('ls -la && cat sample.py', row + fixture, safe_row + fixture),
             ('npm test', 'Error: request Authorization: Bearer synthetic', 'Error: request Authorization: [redacted]'),
             ('pwd && cat source.txt', env['MAC_PROJECT_DIR'] + '\n' + fixture, '[project]\n' + fixture),
             ('scutil --get ComputerName', 'Test Host', '[redacted]')]:
@@ -347,8 +358,8 @@ def check_result_hook(env, run_hook, zone):
         output = simulate(command)
         check(output and json.loads(output) == {'hookSpecificOutput': {
             'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout=wanted)}},
-            'Bash 网络、凭据、混合输出或主机身份脱敏自检失败。')
-    response.update(stdout=fixture)
+            'Bash 返回脱敏或源码保真自检失败，模拟命令 ' + command)
+    response.update(stdout=mixed + '\n' + row)
     check(not simulate('git diff'), 'Bash 返回脱敏改写了补丁样例。')
 
 
@@ -412,6 +423,7 @@ def exercise(project, session, peer, token, environment, hook_commands):
     check_project_tools(session, token, env)
     check_failed_command(env)
     privacy['redaction'] = True
+    privacy['mixed_output'] = True
     return disconnect(project, env), privacy, timings
 
 

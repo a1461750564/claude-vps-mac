@@ -76,6 +76,13 @@ CVM_TEST_NAMESPACE=1 python3 -B -m unittest discover -s tests -p 'test_claude_ma
 
 以下按开发阶段保留当时的测试范围和样本。各阶段的“未部署”仅指当轮本地验证，前一版的实机结果见 [v1.1.0 发布前验证](#v110-发布前验证)。
 
+### v1.3.1 · 混合日志与目录清单
+
+- 在 Mac 上用系统 Python 3.9.6 运行上方 `CVM_TEST_SANDBOX=1` 的完整测试，共 384 项，382 项通过。跳过 Linux 挂载命名空间和单独启用的公网测试。另用 Python 3.14.10 运行 56 项 Bash Hook 测试，全部通过。未连接真实 VPS，也未发送模型请求。
+- 用虚构数据在本机运行 Bash、Python 和 `tee`，分别调用实际的前后置 Hook 进程。验证混合日志中的 IP、城市、时区、邮箱和令牌已替换，`ok` 值、源码、管道写出的日志和免确认决定保持原样。清单使用虚构的属主和属组样例，覆盖组合命令、缩进、脚本包装及后接源码。
+- 本地运行深检中的返回检查，分别注入漏脱敏和误改源码，均能报错。线上仍需用安装后的 `scripts/cvm doctor --deep` 和新会话验收。只使用虚构样例，不让模型读取真实账户或查询公网出口。
+- 与 `fdc33a0` 交替运行系统 Python `-I -S -B`，各预热 2 次、测 20 次。单次 Hook 进程总耗时中位数（毫秒）为 `git status` 调用前 48.57 → 48.98，`pwd` 返回 47.53 → 48.33，100 KiB 源码 48.41 → 48.50，标准 JSON 48.14 → 48.95，混合日志 48.75 → 49.98，Python 字典 47.78 → 49.06，`mkdir -p demo && ls -la demo` 48.59 → 50.89。只测本机模拟事件，未包含 CLI、工具执行和 SSH。
+
 ### v1.3.0 · 本机隐私和工具返回开发版
 
 - 在本机用 `CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests` 运行 376 项，374 项通过，跳过需要 Linux 的挂载命名空间和需单独启用的公网访问。未连接 VPS，未运行线上深检或真实 Claude 对话。
