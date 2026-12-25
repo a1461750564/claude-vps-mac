@@ -62,7 +62,7 @@ CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest dis
 CVM_TEST_SANDBOX=1 CVM_TEST_PUBLIC_NETWORK=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests -p test_project_gate.py -k public_network -v
 ```
 
-另在允许普通用户创建用户和挂载命名空间的独立 Linux 测试环境，用普通账号运行以下测试。它用临时目录验证私有挂载视图，并在隔离后用临时用户配置运行 `ssh -G`，不发起网络连接。另启动两个隔离进程，核对第二次启动时能识别第一条会话。实际 SSHFS 仍需两端联测。
+另在允许普通用户创建用户和挂载命名空间的独立 Linux 测试环境，用普通账号运行以下测试。它用临时目录验证私有挂载视图、隔离后读写挂载目录外的模拟用户规则文件和进程退出后的清理，并在隔离后用临时用户配置运行 `ssh -G`，不发起网络连接。另启动两个隔离进程，核对第二次启动时能识别第一条会话。实际 SSHFS 仍需两端联测。
 
 ```bash
 CVM_TEST_NAMESPACE=1 python3 -B -m unittest discover -s tests -p 'test_claude_mac.py'
@@ -75,6 +75,14 @@ CVM_TEST_NAMESPACE=1 python3 -B -m unittest discover -s tests -p 'test_claude_ma
 ## 本地验证结果
 
 以下按开发阶段保留当时的测试范围和样本。各阶段的“未部署”仅指当轮本地验证，前一版的实机结果见 [v1.1.0 发布前验证](#v110-发布前验证)。
+
+### v1.3.0 · 本机隐私和工具返回开发版
+
+- 在本机用 `CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests` 运行 376 项，374 项通过，跳过需要 Linux 的挂载命名空间和需单独启用的公网访问。未连接 VPS，未运行线上深检或真实 Claude 对话。
+- 比较启动器交给 CLI 的参数，覆盖 Mac 双机、新开、续接、自定义提示和 VPS 非项目入口。核对两个入口均未添加文件读写限制，手动指定的 `--settings` 原样传入，设置文件内容未复制到命令行。向导保留个人权限，深检识别旧版限制、参数异常和过期的通过记录。Linux 私有挂载与真实 Claude 文件读写仍待[验收](operations.md#首次验收)。
+- 真实 macOS 沙箱验证了时区链接、常用语言偏好、指定时区冬夏偏移和定位服务注册入口的拒绝策略。没有请求真实定位。测试项目中的 SFTP 拒读受保护文件及指向它的链接，拒写 `.env`，模板可读。真实 `rg` 遍历只返回模板。普通程序仍能加载虚构的项目配置。离线 npm、npx、Python venv 安装和临时 Git 提交均通过。
+- 以虚构数据验证命令调用前拒绝、网络 JSON、日志、组合命令、认证头、源码与补丁保真。真实 Mac 进程守护在失败命令退出码为 17 时仍过滤最终标准错误，测试覆盖大输出、末行无换行、断连、管道和重定向。深检的跨机部分使用本地替身，等部署后再逐台验收。
+- 以 `7af7efb` 为对照，Mac 系统 Python 用 `-I -S` 交替启动新旧 Hook，每项各预热两次、测量 20 次。单次进程总耗时中位数为 `git status` 调用前 50.69 → 51.06 ms，`pwd` 返回 50.19 → 49.75 ms，约 100 KB 的 `cat` 返回 48.24 → 49.07 ms，小型 Python JSON 返回 50.23 → 50.83 ms。仅测本地模拟事件，未计真实 CLI 调度、SSH、工具本身和网络时间。
 
 ### v1.2.1 · 受限回连开发版
 

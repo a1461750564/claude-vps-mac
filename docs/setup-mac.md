@@ -49,6 +49,14 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 
 每次正常启动仅从 Mac [全局 Git 配置](https://git-scm.com/docs/git-config)提取 `user.name` 和 `user.email`。项目自己的配置优先，缺少有效署名时 Git 会要求补齐。项目命令能读到署名，真实提交也会包含它。不会复制个人凭据、签名密钥、全局钩子或其他 Git 选项。依赖这些设置的流程需单独核对。
 
+回连沙箱限制读取本机 `/etc/localtime` 及其 `/private` 路径、全局偏好和定位服务的注册入口。保留时区数据库供 `TZ` 换算。Mac 日常终端、系统设置和网络路由不变。用系统偏好读取应用语言的项目要在临时目录核对实际行为。
+
+### 凭据文件
+
+v1.3.0 的 SFTP 和搜索沙箱按文件名限制数据读取和写入，覆盖项目内各级目录。包含 `.env`、`.env.local`、`.env.development`、`.env.production`、`.env.test`、`.env.staging` 及后四项的 `.local` 后缀、`.npmrc`、`.pypirc`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。文件名仍可能出现在目录列表和 Git 状态中。`.env.example`、`.env.template` 和 `.pub` 文件照常可读。
+
+在普通 Mac 终端管理真实配置，给 Claude 提供不含真实值的模板。受保护文件即使只包含占位值，原生文件工具也无法正常读写。项目内构建、测试和自定义脚本仍可读取这些文件。不要将密钥存入源码、日志或模板，也不要依赖文件名规则保护其他命名、硬链接或 Git 历史里的副本。
+
 macOS 系统手册已标记 `sandbox-exec` 弃用。程序缺失、策略加载失败或目录隔离自检失败时拒绝启动。不要通过取消强制命令解决兼容问题。
 
 ## 2. 授权 VPS 公钥

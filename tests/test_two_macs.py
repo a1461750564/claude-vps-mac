@@ -274,7 +274,7 @@ class TwoMacs(unittest.TestCase):
                 mock.patch.object(launcher, 'mount_project') as mount, mock.patch.object(launcher, 'mounts', return_value={}), \
                 mock.patch('runpy.run_path', return_value=vars(launcher)):
             result = checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='2.1.358', environment={}))
-        self.assertIs(result['privacy']['file_tools'], True)
+        self.assertIs(result['privacy']['vps_limits_off'], True)
         self.assertIs(result['privacy']['symlinks'], True)
         links.assert_called_once_with(session, token)
         mount.assert_called_once_with(project, session, peer)
@@ -357,7 +357,8 @@ os.execv = local_ssh
 SSH_CONFIG = pathlib.Path(%r)
 def local_ssh(_, argv):
     args = shlex.split(argv[-1])
-    assert args[0] == 'cvm-tool-v2:' + 'd' * 64 and args[3] == args[5] == %r
+    protocol = 'cvm-search-v3:' if args[6].startswith('exec rg ') or args[6].endswith('cat source.txt') else 'cvm-tool-v2:'
+    assert args[0] == protocol + 'd' * 64 and args[3] == args[5] == %r
     os.chdir(pathlib.Path.home() / argv[-2])
     os.execvpe('/bin/bash', ['bash', '-c', args[6].replace(args[5], os.getcwd())], os.environ)
 os.execv = local_ssh

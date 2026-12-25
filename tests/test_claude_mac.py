@@ -14,6 +14,7 @@ from helpers import Exec, ROOT, load
 
 claude_mac = load('scripts/vps/claude-mac.py', 'claude_mac')
 PEER = 'a' * 64
+LIMITS = {'blockReadsOutsideWorkingDirectories': True, 'blockWritesOutsideWorkingDirectories': True}
 HINT = ['--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。']
 
 
@@ -90,6 +91,49 @@ class StateDirectory(unittest.TestCase):
 
     def test_prompt_flag_after_option_terminator_is_user_text(self):
         self.run_project_session(False, '--', '--append-system-prompt')
+        self.run_project_session(False, '--', '--settings', 'example', '--add-dir')
+
+    def test_direct_vps_preserves_arguments_without_project_settings_or_checks(self):
+        for options in ([], ['-c'], ['--settings', 'personal.json', '--add-dir', 'other']):
+            with self.subTest(options=options), mock.patch('sys.argv', ['claude-mac', *options]), \
+                    mock.patch('os.geteuid', return_value=1000), mock.patch('os.chdir'), \
+                    mock.patch.object(claude_mac, 'check_routing') as check, \
+                    mock.patch('os.execve', side_effect=Exec) as execute:
+                with self.assertRaises(Exec):
+                    claude_mac.main()
+                check.assert_not_called()
+                cli, argv, env = execute.call_args.args
+                self.assertEqual(argv, [cli, *options])
+                self.assertNotIn('MAC_PROJECT_MOUNT', env)
+
+    def test_project_passes_personal_settings_without_adding_or_overriding_permissions(self):
+        permissions = {'defaultMode': 'bypassPermissions', 'allow': ['Read(./src/**)'], 'deny': ['Read(./.env)']}
+        for values in ({}, LIMITS, dict.fromkeys(LIMITS, False)):
+            content = json.dumps({'permissions': {**permissions, **values}}, indent=2)
+            self.run_project_session(False, '-c', '--settings', content)
+            self.run_project_session(False, '--settings=' + content, '--system-prompt=custom', hint=False)
+
+    def test_project_passes_settings_file_by_path_and_never_copies_content_into_arguments(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / 'settings.json'
+            content = json.dumps({'env': {'CUSTOM': 'private-sample' + 'x' * 140000}})
+            source.write_text(content)
+            self.run_project_session(False, '--settings', str(source), '--resume', 'sample')
+            self.run_project_session(False, '--settings=' + str(source), '--version')
+            self.assertEqual(source.read_text(), content)
+            self.assertEqual(list(Path(tmp).iterdir()), [source])
+
+    def test_invalid_or_ambiguous_project_settings_stop_launch(self):
+        for options in (['--settings', '{}', '--settings={}'], ['--settings'], ['--settings={"permissions":null}'],
+                        ['--add-dir', 'outside'], ['--add-dir=outside'],
+                        ['--settings', '{"permissions":{"additionalDirectories":["/tmp"]}}']):
+            with self.subTest(options=options), self.assertRaises(RuntimeError):
+                claude_mac.cli_command('cli', options, project=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'settings.json'
+            path.write_text(json.dumps({'x': 'x' * (2 * 1024 * 1024)}))
+            with self.assertRaisesRegex(RuntimeError, '2 MiB'):
+                claude_mac.cli_command('cli', ['--settings', str(path)], project=True)
 
     def test_resume_keeps_cli_snapshot_default_and_respects_explicit_override(self):
         for options in [('--continue',), ('--resume', 'example-session'),
@@ -153,13 +197,13 @@ class Routing(unittest.TestCase):
     def test_template_requires_supported_cli(self):
         cli = self.home / 'test-cli'
         with mock.patch.dict(os.environ, HOME=str(self.home)):
-            for version in ('2.1.295', '2.2.0', '2.1.294', 'unknown'):
+            for version in ('2.1.314', '2.2.0', '2.1.313', 'unknown'):
                 cli.write_text('#!/bin/sh\ntest "$1" = --version || exit 1\necho "' + version + ' (Claude Code)"\n')
                 cli.chmod(0o700)
-                if version in ('2.1.295', '2.2.0'):
+                if version in ('2.1.314', '2.2.0'):
                     claude_mac.check_routing(str(cli))
                 else:
-                    with self.assertRaisesRegex(RuntimeError, '2.1.295'):
+                    with self.assertRaisesRegex(RuntimeError, '2.1.314'):
                         claude_mac.check_routing(str(cli))
 
     def test_failed_silent_and_timed_out_hooks_cannot_pass_preflight(self):
@@ -198,9 +242,8 @@ class Routing(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'Monitor'):
                 claude_mac.check_routing(str(cli))
             cli.write_text('#!/bin/sh\necho "2.1.296 (Claude Code)"\n')
-            with mock.patch('sys.stderr', new_callable=io.StringIO) as err:
-                self.assertEqual(claude_mac.check_routing(str(cli)), 'Bash')
-                self.assertIn('Monitor', err.getvalue())
+            with self.assertRaisesRegex(RuntimeError, '2.1.314'):
+                claude_mac.check_routing(str(cli))
             self.settings.write_text(self.template)
             self.hook.write_text(self.hook.read_text().replace('event = json.load(sys.stdin)',
                                  "event = json.load(sys.stdin)\n        if event.get('tool_name') == 'Monitor': return"))
@@ -440,9 +483,12 @@ from pathlib import Path
 launcher = runpy.run_path(sys.argv[1])
 root = Path.cwd()
 identity = (os.getuid(), os.getgid())
-launcher['private_projects'](root)
+launcher['enter_project'](root)
 assert identity == (os.getuid(), os.getgid())
 assert list(root.parent.iterdir()) == [root]
+rules = root.parent.parent / '.claude/CLAUDE.md'
+assert rules.read_text() == 'original'
+rules.write_text('updated')
 assert Path('file').read_text() == root.name
 assert not (root.parent / sys.argv[2] / 'file').exists()
 Path('result').write_text(root.name)
@@ -462,11 +508,16 @@ assert 'hostname 100.64.0.2' in result.stdout.splitlines()
                 project.mkdir(parents=True)
                 (project / 'file').write_text(project.name)
             for project, other in zip(projects, reversed(projects)):
+                rules = config.parent / '.claude/CLAUDE.md'
+                rules.parent.mkdir(exist_ok=True)
+                rules.write_text('original')
                 subprocess.run([sys.executable, '-I', '-B', '-c', program, claude_mac.__file__, other.name,
                                 ROOT / 'scripts/vps/mac-project.py', config],
                                cwd=project, timeout=15, check=True)
+                self.assertEqual(rules.read_text(), 'updated')
                 self.assertEqual((project / 'result').read_text(), project.name)
                 self.assertTrue((other / 'file').is_file())
+                self.assertEqual(set(project.parent.iterdir()), set(projects))
 
 
 class MountOptions(unittest.TestCase):
@@ -489,7 +540,7 @@ class SessionEnv(unittest.TestCase):
     base = {'PATH': '/home/claude/.local/bin:/usr/bin', 'HOME': '/home/claude'}
 
     def test_automatic_prompt_is_only_the_command_hint_and_absent_from_example(self):
-        self.assertEqual(claude_mac.project_command('claude', []), ['claude', *HINT])
+        self.assertEqual(claude_mac.cli_command('claude', [], project=True), ['claude', *HINT])
         sample = (ROOT / 'examples/CLAUDE.md').read_text().lower()
         for marker in ('mac', 'vps', 'ssh', 'hook', '挂载', '设备'):
             self.assertNotIn(marker, sample)

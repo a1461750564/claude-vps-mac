@@ -242,6 +242,8 @@ class Guard(unittest.TestCase):
             self.assertIn('禁用', blocked.stderr)
         settings.write_text('{"env":{"CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS":"0"}}')
         self.assertIn('Git 快照', invoke(mac_project.CHECK, 'peer').stderr)
+        settings.write_text('{"permissions":{"additionalDirectories":["/tmp"]}}')
+        self.assertIn('permissions.additionalDirectories', invoke(mac_project.CHECK, 'peer').stderr)
         settings.write_text('{"includeGitInstructions":true}')
         self.assertEqual(invoke(mac_project.CHECK, 'peer').stdout, 'peer\n')
 
@@ -260,6 +262,39 @@ class Guard(unittest.TestCase):
     def test_stdin_passes_through(self):
         result = subprocess.run(self.guard('cat'), input='hello\n', capture_output=True, text=True, timeout=20)
         self.assertEqual(result.stdout, 'hello\n')
+
+    def test_failed_routed_diagnostics_filter_only_final_stderr_without_losing_exit_status(self):
+        script = """export MAC_PROJECT_DIR="$PWD"
+python3 -I -c 'import os, sys
+print("Authorization: Bearer stdout")
+sys.stderr.write("  File " + chr(34) + "/Users/demo/src/test.py" + chr(34) + "\\n")
+sys.stderr.write("    print(\\"/Users/demo\\")\\n")
+sys.stderr.write("x\\n" * 80000)
+sys.stderr.write("Error: request Authorization: Bearer synthetic")
+sys.exit(17)'"""
+        result = subprocess.run(self.guard(script), capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 17, result.stderr[:300])
+        self.assertEqual(result.stdout, b'Authorization: Bearer stdout\n')
+        self.assertEqual(result.stderr, b'  File "~/src/test.py"\n    print("/Users/demo")\n' +
+                         b'x\n' * 80000 + b'Error: request Authorization: [redacted]')
+        for tail in (' 2>&1 | cat', ' 2> raw.txt; cat raw.txt'):
+            script = 'export MAC_PROJECT_DIR="$PWD"\npython3 -c \'import sys;sys.stderr.write("Cookie: synthetic")\''
+            result = subprocess.run(self.guard(script + tail), capture_output=True, timeout=10, check=True)
+            self.assertEqual((result.stdout, result.stderr), (b'Cookie: synthetic', b''))
+
+    def test_guard_cleans_up_while_a_partial_error_is_buffered(self):
+        script = """export MAC_PROJECT_DIR="$PWD"
+python3 -c 'import os, time
+os.write(2, b"Authorization: Bearer synthetic")
+print(os.getpid(), flush=True)
+time.sleep(20)'"""
+        proc = subprocess.Popen(self.guard(script), stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        pid = int(proc.stdout.readline())
+        proc.stdout.close()
+        _, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 129)
+        self.assertNotIn(b'synthetic', err)
+        self.wait_gone(pid)
 
     def test_unavailable_mac_timezone_or_locale_stops_before_running_bash(self):
         for env in (dict(ENV, TZ='Invalid/Nowhere'), dict(ENV, LANG='zz_ZZ.UTF-8', LC_ALL='zz_ZZ.UTF-8')):

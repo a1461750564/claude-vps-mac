@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import selectors
 import shlex
 import struct
@@ -22,9 +23,20 @@ gate = load('scripts/mac/project_gate.py', 'project_gate')
 bridge = load('scripts/vps/mac-project.py', 'gate_bridge')
 launcher = load('scripts/vps/claude-mac.py', 'gate_launcher')
 checks = load('scripts/cvm_checks.py', 'gate_checks')
+mac_rg = load('scripts/vps/mac-rg.py', 'gate_rg')
+mac_run = load('scripts/vps/mac-run.py', 'gate_run')
+hook = load('scripts/vps/route-bash-hook.py', 'gate_hook')
 
 
 class Gate(unittest.TestCase):
+    def test_private_filenames_agree_across_standalone_scripts(self):
+        protected = set(mac_rg.PRIVATE_GLOB[2:-1].split(','))
+        profile = re.search(r'#"([^"]+)"', gate.FILES)[1]
+        public = {'.env.template', '.env.example', 'id_rsa.pub', 'src.py', 'app.env', '.env.local.local'}
+        for name in protected | public:
+            self.assertEqual(bool(re.search(profile, '/project/sub/' + name)), name in protected, name)
+            self.assertEqual(bool(re.fullmatch(hook.PRIVATE_FILE, name)), name in protected, name)
+
     def test_unavailable_or_ineffective_sandbox_never_grants(self):
         for cause in (FileNotFoundError(), mock.Mock(returncode=1, stderr=b'failure')):
             with tempfile.TemporaryDirectory() as tmp, mock.patch('subprocess.run', side_effect=[cause]), \
@@ -465,7 +477,9 @@ for argv in (['/usr/bin/open', '-h'], ['/usr/bin/osascript', '-e', 'return 1']):
     except PermissionError: continue
     raise RuntimeError(argv)
 check = ctypes.CDLL('/usr/lib/system/libsystem_sandbox.dylib').sandbox_check
+check.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int]
 assert check(os.getpid(), b'appleevent-send', 0) == 1
+assert check(os.getpid(), b'mach-lookup', 2, b'com.apple.locationd.registration') == 1
 print('ok')
 """
         with gate.grant(self.root, self.state) as token:
@@ -826,6 +840,79 @@ printf keep > "$TMPDIR/marker"
         self.assertTrue(actual['clean'])
         self.assertTrue(actual['workspace'])
         self.assertFalse(actual['readable'])
+        self.assertTrue(actual['private_defaults'])
+
+    def test_host_time_zone_is_private_but_selected_zone_and_locale_work(self):
+        with gate.grant(self.root, self.state) as token:
+            self.assertEqual(self.routed(token, """
+export TZ=America/Los_Angeles
+test "$(date -r 1768478400 +%z)" = -0800
+test "$(date -r 1784116800 +%z)" = -0700
+test "$(locale charmap)" = UTF-8
+for f in /private/etc/localtime /etc/localtime; do
+    if readlink "$f" >/dev/null || cat "$f" >/dev/null; then exit 9; fi
+done
+for key in AppleLanguages AppleLocale; do
+    if defaults read -g "$key" >/dev/null; then exit 10; fi
+done
+echo ok
+"""), b'ok\n')
+
+    def test_sensitive_files_visible_to_build_but_not_sftp_or_search(self):
+        (self.root / 'sub').mkdir()
+        hidden = ['.env', 'sub/.env.local', 'sub/.env.production', '.npmrc', '.pypirc', 'id_ed25519']
+        allowed = ['.env.template', 'sub/.env.example', 'data.json', 'id_ed25519.pub']
+        for name in hidden + allowed:
+            (self.root / name).write_text('synthetic')
+        (self.root / 'alias').symlink_to('.env')
+        with gate.grant(self.root, self.state) as token:
+            self.assertEqual(self.routed(token, 'cat .env'), b'synthetic')
+            search = gate.sandbox(self.root, self.work, [sys.executable, '-IB', '-c', """
+import sys
+for path in sys.argv[1:]:
+    try:
+        with open(path) as f: assert f.read() == 'synthetic'
+    except PermissionError:
+        continue
+    print(path)
+""", *hidden, 'alias', *allowed], search=True)
+            self.assertEqual(subprocess.check_output(search, env=self.env, cwd=self.root, text=True).splitlines(), allowed)
+            server = self.channel(token, self.root)
+            self.sftp(server, struct.pack('>BI', 1, 3))
+            path = os.fsencode(self.root / '.env')
+            write = self.sftp(server, struct.pack('>BII', 3, 1, len(path)) + path + struct.pack('>II', 2, 0))
+            self.assertEqual((write[0], write[5:9]), (101, struct.pack('>I', 3)))
+            self.assertEqual((self.root / '.env').read_text(), 'synthetic')
+            for name in hidden + ['alias', '/private/etc/localtime', '/etc/localtime'] + allowed:
+                path = os.fsencode(self.root / name)
+                reply = self.sftp(server, struct.pack('>BII', 3, 2, len(path)) + path + struct.pack('>II', 1, 0))
+                self.assertEqual(reply[0], 102 if name in allowed else 101, name)
+                if name not in allowed:
+                    self.assertEqual(reply[5:9], struct.pack('>I', 3), name)
+            server.communicate(timeout=5)
+
+    def test_actual_search_walk_and_failed_command_probe(self):
+        with gate.grant(self.root, self.state) as token:
+            (self.root / '.env').write_text('marker private')
+            (self.root / '.env.example').write_text('marker public')
+            (self.root / 'alias').symlink_to('.env')
+            args = ['UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+            _, command, _ = mac_rg.plan(str(self.root), '/mount', '/mount',
+                                        ['--hidden', '--no-filename', '-g', '.env*', '-F', 'marker', '.'], {})
+            result = self.run_gate('cvm-search-v3', bridge.VERIFY + bridge.GUARD, str(self.root), command, *args)
+            self.assertEqual(result, b'marker public\n')
+            self.run_gate('cvm-search-v3', bridge.VERIFY + bridge.GUARD, str(self.root),
+                          'test -f .env && ! cat alias && ! cat "$GIT_CONFIG_GLOBAL"', *args)
+            original_run = subprocess.run
+
+            def local_transport(argv, **kwargs):
+                _, script = mac_run.plan(str(self.root), '/mount', '/mount', argv[1])
+                request = ['cvm-tool-v2', self.account.pw_name, self.account.pw_dir, str(self.root),
+                           bridge.VERIFY + bridge.GUARD, str(self.root), script, *args]
+                return original_run(gate.plan(request, self.account, self.root, self.work), cwd=self.root, **kwargs)
+
+            with mock.patch.object(checks.subprocess, 'run', side_effect=local_transport):
+                checks.check_failed_command(self.env)
 
 
     def test_actual_sftp_reads_and_writes_only_inside(self):

@@ -285,7 +285,7 @@ class Main(unittest.TestCase):
             module.return_value.load_config.return_value = config
             module.return_value.check_login.return_value = ('OK', 'daily')
             module.return_value.route_status.return_value = ('OK', 'utun1')
-            deep.return_value = {'sandbox': True, 'file_tools': True, 'symlinks': True, 'bypass': True}
+            deep.return_value = {'sandbox': True, 'vps_limits_off': True, 'symlinks': True, 'redaction': True, 'bypass': True}
             data = cvm.payload('mac', False, False)
             self.assertEqual(cvm.apply(data), 0)
             report['manifest']['commit'] = data['commit']

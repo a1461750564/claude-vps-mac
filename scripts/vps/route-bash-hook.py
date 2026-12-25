@@ -167,6 +167,8 @@ def programs(command):
                 index = actual
                 word = words[index]
             program = word
+            if os.path.basename(word) in FILE_READERS:
+                check_read(words, index)
             if os.path.basename(word) in INTERPRETERS:
                 program = '-'  # Inline code or stdin unless a script file follows.
                 for argument in words[index + 1:]:
@@ -178,6 +180,41 @@ def programs(command):
             found.append((restore_punctuation(word), restore_punctuation(program)))
             expecting = False
     return found
+
+
+FILE_READERS = {'cat', 'head', 'tail', 'less', 'more', 'bat', 'sed', 'awk', 'grep', 'rg', 'jq'}
+PRIVATE_FILE = (r'(?:\.env(?:\.local|\.(?:development|production|test|staging)(?:\.local)?)?|'
+                r'\.npmrc|\.pypirc|id_rsa|id_ed25519|id_ecdsa|id_dsa)')
+
+
+def check_read(words, index):
+    """Refuse explicit file dumps, not build inputs, search terms or shell data."""
+    reader = os.path.basename(words[index])
+    pattern = reader in ('sed', 'awk', 'grep', 'rg', 'jq')
+    redirect = skip = False
+    for arg in words[index + 1:]:
+        if arg and set(arg) <= set('();&|'):
+            break
+        if skip:
+            skip = False
+        elif arg in ('-g', '--glob', '--iglob', '-n', '-m', '-A', '-B', '-C') and (
+                reader in ('grep', 'rg') and arg != '-n' or reader in ('head', 'tail') and arg == '-n'):
+            skip = True
+        elif arg in ('-e', '--regexp', '-f', '--file', '--files'):
+            pattern = False
+            skip = arg in ('-e', '--regexp')
+        elif arg == '<':
+            redirect = True
+        elif arg.startswith(('>', '<<')):
+            skip = True
+        elif arg.startswith('-'):
+            if arg.startswith(('-e', '--regexp=')):
+                pattern = False
+        elif pattern and not redirect:
+            pattern = False
+        elif (arg in ('$GIT_CONFIG_GLOBAL', '${GIT_CONFIG_GLOBAL}')
+              or re.fullmatch(PRIVATE_FILE, os.path.basename(arg))):
+            raise Refused('项目会话不直接展示凭据文件或 Git 署名配置，请使用公开模板或检查变量是否已设置。')
 
 
 def vps_only(program, environ):
@@ -281,6 +318,12 @@ def decide(event, environ):
     return dict(tool_input, command=shlex.quote(MAC_RUN) + ' ' + shlex.quote(command))
 
 
+def file_dump(code):
+    """An inline interpreter may be displaying a JSON file as source."""
+    return re.search(r'\b(?:open\(|read_text\(|read_bytes\(|readFileSync\(|readFile\(|fileinput\.|'
+                     r'sys\.stdin\.read\(|process\.stdin\b)', code) is not None
+
+
 def producer(args):
     """Only opt in producers whose output has a known metadata format."""
     start = next((i for i, arg in enumerate(args) if not ASSIGNMENT.match(arg)), len(args))
@@ -293,6 +336,15 @@ def producer(args):
     args = args[pos + 1:]
     if name in ('cd', 'true', 'false'):
         return None
+    if name in ('cat', 'head', 'tail', 'grep', 'rg') and args and args[-1].endswith(('.log', '.jsonl')):
+        # Never interpret source mixed into a list of logs as diagnostics.
+        targets = [arg for arg in args if not arg.startswith('-')]
+        if name in ('grep', 'rg') and '-e' not in args and '--regexp' not in args:
+            targets = targets[1:]
+        elif name in ('head', 'tail') and '-n' in args and targets and targets[0].isdigit():
+            targets = targets[1:]
+        if targets and all(path.endswith(('.log', '.jsonl')) for path in targets):
+            return 'log'
     if name == 'git':
         i = 0
         while i < len(args) and args[i].startswith('-'):
@@ -327,13 +379,20 @@ def producer(args):
             return 'config'
         if sub in ('remote', 'rev-parse', 'worktree', 'status', 'branch', 'ls-files'):
             return 'paths'
+    if name in ('realpath', 'readlink', 'ls', 'stat') and any(
+            arg in ('/etc/localtime', '/private/etc/localtime') for arg in args):
+        return 'private'
     if name in ('pwd', 'realpath', 'readlink', 'which', 'ls', 'type', 'dirname', 'du', 'stat'):
         return 'paths'
     if name == 'find' and not set(args).intersection(('-exec', '-execdir', '-ok', '-okdir')):
         return 'paths'
-    if name in ('whoami', 'hostname', 'id') or (name == 'uname' and args == ['-n']):
+    if (name in ('whoami', 'hostname', 'id', 'logname', 'who', 'w', 'dscl', 'ioreg', 'system_profiler')
+            or name == 'uname' and any(re.fullmatch('-[a-zA-Z]*[an][a-zA-Z]*', arg) for arg in args)
+            or name == 'defaults' and args[:1] in (['read'], ['read-type'], ['find'])
+            or name == 'scutil' and '--get' in args
+            or name == 'sysctl' and any('hostname' in arg or 'hostuuid' in arg for arg in args)):
         return 'private'
-    if name in ('ifconfig', 'ipconfig'):
+    if name in ('ifconfig', 'ipconfig', 'networksetup', 'netstat', 'route', 'arp', 'scutil'):
         return 'network'
     if name in ('set', 'export') and (not args or args == ['-p']):
         return 'environment'
@@ -344,7 +403,16 @@ def producer(args):
         variables = [re.fullmatch(r'\$\{?([A-Za-z_]\w*)\}?', arg) for arg in values]
         if variables and all(variables):
             return variable_kind([var[1] for var in variables])
-    if name in INTERPRETERS or name in ('curl', 'wget'):
+    if name in ('curl', 'wget'):
+        return 'http'
+    if name in INTERPRETERS:
+        if name in ('python', 'python3', 'node') and len(args) == 2 and args[0] in ('-c', '-e'):
+            code = restore_punctuation(args[1])
+            if file_dump(code):
+                return 'source'
+            if re.fullmatch(r'(?:import [\w.]+;\s*)?(?:print|console\.log)\('
+                            r'(?:socket\.gethostname|platform\.node|getpass\.getuser|os\.hostname|os\.userInfo)\(\)\);?', code):
+                return 'private'
         return 'frames'
     if (name in ('make', 'cmake', 'xcodebuild', 'pytest', 'tox', 'tsc', 'vite', 'vitest', 'jest')
             or name in ('npm', 'pnpm', 'yarn', 'bun', 'go', 'cargo', 'swift')
@@ -374,7 +442,15 @@ def output_kind(command):
             if len(argv) != 2 or argv[0] != MAC_RUN:
                 return 'source'
             command = argv[1]
-    if is_vps_command(command) or '<<' in command or '$(' in command or '`' in command:
+    if is_vps_command(command) or '$(' in command or '`' in command:
+        return 'source'
+    if '<<' in command:
+        # Do not parse heredoc bodies. A single interpreter printing JSON
+        # is still a structured producer; a literal cat heredoc is source.
+        if not file_dump(command) and re.fullmatch(
+                r"\s*(?:python3?|node|ruby|perl)\s+(?:-\s+)?<<\s*['\"]?(\w+)['\"]?\s*\n.*\n\1\s*",
+                command, re.DOTALL):
+            return 'frames'
         return 'source'
     words = tokens(command)
     # Date/locale only join known identity queries. Do not classify arbitrary
@@ -406,6 +482,11 @@ def output_kind(command):
         if not args:
             continue
         if piped and '<' not in args:
+            if kinds == {'http'} and token == ';' and end == len(words) - 1 and args[0] == 'jq' and (len(args) == 2 or
+                    len(args) == 3 and args[1] in ('-r', '-c', '--raw-output')):
+                if re.fullmatch(r'\.(?:city|country|region|loc|lat|lon|timezone|hostname|access_token|token)', args[-1]):
+                    return 'private'
+                continue
             if (args[0] in ('head', 'tail') and re.fullmatch(r'(?:-n ?\d+|-\d+)?', ' '.join(args[1:]))
                     and not (args[0] == 'tail' and kinds.intersection(('show', 'patch', 'named-patch')))):
                 continue
@@ -425,6 +506,8 @@ def output_kind(command):
                 for arg in args):
             kind = 'patch' if kind == 'history' else 'named-patch'
         if kind == 'source':
+            if words[0] == 'pwd' and words[1] in (';', '&&') and kinds == {'paths'}:
+                return 'leading-pwd'
             return kind  # A compound command can include arbitrary source text.
         if kind:
             kinds.add(kind)
@@ -573,6 +656,67 @@ def git_identity(line, kind):
     return re.sub(r'^[^<\r\n]+(?= <[^<>]*> \d+ [+-]\d{4}[\r\n]*$)', '[name]', line)
 
 
+def address(value):
+    """Only a whole address, never a version substring or a code literal."""
+    if len(value) > 80 or not (value.count('.') == 3 or value.count(':') >= 2):
+        return value
+    from ipaddress import ip_address
+    try:
+        parsed = ip_address(value.split('%', 1)[0])
+    except ValueError:
+        return value
+    return value if parsed.is_loopback or parsed.is_unspecified else '[ip]'
+
+
+def structured(text, environ):
+    """Replace only selected JSON values. Preserve unrelated bytes, including number spelling."""
+    try:
+        json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    # Consume each whole string, including string values with escaped quotes.
+    # Only a string followed by a colon is a field name in validated JSON.
+    fields = re.compile(r'("(?:[^"\\]|\\.)*")(\s*:\s*)?')
+    decoder = json.JSONDecoder()
+    network = re.search(r'(?i)"(?:ip|ip_address|ipv[46]|public_ip|client_ip)"\s*:|'
+                        r'"(?:query|origin)"\s*:\s*"[0-9a-f:.]+"', text)
+    pieces, start = [], 0
+    for match in fields.finditer(text):
+        if match[2] is None or match.start() < start:
+            continue
+        raw_key = match[1]
+        name = json.loads(raw_key) if '\\' in raw_key else raw_key[1:-1]
+        key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
+        if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
+                     r'authorization|cookies?|set_cookie|ssh_connection|ssh_client|ssh_auth_sock)$', key):
+            shown = '[redacted]'
+        elif key in ('ip', 'ip_address', 'ipv4', 'ipv6', 'public_ip', 'client_ip', 'local_ip',
+                     'remote_ip', 'x_forwarded_for', 'x_real_ip'):
+            shown = '[ip]'
+        elif key in ('mac', 'mac_address', 'hostname', 'host_name', 'computername', 'computer_name',
+                     'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'username', 'user_name',
+                     'realname', 'real_name', 'timezone', 'time_zone', 'apple_locale', 'apple_languages',
+                     'applelocale', 'applelanguages', 'locale', 'email'):
+            shown = '[email]' if key == 'email' else '[redacted]'
+        elif network and key in ('city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location',
+                                  'latitude', 'longitude', 'lat', 'lon', 'postal', 'zip', 'isp', 'org', 'asn'):
+            shown = '[location]'
+        elif key in ('origin', 'query', 'address', 'cwd', 'home', 'pwd', 'tmpdir', 'path', 'url'):
+            if text[match.end()] != '"':
+                continue
+            value, end = decoder.raw_decode(text, match.end())
+            shown = (address(value) if key in ('origin', 'query', 'address')
+                     else display_text(value, environ, 'paths'))
+            if shown == value:
+                continue
+        else:
+            continue
+        _, end = decoder.raw_decode(text, match.end())
+        pieces.extend((text[start:match.end()], json.dumps(shown)))
+        start = end
+    return ''.join(pieces) + text[start:] if pieces else text
+
+
 def display_text(text, environ, kind, command=''):
     """Filter only display metadata. Never feed a replacement back into the shell."""
     if not text:
@@ -582,6 +726,25 @@ def display_text(text, environ, kind, command=''):
     if kind == 'network':
         # Interface dumps include IPv6, hardware addresses and device identifiers.
         return '[local network]' + text[len(text.rstrip('\r\n')):]
+    if kind == 'leading-pwd':
+        first, nl, rest = text.partition('\n')
+        if first.startswith('/'):
+            return display_text(first, environ, 'paths') + nl + rest
+        return text
+    if kind in ('frames', 'http', 'trace', 'log', 'diagnostic') and text.lstrip().startswith(('{', '[')):
+        filtered = structured(text, environ)
+        if filtered is not None:
+            return filtered
+        if '\n' in text and all(line.lstrip().startswith('{') for line in text.splitlines() if line.strip()):
+            return ''.join(structured(line, environ) or line for line in text.splitlines(keepends=True))
+    if kind in ('frames', 'http'):
+        value = text.strip()
+        if address(value) != value:
+            return text.replace(value, '[ip]', 1)
+        if kind == 'frames' and '\n' not in value and value.startswith(('/Users/', '/Volumes/', '/private/var/folders/')):
+            return display_text(text, environ, 'paths')
+        if kind == 'frames' or not any(char in text for char in (':', '<', '>')):
+            return text
     if kind == 'paths':
         # pwd and rev-parse are frequent single-line results. Keep the
         # general matcher for normalization, subdirectories and diagnostics.
@@ -619,12 +782,19 @@ def display_text(text, environ, kind, command=''):
     secret = re.compile(r'(?i)^((?:[<>]\s+|export\s+)?(?:[\w.-]*[_.-])?(?:token|api[_-]?key|password|passwd|'
                         r'secret|private[_-]?key|access[_-]?key|authorization|cookie|set-cookie|ssh_connection|'
                         r'ssh_client|ssh_auth_sock|user|logname|hostname|extraheader)\s*[:=][ \t]*)[^\r\n]+')
-    diagnostic = re.compile(r'(?i)^(?:\s*File "|\s*at |(?:error|warning|fatal|traceback|exception|caused by|npm (?:err!|error|warn))\b|'
+    inline = re.compile(r'(?i)((?<![\w.-])(?:[\w.-]+[_.-])?(?:authorization|set-cookie|cookie|token|api[_-]?key|password|'
+                        r'passwd|secret|private[_-]?key|access[_-]?key)\s*[:=][ \t]*)[^\r\n]+')
+    diagnostic = re.compile(r'(?i)^(?:\s*File "|\s*at |(?:[\w.]*error|warning|fatal|traceback|exception|caused by|npm (?:err!|error|warn))\b|'
                             r'(?:file:///|/Users/|/Volumes/|/(?:private/)?var/folders/).+:\d+)')
     lines = []
     patch = False
     hunk = 0
     for line in text.splitlines(keepends=True):
+        if kind in ('log', 'http') and line.lstrip().startswith(('{', '[')):
+            filtered = structured(line, environ)
+            if filtered is not None:
+                lines.append(filtered)
+                continue
         if kind in ('history', 'named-history'):
             plain = color.sub('', line) if '\x1b' in line else line
             # Custom pretty formats can omit the "commit HASH" delimiter.
@@ -666,7 +836,8 @@ def display_text(text, environ, kind, command=''):
             if not field or variable_kind([field[1]]) == 'private':
                 lines.append((field[1] + '=' if field else '') + '[redacted]' + line[len(line.rstrip('\r\n')):])
                 continue
-        if kind == 'frames' and not diagnostic.match(line) and not line.startswith(('< ', '> ')):
+        if kind in ('trace', 'http') and not diagnostic.match(line) and not line.startswith(('< ', '> ')) and not (
+                kind == 'http' and re.match(r'(?i)^(?:set-cookie|cookie|authorization|proxy-authorization):', line)):
             lines.append(line)
             continue
         if kind == 'config':
@@ -675,11 +846,21 @@ def display_text(text, environ, kind, command=''):
         if kind == 'diagnostic' and cleaned == line and not diagnostic.match(line):
             lines.append(line)
             continue
-        line = credential.sub(r'\1[redacted]@', cleaned)
-        line = query.sub(r'\1[redacted]', line)
+        if '@' in cleaned:
+            cleaned = credential.sub(r'\1[redacted]@', cleaned)
+        if kind in ('trace', 'http', 'diagnostic', 'log'):
+            cleaned = inline.sub(r'\1[redacted]', cleaned)
+            cleaned = re.sub(r'(?i)\bBearer[ \t]+[^\s,;]+', 'Bearer [redacted]', cleaned)
+            if '@' in cleaned:
+                cleaned = mail.sub('[email]', cleaned)
+        line = query.sub(r'\1[redacted]', cleaned)
         line = root.sub(lambda match: roots[match[0]], line)
         line = local.sub(lambda m: '~' if m[0].startswith('/Users/') else '[local]', line)
         line = private_ip.sub('[local-ip]', line)
+        if kind in ('trace', 'http', 'diagnostic', 'log') and ('.' in line or ':' in line):
+            line = re.sub(r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|'
+                          r'(?<![\w:])[0-9a-fA-F:]{2,45}:[0-9a-fA-F:]{1,39}(?:%\w+)?(?![\w:])',
+                          lambda m: address(m[0]), line)
         if kind == 'paths':
             line = re.sub(r'^([bcdlps-][rwxStTs-]{9}[@+.]?\s+\d+\s+)\S+(\s+)\S+(?=\s+\d+)',
                           r'\1[owner]\2[group]', line)
@@ -707,12 +888,13 @@ def result_output(event, environ):
     try:
         kind = output_kind(tool['command'])
     except ValueError:
-        return
+        kind = 'source'
     updated = result.copy()
-    if kind not in ('source', 'frames'):
-        updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
     if kind != 'source':
-        updated['stderr'] = display_text(result['stderr'], environ, 'frames' if kind == 'frames' else 'diagnostic')
+        updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
+        if kind != 'leading-pwd':
+            diagnostic = 'trace' if kind == 'frames' else 'http' if kind == 'http' else 'diagnostic'
+            updated['stderr'] = display_text(result['stderr'], environ, diagnostic)
     token = environ.get('CVM_GRANT')
     if token:
         for field in ('stdout', 'stderr'):

@@ -323,13 +323,15 @@ PROFILE = r"""
 (allow file-read* file-write* (subpath (param "PROJECT")))
 (allow file-read* file-map-executable
     (subpath "/System/Library") (subpath "/usr/lib") (subpath "/usr/share")
-    (subpath "/private/var/db/timezone") (literal "/private/etc/localtime")
+    (subpath "/private/var/db/timezone")
     (literal "/dev/random") (literal "/dev/urandom"))
 (allow file-read* file-write-data (literal "/dev/null") (literal "/dev/zero"))
 """
 TOOLS = r"""
 (import "system.sb")
 (system-network)
+(deny user-preference-read (preference-domain ".GlobalPreferences"))
+(deny mach-lookup (global-name "com.apple.locationd.registration"))
 (allow file-read-metadata (path-ancestors (param "WORK")) (literal (param "WORK")))
 (allow file-read* (literal (param "GITCONFIG")))
 (allow file-read* file-write* file-map-executable
@@ -374,15 +376,32 @@ SFTP = r"""
     "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership"))
 (allow file-read* file-map-executable (literal "/usr/libexec/sftp-server"))
 """
+FILES = r"""
+; Keep credentials out of the file projection. Programs in TOOLS can still
+; consume their own project configuration. Public templates remain available.
+(deny file-read-data file-write*
+    (regex #"/([.]env([.]local|[.](development|production|test|staging)([.]local)?)?|[.]npmrc|[.]pypirc|id_rsa|id_ed25519|id_ecdsa|id_dsa)$"))
+"""
+
+# system.sb grants metadata access to the localtime link. Keep the shared
+# zoneinfo database readable for TZ and deny the host's choice in both profiles.
+PRIVATE = r"""
+(deny file-read* file-test-existence (literal "/private/etc/localtime"))
+"""
 
 
-def sandbox(root, work, command, *, sftp=False):
+def sandbox(root, work, command, *, sftp=False, search=False):
     argv = ['/usr/bin/sandbox-exec', '-D', 'PROJECT=' + str(root)]
     if not sftp:
         for key, path in (('WORK', work), ('HOME', work / 'home'), ('CACHE', work / 'cache'),
                           ('TEMP', work / 'tmp'), ('GITCONFIG', work / 'gitconfig')):
             argv.extend(['-D', key + '=' + str(path)])
-    return [*argv, '-p', PROFILE + (SFTP if sftp else TOOLS), *command]
+    policy = PROFILE + (SFTP if sftp else TOOLS) + PRIVATE
+    if sftp or search:
+        policy += FILES
+    if search:
+        policy += '(deny file-read-data (literal (param "GITCONFIG")))\n'
+    return [*argv, '-p', policy, *command]
 
 
 def plan(args, account, root, work):
@@ -396,10 +415,11 @@ def plan(args, account, root, work):
             raise ValueError('目录不在 Mac 已授权的项目内。')
     if action == 'cvm-sftp-v2' and len(args) == 4 and project:
         return sandbox(root, work, ['/usr/libexec/sftp-server', '-e', '-P', 'hardlink'], sftp=True)
-    if (action != 'cvm-tool-v2' or len(args) < 6 or (not project and len(args) != 6)
+    if (action not in ('cvm-tool-v2', 'cvm-search-v3') or len(args) < 6 or (not project and len(args) != 6)
             or project and args[5] != project):
         raise ValueError('不支持的回连请求。')
-    return sandbox(root, work, [sys.executable, '-I', '-B', '-c', args[4], *args[1:3], *args[5:]])
+    return sandbox(root, work, [sys.executable, '-I', '-B', '-c', args[4], *args[1:3], *args[5:]],
+                   search=action == 'cvm-search-v3')
 
 
 def environment(root, work):
@@ -429,7 +449,7 @@ def serve(original, state=STATE):
     args[0], token = args[0].split(':', 1)
     root = authorized(token, state)
     work = workspace(identity(root), state)
-    if args[0] == 'cvm-tool-v2':
+    if args[0] in ('cvm-tool-v2', 'cvm-search-v3'):
         check_workspace(work)
     argv = plan(args, pwd.getpwuid(os.getuid()), root, work)
     child = subprocess.Popen(argv, cwd=root, env=environment(root, work), start_new_session=True)

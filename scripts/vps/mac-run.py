@@ -167,7 +167,11 @@ def main():
     if not project.startswith('/') or not mount.startswith('/') or len(sys.argv) != 2:
         raise SystemExit('请先打开项目，命令未执行。')
     target, command = plan(project, mount, os.getcwd(), sys.argv[1])
-    os.execv('/usr/local/bin/mac-project', ['/usr/local/bin/mac-project', 'exec', target, command])
+    # Pure dump/search commands get the same file policy as native Grep.
+    # Do not impose it on a build, an interpreter, or a mixed shell script.
+    read = re.match(r'^\s*(?:/[\w./-]*/)?(?:rg|grep|cat|head|tail|bat|less|more|sed|awk|jq)(?:\s|$)', sys.argv[1])
+    action = 'search' if read and not re.search(r'[;&|()\n]+', sys.argv[1]) else 'exec'
+    os.execv('/usr/local/bin/mac-project', ['/usr/local/bin/mac-project', action, target, command])
 
 
 if __name__ == '__main__':

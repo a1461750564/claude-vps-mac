@@ -28,7 +28,8 @@ class Routing(unittest.TestCase):
                 self.assertEqual(target, PROJECT)
                 argv = shlex.split(command)
                 self.assertEqual(argv[:2], ['exec', 'rg'])
-                self.assertEqual(argv[-1], args[-1].replace(MOUNT, PROJECT))
+                self.assertEqual(argv[-2:], ['--glob', mac_rg.PRIVATE_GLOB])
+                self.assertEqual(argv[-3], args[-1].replace(MOUNT, PROJECT))
                 if '-e' in args:
                     self.assertEqual(argv[argv.index('-e') + 1], args[args.index('-e') + 1])
                 if any(arg.startswith('--regexp=') for arg in args):
@@ -47,7 +48,9 @@ class Routing(unittest.TestCase):
     def test_subdirectory_and_regexp_without_dash_e(self):
         target, command, mode = mac_rg.plan(PROJECT, MOUNT, MOUNT + '/src', [MOUNT, '.'], {})
         self.assertEqual(target, PROJECT + '/src')
-        self.assertEqual(shlex.split(command), ['exec', 'rg', MOUNT, PROJECT + '/src'])
+        self.assertEqual(shlex.split(command), ['exec', 'rg', MOUNT, PROJECT + '/src', '--glob', mac_rg.PRIVATE_GLOB])
+        _, command, _ = mac_rg.plan(PROJECT, MOUNT, MOUNT, ['needle', '.', '-g', '*.py'], {})
+        self.assertEqual(shlex.split(command)[-4:], ['-g', '*.py', '--glob', mac_rg.PRIVATE_GLOB])
 
 
 class Output(unittest.TestCase):
@@ -76,6 +79,20 @@ class Output(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which('rg'), 'uses the existing system rg')
 class RealSearch(unittest.TestCase):
+    def test_private_files_excluded_even_when_hidden_files_requested(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / 'nested').mkdir()
+            for name in ('.env', '.env.local', '.env.staging.local', 'nested/.env.production', '.npmrc',
+                         'nested/id_ed25519', '.env.example', 'nested/.env.template', 'demo.py'):
+                (root / name).write_text('marker\n')
+            for args, wanted in [(['--files', '--hidden', '-g', '.env*'], {'.env.template', '.env.example'}),
+                                 (['--hidden', '-l', '--', 'marker'], {'.env.template', '.env.example', 'demo.py'}),
+                                 (['--files', '-g', '*.py'], {'demo.py'})]:
+                _, command, _ = mac_rg.plan(directory, MOUNT, MOUNT, [*args, MOUNT], {})
+                output = subprocess.check_output(shlex.split(command)[1:], cwd=root, text=True)
+                self.assertEqual({Path(path).name for path in output.splitlines()}, wanted)
+
     def test_shell_arguments_output_and_exit_codes_match_real_rg(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

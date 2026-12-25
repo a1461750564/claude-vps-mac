@@ -478,8 +478,9 @@ def status():
 
 
 def valid_privacy(result):
-    return (isinstance(result, dict) and set(result) == {'sandbox', 'file_tools', 'symlinks', 'bypass'}
-            and result['sandbox'] is True and result['file_tools'] is True and result['symlinks'] is True
+    return (isinstance(result, dict) and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'bypass'}
+            and result['redaction'] is True
+            and result['sandbox'] is True and result['vps_limits_off'] is True and result['symlinks'] is True
             and type(result['bypass']) is bool)
 
 
@@ -490,9 +491,10 @@ def show_deep_result(record, cli, pair):
         print('WARN  缺少与当前部署、回连账号、时区语言及 CLI 匹配的深度体检和隐私检查记录，请运行 scripts/cvm doctor --deep。')
         return
     print('OK    上次深度体检通过（UTC）', record['deep_at'])
-    print('OK    上次深检启用动态目录沙箱，项目外目录访问被拒绝。')
-    print('OK    上次深检 VPS 用户设置已启用原生文件工具工作目录外读写限制。')
+    print('OK    上次深检 Mac 动态目录沙箱拒绝访问项目外的测试目录。')
+    print('OK    上次深检启动器和 VPS 用户设置均未启用原生文件工具的工作目录外读写限制。')
     print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
+    print('OK    上次深检 Mac 时区链接、语言偏好、凭据文件访问限制和 Bash 脱敏样例通过。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -504,6 +506,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         project = Path(temp).resolve() / ('cvm-check-' + token)
         project.mkdir()
         (project / 'source.txt').write_text(token)
+        (project / '.env.example').write_text(token)
+        (project / '.env').write_text('private-' + token)
         (project / 'outside').symlink_to(project.parent, target_is_directory=True)
         (project / 'relative').symlink_to('source.txt')
         (project / 'links').mkdir()
@@ -515,7 +519,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
                                         'peer': peer, 'cli': cli, 'environment': environment})
         privacy = result.get('privacy')
         if not valid_privacy(privacy):
-            raise ValueError('未通过 Mac 动态目录沙箱、VPS 文件工具权限或 SSHFS 链接检查。')
+            raise ValueError('未通过 Mac 动态目录沙箱、VPS 文件工具权限、SSHFS 链接或返回脱敏检查。')
         if type(result.get('ssh_config_d')) is not bool:
             raise ValueError('缺少 VPS 私有挂载命名空间 SSH 回连结果。')
         if (project / 'reply.txt').read_text() != token[::-1]:
@@ -524,10 +528,12 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    私有挂载命名空间内 SSH 回连成功，/etc/ssh/ssh_config.d/*.conf',
               '存在' if result['ssh_config_d'] else '未发现，含系统片段的场景仍待验证')
         print('OK    项目专用 HOME、缓存、临时目录均可写，Git 使用独立配置')
+        print('OK    Mac 项目和 VPS 直登参数均未追加文件读写限制，个人 --settings 原样传入，VPS 用户设置未启用两项限制')
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
         print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
-        for stage, count in (('PreToolUse', 5), ('PostToolUse', 3), ('parallel', 3)):
+        print('OK    Mac 时区链接、语言偏好受限，SSHFS 和搜索拒读测试凭据，构建仍可读取，Bash 返回脱敏样例通过')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 8), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):

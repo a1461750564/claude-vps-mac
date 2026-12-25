@@ -67,7 +67,8 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 
 ## 工具如何运行
 
-- Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。
+- Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。Mac 的 SFTP 和搜索通道共用[凭据文件规则](setup-mac.md#凭据文件)。`mac-rg` 通过 `mac-project search` 请求 `cvm-search-v3` 沙箱，遍历时排除受保护文件，显式路径和符号链接仍受 Mac 策略限制。命中正文和偏移量不做字符串替换。
+- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。Mac 进程守护在原有断连监听中处理部分工具的标准错误，成功返回再由 VPS 的 Hook 按类型脱敏。不会为日常工具新建一次 SSH 请求或启动常驻服务。
 - VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。
@@ -120,13 +121,15 @@ Mac 启动器由当前用户运行。除了兼容旧入口的 root 分发器，�
 
 SSHFS 用 `direct_io` 避免文件内容缓存，同步写入等待 Mac 返回，元数据缓存仍可能短暂滞后。它避免双向副本同步，却没有解决本地编辑器、多个 Claude 会话同时写同一文件的竞争。
 
-项目挂载显式使用 [`contain_symlinks`](setup-vps.md#检查-sshfs-链接保护)。SSHFS 在 VPS 解析链接前检查 Mac 的 SFTP 返回值。绝对目标和含 `..` 路径段的目标会被拒绝，即使最终仍指向项目内。复用时核对当前用户的 SSHFS 进程、挂载点、本轮挂载来源和参数，跳过同路径的旧授权进程。与此独立，Claude Code [文件工具的读写限制](setup-vps.md#5-cli-设置与全局规则)约束 CLI 原生工具，Mac 沙箱约束回连进程。
+项目挂载显式使用 [`contain_symlinks`](setup-vps.md#检查-sshfs-链接保护)。SSHFS 在 VPS 解析链接前检查 Mac 的 SFTP 返回值。绝对目标和含 `..` 路径段的目标会被拒绝，即使最终仍指向项目内。复用时核对当前用户的 SSHFS 进程、挂载点、本轮挂载来源和参数，跳过同路径的旧授权进程。
+
+Mac 动态目录沙箱约束回连命令、搜索和 SFTP。VPS 的私有挂载命名空间只展示当前项目挂载，保留 VPS 用户自身的文件系统视图。启动器不再给原生工具添加工作目录外读写限制，用户可按 VPS 账号与 CLI 的权限维护 [VPS 全局规则和工具配置](setup-vps.md#5-cli-设置与全局规则)。这也意味着同账号可读的其他 VPS 文件可能进入会话。
 
 启动器持锁时先检查同目录会话，再进入私有命名空间、登记当前会话，执行 `execve` 时释放锁。读取 [`/proc/<pid>/environ`](https://man7.org/linux/man-pages/man5/proc_pid_environ.5.html) 受 [ptrace 权限检查](https://man7.org/linux/man-pages/man2/ptrace.2.html)约束，进入另一个用户命名空间后即使 UID 相同也可能读不到旧会话。状态目录的 `session-pids/` 用空文件登记进程号和随机标识，不保存项目路径。查询仅核对登记过的普通账号进程，匹配 `CVM_SESSION_ID` 和挂载目录摘要，排除子进程及被复用的进程号。退出后立即不再计数，下一次启动时清理失效标记。同一目录已有会话时提示，不阻止多开。范围见[多会话与容量](operations.md#多会话与容量)。
 
 Mac 的[受限入口](setup-mac.md#动态目录沙箱)由专用公钥的 `command=` 强制执行。每个启动器持有一把不可继承的系统文件锁。同一真实路径、卷和目录编号的活跃启动器使用相同随机授权。每次回连都核对锁和目录身份，存量通道也定期复查。系统重启或强制退出释放锁，磁盘记录不能单独授权。[Apple 文件锁说明](https://developer.apple.com/library/archive/documentation/System/Conceptual/ManPages_iPhoneOS/man2/flock.2.html)
 
-VPS 上 [Linux 挂载命名空间](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html)隔开不同会话的挂载视图。同一目录、同一轮授权仍用同一个底层挂载。会话只看到自己的项目，旧进程也不会因同路径重挂而自动获得新挂载。授权只传给桥接和相关 VPS 进程，不加入模型提示、挂载名和 Mac 工具环境。项目内代码、同账号下的其他凭据、主动索取其他会话授权的 VPS 管理者仍需信任。
+VPS 上 [Linux 挂载命名空间](https://man7.org/linux/man-pages/man7/mount_namespaces.7.html)隔开不同会话的挂载视图。同一目录、同一轮授权仍用同一个底层挂载。每个会话在挂载目录下只看到自己的 Mac 项目，旧进程也不会因同路径重挂而自动获得新挂载。授权只传给桥接和相关 VPS 进程，不加入模型提示、挂载名和 Mac 工具环境。项目内代码、同账号下的其他凭据、主动索取其他会话授权的 VPS 管理者仍需信任。
 
 CLI 的 bypassPermissions 不授予 Linux root，也不关闭模型安全规则。VPS 保存订阅令牌、会话记录和读过的代码上下文，项目“不建副本”不等于“内容从不离开 Mac”。
 

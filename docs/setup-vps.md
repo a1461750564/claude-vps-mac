@@ -145,7 +145,7 @@ curl -fsSL https://claude.ai/install.sh | bash
 ~/.local/bin/claude
 ```
 
-按 CLI 提示完成官方登录。用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，原生文件工具的读写限制要求至少 2.1.314。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
+按 CLI 提示完成官方登录。用 `/exit` 退出 CLI，再用 `~/.local/bin/claude auth status` 确认登录。用 `~/.local/bin/claude --version` 检查版本，当前桥接要求至少 2.1.314。随后退出该用户 shell 返回 root。无需 root 先登录，也不需要 npm、第三方 SDK 或 API 中转。[官方安装与认证说明](https://code.claude.com/docs/en/setup)
 
 **已有环境**：复用 claude 用户及其原生 CLI、订阅登录。不要执行 useradd，不调用 logout，不把凭据复制到 Mac 或仓库。不使用原部署的 root→普通用户迁移脚本作为新安装器；需要迁移时另行核对会话、路径和凭据归属。
 
@@ -249,22 +249,25 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 ## 5. CLI 设置与全局规则
 
-以 VPS 的 `claude` 用户备份 `~/.claude/settings.json`，按键合并 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的 `permissions` 和两项 Hook。文件由 `claude` 用户持有，权限设为 600。保留环境变量、已有 Hook 和其他个人设置，避免重复注册。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
+以 VPS 的 `claude` 用户备份 `~/.claude/settings.json`，按键合并 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的两项 Hook。文件由 `claude` 用户持有，权限设为 600。保留环境变量、已有 Hook 和其他个人设置，避免重复注册。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**原生文件工具的读写范围**　已有同版 Hook 的部署只需在原有 `permissions` 内合并以下两个键。保留原来的 `defaultMode`、允许和拒绝规则。向导默认合并这两个键，遇到冲突会停止。单独运行 `install`、`upgrade` 或接入第二台 Mac 不会代改用户配置。
+**在 Mac 会话中维护 VPS 的 Harness**　Claude Code 运行在 VPS。要修改账号级规则，请明确指定 VPS 上的 `/home/claude/.claude/CLAUDE.md`。项目内的 `CLAUDE.md` 属于 Mac 项目，作用范围不同。两台 Mac 共用 VPS 账号时，修改用户级规则会影响两台机器后续的会话。
 
-```json
-{
-  "permissions": {
-    "blockReadsOutsideWorkingDirectories": true,
-    "blockWritesOutsideWorkingDirectories": true
-  }
-}
-```
+启动器不再注入 `permissions.blockReadsOutsideWorkingDirectories` 和 `permissions.blockWritesOutsideWorkingDirectories`。向导也不会将它们写进 `~/.claude/settings.json`。原生文件工具遵循 Claude Code 权限模式、项目规则、受管策略及系统权限。修改 `~/.claude/` 下的文件仍可能需要确认。[官方文件权限说明](https://code.claude.com/docs/en/permissions#block-file-tool-reads-and-writes-outside-the-working-directories) · [受保护路径](https://code.claude.com/docs/en/permission-modes#protected-paths)
 
-同一 VPS 账号的所有项目都受这两项设置影响。`Read` 等文件工具应拒绝读取工作目录外的普通文件，`Write`、`Edit` 和 `NotebookEdit` 应拒绝越界写入。免确认模式同样适用。Claude Code 自身需要的部分文件（如计划文件）有例外。Shell 命令（含 `#vps`）、MCP 和 Hook 运行的程序不受这两项设置限制。[官方权限说明](https://code.claude.com/docs/en/permissions#block-file-tool-reads-and-writes-outside-the-working-directories)
+**确认访问范围**　撤销这两个限制后，VPS 原生工具也可能接触同一账号可读的其他文件，包括 SSH 凭据、历史记录和其他项目的配置。免确认模式下风险更高。仅在可信项目中使用，验收不要读取真实凭据。Mac 端仍按启动目录授权，SSHFS 链接保护、命令沙箱和不同项目的挂载隔离保持不变。
 
-`permissions.additionalDirectories`、`--add-dir` 和 `/add-dir` 会扩大工作目录范围。使用单项目隔离时不要额外添加目录。检查项目和受管配置，运行 `scripts/cvm doctor --deep` 后开新会话做[真实工具验收](operations.md#首次验收)。如需回退，只按备份还原这两个键的原值，原本缺失的键移除，再重开会话。回退后深检将无法确认越界保护。
+已有的一个 [`--settings`](https://code.claude.com/docs/en/cli-reference) 参数会在路由检查后原样传入。普通文件最大 2 MiB，请勿在命令行写入秘密。Mac 项目入口仍拒绝多个 `--settings`、`--add-dir` 和非空的 `permissions.additionalDirectories`。维护 VPS 规则无需把 `~/.claude` 添加为工作目录。
+
+**旧版迁移**　共享 VPS 只需核对一次。`setup` 会提醒已有用户级开关，`install` 和 `upgrade` 不会自动删除或覆盖个人设置。
+
+1. 退出旧会话，备份 VPS 普通用户的 `~/.claude/settings.json`，与旧版安装前的备份比较。按[升级步骤](operations.md#升级部署)更新两端组件。
+2. 只移除确认由旧版加入的上述两个键，原先已有的按原值恢复。保留 `permissions.defaultMode`、`allow`、`deny` 和其他个人设置。若这些限制是个人或管理员要求的，保留原策略。用户设置中任一键仍为 `true` 时，深检会报告具体键并判失败。
+3. 在 Mac 运行 `scripts/cvm doctor --deep`，再重开会话，按[首次验收](operations.md#首次验收)用临时规则文件验证。若仍受限，用 `/permissions` 查看规则，核对项目设置、受管策略和手动传入的参数。不要用额外的 `false` 覆盖管理策略。[官方配置参考](https://code.claude.com/docs/en/settings-reference#permissions-blockwritesoutsideworkingdirectories)
+
+**回退**　退出会话，按备份恢复这两个键的原值，原来缺失的键保持缺失。恢复匹配版本的桥接后重新启动 CLI。
+
+v1.3.0 对项目**内部**的[指定凭据文件](setup-mac.md#凭据文件)另由 Mac 入口限制访问。已有的 `PreToolUse` 和 `PostToolUse` 注册保持不变。升级前先逐台更新 Mac 入口，再一起更新 VPS 的 `mac-project`、`mac-run`、`rg` 包装和路由脚本。不要为新版搜索报错而回退到不受限的命令通道。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
@@ -283,7 +286,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 **旧版升级**　先退出会话并备份设置。从 v1.1.0 起，`scripts/cvm setup` 可迁移旧的单行命令，发现重复或冲突会停止。手工迁移时只替换本项目原有的命令，缺少返回 Hook 时补齐。每个事件只保留一条本项目注册。旧的 `Bash` 路由需单独移到 `Bash|Monitor` 组，其他个人 Hook 仍匹配原范围。只更新脚本可以继续识别原有单行命令，仍经 shell 启动。回退时先恢复与目标版本匹配的注册。
 
-Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。这个版本及更高版本遇到旧注册会在启动前停止。更早版本仍能使用原 Bash 入口，并提示迁移。深度体检要求新注册。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
+Claude Code 2.1.314 起，单独匹配 `Bash` 时，Monitor 的后台命令不会采用 Hook 的改写。Mac 项目启动要求 CLI 至少为 2.1.314，且已注册 `Bash|Monitor`。Monitor 使用 `ws` 的 WebSocket 监听由 CLI 原样处理。[官方 Monitor 匹配规则](https://code.claude.com/docs/en/hooks#match-monitor-commands) · [WebSocket 输入](https://code.claude.com/docs/en/tools-reference#websocket-source)
 
 以 VPS 的 `claude` 用户运行下列命令检查注册。
 

@@ -117,6 +117,15 @@ SH""".replace('@', MOUNT)
 
 
 class Main(unittest.TestCase):
+    def test_file_readers_use_search_profile_without_changing_build_inputs(self):
+        for command, mode in [('cat alias', 'search'), ('rg --hidden key .', 'search'), ('/bin/cat alias', 'search'),
+                              ('cat demo | npm run build', 'exec'), ('python3 program.py', 'exec'), ('git commit', 'exec')]:
+            with mock.patch.dict(os.environ, MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_MOUNT=MOUNT), \
+                    mock.patch('sys.argv', ['mac-run', command]), mock.patch('os.getcwd', return_value=MOUNT), \
+                    mock.patch('os.execv', side_effect=Exec) as execute, self.assertRaises(Exec):
+                mac_run.main()
+            self.assertEqual(execute.call_args.args[1][1], mode)
+
     def test_requires_a_mac_project_session(self):
         with mock.patch.dict(os.environ, {}, clear=True), mock.patch('sys.argv', ['mac-run', 'ls']):
             with self.assertRaises(SystemExit):

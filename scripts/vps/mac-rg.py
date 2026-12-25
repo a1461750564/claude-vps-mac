@@ -21,6 +21,11 @@ VALUES = {
     '--regex-size-limit', '--ignore-file', '--pre', '--pre-glob', '--hostname-bin',
 }
 PATH_VALUES = {'-f', '--file', '--ignore-file'}
+# An unreadable match makes rg exit 2 during an otherwise successful walk.
+# Exclude the same filenames as the search profile. An explicitly named
+# file (or a link to one) is still subject to the Mac's access check.
+PRIVATE_GLOB = ('!{.env,.env.local,.env.development,.env.development.local,.env.production,.env.production.local,'
+                '.env.test,.env.test.local,.env.staging,.env.staging.local,.npmrc,.pypirc,id_rsa,id_ed25519,id_ecdsa,id_dsa}')
 
 
 def plan(project, mount, cwd, args, environ):
@@ -55,10 +60,12 @@ def plan(project, mount, cwd, args, environ):
                   arg.startswith('--file=') or
                   (arg.startswith(('-e', '-f')) and len(arg) > 2) for arg in args)
     index, positional = 0, False
+    separator = None
     try:
         while index < len(args):
             arg = args[index]
             if arg == '--' and not positional:
+                separator = len(mapped)
                 positional = True
                 mapped.append(arg)
             elif arg.startswith('-') and arg != '-' and not positional:
@@ -96,6 +103,10 @@ def plan(project, mount, cwd, args, environ):
     else:
         mode = 'text'
     target = path(cwd)
+    # Last glob wins over --hidden / explicit include patterns. Do not
+    # insert after a positional -- or split an option from its value.
+    end = separator if separator is not None else len(mapped)
+    mapped[end:end] = ['--glob', PRIVATE_GLOB]
     return target, 'exec ' + shlex.join(['rg', *mapped]), mode
 
 
@@ -135,7 +146,7 @@ def main():
     if os.isatty(0):
         with open(os.devnull, 'rb') as empty:
             os.dup2(empty.fileno(), 0)
-    child = subprocess.Popen([MAC_PROJECT, 'exec', target, command], stdout=subprocess.PIPE)
+    child = subprocess.Popen([MAC_PROJECT, 'search', target, command], stdout=subprocess.PIPE)
 
     def stop(number, frame):
         child.terminate()

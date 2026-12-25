@@ -1,8 +1,4 @@
 {
-  "permissions": {
-    "blockReadsOutsideWorkingDirectories": true,
-    "blockWritesOutsideWorkingDirectories": true
-  },
   "hooks": {
     "PreToolUse": [{
       "matcher": "Bash|Monitor",

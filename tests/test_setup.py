@@ -163,7 +163,7 @@ class Settings(unittest.TestCase):
                                     CLI=folder / '.local/bin/claude', REGISTRATION=folder / 'state/mac.json')
         paths.start()
         self.addCleanup(paths.stop)
-        self.choices = wizard.preferences(EXAMPLES, False, SETTINGS['permissions'])
+        self.choices = wizard.preferences(EXAMPLES, False)
         self.request = {'choices': self.choices, 'group': GROUP, 'post': POST, 'peer': PEER, 'new_peer': True, 'installed': False}
         self.facts = {'env': ENV, 'installed': False}
 
@@ -232,7 +232,7 @@ class Settings(unittest.TestCase):
             self.assertEqual(current['env']['DISABLE_TELEMETRY'], '1')
             self.assertEqual(current['hooks']['PreToolUse'], [GROUP])
             self.assertEqual(current['hooks']['PostToolUse'], [POST])
-            self.assertEqual(current['permissions'], BLOCKS)
+            self.assertNotIn('permissions', current)
             self.assertNotIn('CLAUDE_CODE_AUTO_COMPACT_WINDOW', current['env'])
             self.assertNotIn('CLAUDE_CODE_PROMPT_CACHE_TTL', current['env'])
             repeat = self.step('plan')
@@ -251,7 +251,7 @@ class Settings(unittest.TestCase):
         merged = server.merged_settings(current, ENV, self.choices, GROUP, POST)
         self.assertEqual(merged['hooks']['PreToolUse'], [other, GROUP])
         self.assertEqual(merged['env']['EXISTING'], 'custom')
-        self.assertEqual(merged['permissions'], dict(BLOCKS, defaultMode='default'))
+        self.assertEqual(merged['permissions'], {'defaultMode': 'default'})
         for key in ('model', 'preferences'):
             self.assertEqual(merged[key], current[key])
         self.assertNotIn('onFailure', old['hooks'][0])
@@ -270,8 +270,19 @@ class Settings(unittest.TestCase):
             result = self.step('configure')
         self.assertEqual(Path(result['backup']).read_bytes(), before)
         updated = json.loads(server.SETTINGS.read_text())
-        self.assertEqual(updated['permissions'], {**original, **BLOCKS})
+        self.assertEqual(updated['permissions'], original)
         self.assertEqual(updated['model'], 'personal')
+
+    def test_setup_reports_existing_limits_without_rewriting_them(self):
+        server.SETTINGS.parent.mkdir()
+        for value in (True, False):
+            current = {'permissions': dict.fromkeys(BLOCKS, value)}
+            server.SETTINGS.write_text(json.dumps(current))
+            self.assertIs(self.step('plan')['global_limits'], value)
+            updated = server.merged_settings(current, ENV, self.choices, GROUP, POST)
+            self.assertEqual(updated['permissions'], current['permissions'])
+        with self.assertRaisesRegex(ValueError, '更新向导'):
+            server.merged_settings({}, ENV, dict(self.choices, permissions=BLOCKS), GROUP, POST)
 
     def test_model_example_is_optional_and_preserves_personal_effort(self):
         template = json.loads((EXAMPLES / 'claude-preferences.json').read_text())
@@ -342,7 +353,7 @@ class Settings(unittest.TestCase):
                  {'env': {'CLAUDE_CODE_SIMPLE': '1'}}, {'allowManagedHooksOnly': True},
                  {'env': {'CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS': '0'}},
                  {'disableAllHooks': True}, {'env': {'DISABLE_TELEMETRY': '0'}}]
-        cases.extend({'permissions': {k: v}} for k in BLOCKS for v in (False, 1, 'true'))
+        cases.extend({'permissions': {k: v}} for k in BLOCKS for v in (None, 1, 'true'))
         cases.append({'permissions': {'additionalDirectories': ['/sensitive']}})
         server.SETTINGS.parent.mkdir()
         for case in cases:
@@ -402,11 +413,11 @@ class Settings(unittest.TestCase):
 
     def test_explicit_personal_options(self):
         with mock.patch('builtins.input', side_effect=['n', 'n', 'y', 'y', 'y']):
-            choices = wizard.preferences(EXAMPLES, True, SETTINGS['permissions'])
+            choices = wizard.preferences(EXAMPLES, True)
         self.assertEqual(choices, {'env': {'CLAUDE_CODE_AUTO_COMPACT_WINDOW': '272000',
                                            'CLAUDE_CODE_PROMPT_CACHE_TTL': '1h'},
-                                   'permissions': dict(BLOCKS, defaultMode='bypassPermissions')})
-        self.assertEqual(SETTINGS['permissions'], BLOCKS)
+                                   'permissions': {'defaultMode': 'bypassPermissions'}})
+        self.assertNotIn('permissions', SETTINGS)
 
 
 class Wizard(unittest.TestCase):
@@ -472,6 +483,14 @@ class Wizard(unittest.TestCase):
             self.assertFalse(self.path.exists())
             self.assertTrue(all(call.kwargs['dry_run'] for call in self.install.call_args_list))
             self.doctor.assert_not_called()
+
+    def test_plan_reports_existing_file_limits_without_scheduling_removal(self):
+        self.report['plan']['global_limits'] = True
+        self.assertEqual(self.run_setup(dry=True), 0, self.output)
+        self.assertIn('项目外的用户文件', self.output)
+        self.assertIn('CLAUDE.md', self.output)
+        self.assertIn('不会删除', self.output)
+        self.assertEqual(self.actions, ['inspect', 'peer', 'plan'])
 
     def test_exit_mismatch_stops_before_deployment(self):
         self.answers[5] = 'ja_JP.UTF-8'

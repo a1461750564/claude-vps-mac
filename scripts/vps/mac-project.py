@@ -168,6 +168,8 @@ if len(sys.argv) == 3:
         if path.is_file():
             try:
                 settings = json.loads(path.read_text())
+                if settings.get('permissions', {}).get('additionalDirectories', []) != []:
+                    sys.exit('%s 的 permissions.additionalDirectories 扩大了项目读写范围。' % name)
                 env = settings.get('env', {})
                 if any(k in env for k in ('MAC_PROJECT_PEER', 'MAC_PROJECT_MOUNT', 'MAC_PROJECT_DIR', 'SSH_CONNECTION', 'CVM_GRANT')):
                     sys.exit('%s 的 env 不能覆盖 Mac 路由变量。' % name)
@@ -231,6 +233,54 @@ if sys.argv[3:]:
                    GIT_CONFIG_KEY_1='user.useConfigOnly', GIT_CONFIG_VALUE_1='true')
 shell = ['/bin/bash'] if env is None else ['/bin/bash', '--noprofile', '--norc']
 child = None
+# PostToolUse cannot replace a failed command's result. Filter only the
+# terminal stderr of common diagnostics, never a shell pipe, stdout or SFTP.
+diagnostics = False
+if script.startswith('export MAC_PROJECT_DIR='):
+    first = script.partition('\n')[2].lstrip().split(None, 1)
+    diagnostics = bool(first and os.path.basename(first[0]) in (
+        'npm', 'pnpm', 'npx', 'yarn', 'bun', 'make', 'cmake', 'cargo', 'go', 'swift', 'xcodebuild',
+        'pytest', 'python3', 'python', 'node', 'pip', 'pip3', 'curl', 'wget', 'tsc', 'vite', 'jest', 'vitest')
+        and not any(op in script.partition('\n')[2] for op in ('; cat ', '&& cat ', '|| cat ', '\ncat ')))
+pending_error = b''
+
+def forward_errors(final=False):
+    global pending_error
+    import re
+    def clean(data):
+        if b'\x00' not in data and re.match(
+                rb'(?i)^(?:\s*File "|\s*at |[<>] |[\w.]*error\b|warning\b|fatal\b|exception\b|'
+                rb'npm (?:err!|error|warn)|curl:|(?:proxy-)?authorization:|(?:set-)?cookie:)', data):
+            if len(root) > 1:
+                data = data.replace(os.fsencode(root), b'[project]')
+            data = re.sub(rb"/Users/[^/\s:'\x22]+", b'~', data)
+            data = re.sub(rb'(?i)(\b(?:authorization|cookie|token|api[_-]?key|password|secret|'
+                          rb'access_token|refresh_token)\s*[:=][ \t]*)[^\r\n]+', rb'\1[redacted]', data)
+            data = re.sub(rb'(?i)(https?://)[^/?#\s]+@', rb'\1[redacted]@', data)
+        return data
+    def emit(data):
+        while data:
+            data = data[os.write(2, data):]
+    # Drain only the bytes already buffered after cleanup. An escaped
+    # descendant must not be able to keep the guard alive with stderr.
+    for _ in range(64 if final else 1):
+        try:
+            chunk = os.read(child.stderr.fileno(), 65536)
+        except BlockingIOError:
+            break
+        if not chunk:
+            child.stderr.close()
+            final = True
+            break
+        lines = (pending_error + chunk).splitlines(keepends=True)
+        pending_error = lines.pop() if not chunk.endswith((b'\n', b'\r')) else b''
+        emit(b''.join(map(clean, lines)))
+        if len(pending_error) > 65536:
+            emit(clean(pending_error))
+            pending_error = b''
+    if final and pending_error:
+        emit(clean(pending_error))
+        pending_error = b''
 
 def end_group():
     for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
@@ -260,11 +310,13 @@ def end_group():
         return
     sys.exit('mac-project: 进程组清理超时，仍有任务存在。')
 
-def finish(code):
+def finish(code, flush=False):
     for number in signals:
         signal.signal(number, signal.SIG_IGN)
     if child is not None:
         end_group()
+        if flush and diagnostics and not child.stderr.closed:
+            forward_errors(final=True)
     os._exit(code)
 
 def interrupted(number, frame):
@@ -283,9 +335,14 @@ try:
     queue.control([select.kevent(1, select.KQ_FILTER_WRITE, select.KQ_EV_ADD | select.KQ_EV_CLEAR)], 0)
     if pending:
         finish(pending)
-    child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True)
+    child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True,
+                             stderr=subprocess.PIPE if diagnostics else None)
     if pending:
         finish(pending)
+    if diagnostics:
+        fd = child.stderr.fileno()
+        os.set_blocking(fd, False)
+        queue.control([select.kevent(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
     try:
         queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
     except ProcessLookupError:
@@ -295,12 +352,14 @@ try:
         for event in queue.control(None, 4, 1.0):
             if event.filter == select.KQ_FILTER_WRITE and event.flags & select.KQ_EV_EOF:
                 finish(129)
+            if event.filter == select.KQ_FILTER_READ:
+                forward_errors()
 except (OSError, ValueError) as error:
     try:
         print('mac-project: 启动命令或断线监听失败：%s' % error, file=sys.stderr)
     finally:
         finish(1)
-finish(child.returncode if child.returncode >= 0 else 128 - child.returncode)
+finish(child.returncode if child.returncode >= 0 else 128 - child.returncode, flush=True)
 '''
 
 
@@ -322,8 +381,8 @@ def main(proposed=None):
         slot = peer_slot(identity)
         os.execv(SSH[0], [*ssh_options(slot), '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
                           ALIASES[slot], shlex.join(['cvm-sftp-v2:' + token, user, home, project])])
-    if not (action == 'check' and len(args) <= 1 or action == 'exec' and len(args) == 2):
-        raise SystemExit('Usage: mac-project check [PROJECT] | mac-project exec /absolute/project/path "command"')
+    if not (action == 'check' and len(args) <= 1 or action in ('exec', 'search') and len(args) == 2):
+        raise SystemExit('Usage: mac-project check [PROJECT] | mac-project exec|search /absolute/project/path "command"')
     if args:
         project = args[0]
         if not project.startswith('/') or '\x00' in project or '\n' in project:
@@ -338,7 +397,8 @@ def main(proposed=None):
         program = VERIFY + GUARD
         if in_session:
             args.extend(tool_environment())
-    remote = shlex.join(['cvm-tool-v2:' + token, user, home, project if len(args) > 1 else '', program, *args])
+    protocol = 'cvm-search-v3' if action == 'search' else 'cvm-tool-v2'
+    remote = shlex.join([protocol + ':' + token, user, home, project if len(args) > 1 else '', program, *args])
     slot = peer_slot(identity)
     os.execv(SSH[0], [*ssh_options(slot), ALIASES[slot], remote])
 

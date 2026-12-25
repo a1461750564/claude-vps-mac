@@ -19,6 +19,7 @@ REQUIRED_MOUNT_OPTIONS = (
 )
 PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
 PROJECT_HINT = '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。'
+SETTINGS_LIMIT = 2 * 1024 * 1024
 
 
 def check_settings(settings, source):
@@ -26,6 +27,11 @@ def check_settings(settings, source):
         raise RuntimeError('%s 应为 JSON 对象' % source)
     if settings.get('disableAllHooks') or settings.get('allowManagedHooksOnly'):
         raise RuntimeError('%s 限制用户 Hook，无法保证项目命令路由。' % source)
+    permissions = settings.get('permissions', {})
+    if not isinstance(permissions, dict):
+        raise RuntimeError('%s 的 permissions 必须为 JSON 对象。' % source)
+    if permissions.get('additionalDirectories', []) != []:
+        raise RuntimeError('%s 的 permissions.additionalDirectories 扩大了项目读写范围。' % source)
     env = settings.get('env', {})
     if not isinstance(env, dict):
         raise RuntimeError('%s 的 env 必须为 JSON 对象。' % source)
@@ -40,12 +46,15 @@ def check_settings(settings, source):
 
 def check_overrides(args):
     # Called in the actual working directory, including relative --settings paths.
+    seen_settings = False
     for index, arg in enumerate(args):
         if arg == '--':
             break
         flag, equal, value = arg.partition('=')
         if flag in ('--bare', '--safe-mode'):
             raise RuntimeError('%s 会禁用路由 Hook。' % flag)
+        if flag == '--add-dir':
+            raise RuntimeError('Mac 项目会话不允许 --add-dir 扩大读写范围。')
         if flag not in ('--settings', '--setting-sources'):
             continue
         if not equal:
@@ -56,9 +65,12 @@ def check_overrides(args):
             if 'user' not in value.split(','):
                 raise RuntimeError('--setting-sources 必须包含 user 才能加载路由 Hook。')
         else:
+            if seen_settings:
+                raise RuntimeError('Mac 项目会话只接受一个 --settings。')
+            seen_settings = True
             if not value.lstrip().startswith('{'):
                 path = Path(value)
-                if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+                if not path.is_file() or path.stat().st_size > SETTINGS_LIMIT:
                     raise RuntimeError('--settings 需要不超过 2 MiB 的普通文件。')
                 value = path.read_text()
             check_settings(json.loads(value), '--settings')
@@ -155,13 +167,10 @@ def check_routing(cli, *, diagnostic=False):
     version = subprocess.run([cli, '--version'], stdin=subprocess.DEVNULL, text=True,
                              capture_output=True, timeout=10)
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', version.stdout.strip())
-    if version.returncode or not match or tuple(map(int, match.groups())) < (2, 1, 295):
-        raise RuntimeError('无法确认 Claude Code 版本支持 onFailure，需 2.1.295 或更新版本。')
+    if version.returncode or not match or tuple(map(int, match.groups())) < (2, 1, 314):
+        raise RuntimeError('当前桥接要求 Claude Code 2.1.314 或更新版本，请核对 CLI 版本。')
     if matcher == 'Bash':
-        detail = '旧 Bash Hook 不能保证 Monitor 命令在 Mac 执行，请按 docs/setup-vps.md 第 5 节改为 Bash|Monitor。'
-        if tuple(map(int, match.groups())) >= (2, 1, 314):
-            raise RuntimeError(detail)
-        print('WARN  ' + detail, file=sys.stderr)
+        raise RuntimeError('旧 Bash Hook 不能保证 Monitor 命令在 Mac 执行，请按 docs/setup-vps.md 第 5 节改为 Bash|Monitor。')
     return matcher
 
 
@@ -397,8 +406,10 @@ def private_projects(session):
     checked(libc.prctl(38, 1, 0, 0, 0))  # PR_SET_NO_NEW_PRIVS
 
 
-def project_command(cli, args):
-    """Leave explicit prompt choices intact. Routing does not depend on this hint."""
+def cli_command(cli, args, *, project):
+    """Keep the caller's file permissions and settings intact on both entry paths."""
+    if not project:
+        return [cli, *args]
     check_overrides(args)
     for arg in args:
         if arg == '--':
@@ -531,10 +542,10 @@ def main():
     base['PATH'] = str(Path.home() / '.local/bin') + ':/usr/local/bin:/usr/bin:/bin'
     env = session_env(base, wrappers)
     # No tool allowlist: retain the native harness, including file tools and agents.
-    claude_args = [str(Path.home() / '.local/bin/claude')]
+    cli = str(Path.home() / '.local/bin/claude')
     if project is not None or args == ['--check-routing']:
         try:
-            matcher = check_routing(claude_args[0], diagnostic=project is None)
+            matcher = check_routing(cli, diagnostic=project is None)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
             raise SystemExit('Bash 路由预检失败，未启动 Claude。%s' % error)
         if project is None:
@@ -544,7 +555,7 @@ def main():
     # Explicit flags supplied by the caller retain the native CLI's precedence.
     if project is None:
         os.chdir(control)
-        os.execve(claude_args[0], claude_args + args, env)
+        os.execve(cli, cli_command(cli, args, project=False), env)
     # Enrollment takes an exclusive lock on the same directory. Independent
     # launches share it only until exec, including the session PID registration.
     try:
@@ -572,7 +583,7 @@ def main():
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
             raise SystemExit('Mac 项目挂载检查失败，未启动 Claude。%s' % error)
         try:
-            command = project_command(claude_args[0], args)
+            command = cli_command(cli, args, project=True)
         except (OSError, RuntimeError, ValueError) as error:
             raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
         release_idle_mounts(control, session, peer)

@@ -19,7 +19,7 @@
 
 `uname -s` 正常返回 `Darwin`。需要在 VPS 执行时，把 `#vps` 加在命令首行或末行的末尾，例如 `uname -s #vps` 会返回 `Linux`。macOS 使用 bash 3.2 与 BSD 工具；export 不跨调用持久保存。持续开发服务应以前台进程配合 run_in_background，`command &` 后立即退出会被 Mac 进程守护清理。
 
-Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README.md"`。Read、Edit、Write 等原生文件工具使用 VPS 挂载目录下的绝对路径。heredoc 脚本仍转换挂载路径。含特殊字符且引号无法安全解析时会停止，优先使用项目相对路径。提交说明支持普通 `-m` 参数和带引号定界符的 `cat` 纯文本写法，其他文本不要依赖自动识别。`mac-project check` 与 `env CI=1 pnpm test` 分成两条调用，后者才能按项目命令路由到 Mac。
+Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README.md"`。用 Read、Edit、Write 操作 Mac 项目时，传入 VPS 挂载目录下的绝对路径。维护 VPS 用户规则时直接指定 `/home/claude/.claude/CLAUDE.md`，无需给文件路径加 `#vps`。heredoc 脚本仍转换挂载路径。含特殊字符且引号无法安全解析时会停止，优先使用项目相对路径。提交说明支持普通 `-m` 参数和带引号定界符的 `cat` 纯文本写法，其他文本不要依赖自动识别。`mac-project check` 与 `env CI=1 pnpm test` 分成两条调用，后者才能按项目命令路由到 Mac。
 
 同目录的多个窗口共享授权和 SSHFS。Mosh 短暂掉线时，只要本地启动器仍在运行，目录授权就还在。最后一个启动器关闭或被强制结束后，旧会话无法重新申请授权。重新进入该目录运行 `claude -c` 可续聊。VPS 的 Mosh 进程仍可能保留到超时，正常退出用 `/exit`。
 
@@ -68,7 +68,7 @@ Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README
 
 ### 先查看状态
 
-`scripts/cvm status` 同时显示会话和内存、仓库与两端安装版本、文件偏差、共同历史版本、日常及管理 SSH、VPS 回连、路由 Hook 和官方 CLI 版本。启动器和 Hook 与仓库一致时，才运行 `--check-routing`。在仍兼容旧 `Bash` 注册的 CLI 上会提示升级，暂不展示深检通过记录。基础项通过后，它通过 Tailscale 管理 SSH 复查 VPS 时钟同步，以及系统时区、语言与 Claude 用户设置是否一致。复查失败时返回非零，不展示旧的深检通过结果。它不建立 SSHFS 挂载，不写入体检结果。回连程序内容与当前仓库不同会跳过执行。版本不一致、存在未完成记录、文件偏离清单或连接失败时返回非零。尚未安装或已经卸载的设备也不会显示为正常部署。
+`scripts/cvm status` 同时显示会话和内存、仓库与两端安装版本、文件偏差、共同历史版本、日常及管理 SSH、VPS 回连、路由 Hook 和官方 CLI 版本。启动器和 Hook 与仓库一致时，才运行 `--check-routing`。当前版本要求 CLI 至少为 2.1.314 并注册 `Bash|Monitor`。基础项通过后，它通过 Tailscale 管理 SSH 复查 VPS 时钟同步，以及系统时区、语言与 Claude 用户设置是否一致。复查失败时返回非零，不展示旧的深检通过结果。它不建立 SSHFS 挂载，不写入体检结果。回连程序内容与当前仓库不同会跳过执行。版本不一致、存在未完成记录、文件偏离清单或连接失败时返回非零。尚未安装或已经卸载的设备也不会显示为正常部署。
 
 运行 `scripts/cvm doctor --deep` 会先做基础体检。两端都要有完整的 `cvm` 安装清单，版本一致，文件、链接目标、属主和权限与仓库匹配，且没有未完成操作。手动复制文件的部署可先做基础检查。要记录深检通过，先核对两端 `install --dry-run` 和原生入口备份，按[分步安装](deploy.md#分步安装)建立清单。Mac 的 `doctor.json` 记录通过时间（UTC）、官方 CLI 版本，以及启动器配置、两端安装记录、回连目标、体检仓库路径和已核对的时区语言的组合摘要。旧版记录缺少环境信息，升级后需重新深检。重新深检会先清除旧的通过标记，全部成功后再写回。换回连账号、重新安装或更新 CLI 后，单独运行基础体检不能替代新的深检。
 
@@ -89,15 +89,17 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 检查 | 如何看结果 |
 | --- | --- |
 | 启动参数与环境 | 检查新建和 `-c` 续聊时默认只追加指定的一句，项目工作目录和会话绑定不含设备标签，自动 Git 快照已关闭。不会读取个人规则、账号邮箱或历史会话。 |
-| Bash 返回 | 通过已安装脚本模拟三次 `PostToolUse`。`git log` 样例应替换项目根、虚构姓名、邮箱和认证头，按 VPS 时区换算 1 月的作者时间和 7 月的提交者时间，`cat` 的同一份样例必须原样保留，`git config --get user.name` 应返回 `[redacted]`。失败时不记录通过。 |
-| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。五次 `PreToolUse`、三次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
+| 本机信息 | Mac 命令沙箱中 `readlink` 和打开两处 `localtime` 均须返回权限错误。`defaults read -g` 不能返回 `AppleLanguages` 或 `AppleLocale`。只回传检查结论，不回传偏好值。 |
+| 凭据文件 | 临时项目的 `.env` 和 `.env.example` 只含随机测试标记。SSHFS 和 Mac 搜索沙箱应拒读前者，后者可读，递归搜索只命中模板。普通命令仍可读取两者。模拟免确认 `cat .env` 必须在执行前被拒。 |
+| Bash 返回 | 通过已安装脚本模拟 Git 身份和冬夏时间换算、网络 JSON、主机名、认证头、混合输出和源码保真。另经 `mac-run` 运行退出码为 17 的临时 Python 命令，验证标准错误的认证头被遮住，退出码不变。不会请求真实 IP 查询服务。 |
+| Hook 耗时 | 按注册的启动方式在 VPS 单独计时。六次 `PreToolUse`、八次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)分别打印毫秒数，含进程启动和事件处理，不含 CLI 调度、命令本身或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 核对项目专用 `HOME`、缓存、`TMPDIR` 的位置和可写性，以及固定 `PATH`、独立 Git 配置、时区语言、Bash 自身和桥接变量。额外导出项会导致失败。 |
 | 目录沙箱 | 在临时项目通过 `..` 和指向父目录的链接尝试打开项目外目录，不枚举内容。能打开任一路径或缺少结果都判 `FAIL`。 |
 | SSHFS 链接保护 | 核对本轮挂载进程显式带有 `contain_symlinks`。从 VPS 挂载点读取普通相对链接并核对随机内容。绝对链接和 `links/parent → ../source.txt` 必须在 `readlink` 时都返回 `EPERM`。后者仍指向项目内，专门验证 `..` 限制。链接缺失、读取成功或其他错误都不能算作成功拦截。 |
-| VPS 原生文件工具 | 深检前后核对 CLI 版本及[两项权限](setup-vps.md#5-cli-设置与全局规则)。CLI 低于 2.1.314、用户设置中任一开关不是布尔值 `true`，或配置了额外工作目录时判 `FAIL`。仅核对用户设置，不调用模型。 |
+| VPS 原生文件工具 | 深检核对新建、续接、自定义提示和 VPS 直登参数，确保启动器没有添加[工作目录外读写限制](setup-vps.md#5-cli-设置与全局规则)，且调用者的 `--settings` 原样保留。检查前后读取 VPS 用户设置，旧开关应缺省或为布尔值 `false`。任一仍为 `true`、格式错误或配置了额外工作目录时判 `FAIL`。不调用模型，无法判断具体项目或管理策略的最终权限。 |
 | 自动批准 | VPS 用户配置默认使用 `bypassPermissions` 时显示 `WARN`，不会更改设置。实际会话模式另行核对。 |
 
-`WARN` 不阻断已有部署的功能验收。隐私结果只记录 Mac 沙箱、SSHFS 链接保护、VPS 文件工具配置三项是否通过以及是否默认自动批准。`status` 显示上次深检的结果。旧记录缺少任一项，或修改权限、配置后，都要重新深检。
+`WARN` 不阻断已有部署的功能验收。隐私结果只记录 Mac 沙箱、SSHFS 链接保护、VPS 文件工具配置、隐私脱敏检查是否通过以及是否默认自动批准。`status` 显示上次深检的结果。过去要求启用文件限制的深检记录不再适用。修改权限或配置后要重新深检。
 
 入口由管理员维护，见[动态目录沙箱](setup-mac.md#动态目录沙箱)。日常换目录直接运行 `claude`。深检不扫描私人文件，不验证每个 SSH 授权条目、网络出口或模型实际收到的内容。另核对旧密钥不能登录、普通 SSH 与默认 SFTP 被拒绝、同级测试文件不能经命令或文件通道访问。
 
@@ -124,14 +126,20 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | `git log`、`git show` 提交头、`git var`、`git shortlog`、`git blame` | 常见姓名和邮箱显示为 `[name]`、`[email]`，保留标准提交号、补丁和 blame 源码列。指定 `%an`、`%cn` 等姓名格式时，整行元数据可能显示为 `[identity]`。带补丁的结果经筛选可能丢失边界，`git show --format=…` 后的对象哈希也可能指向文件内容。这些情况优先保留原文。 |
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
 | Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
+| `scutil --get ComputerName`、`uname -a`、`networksetup` | 常见身份和设备查询整段替换，单独的 `uname -s` 仍能确认 Darwin。 |
+| `curl`、Python 等返回的地址或 JSON | 单独的非回环 IP 显示为 `[ip]`，常见令牌、主机名和时区字段会被替换。含 IP 的定位响应中，常见城市、坐标等字段显示为 `[location]`。同名业务字段也可能被遮住。 |
+| `pwd && cat example.py` | 将首行项目路径替换为 `[project]`，保留后续文件正文。 |
+| 直接展示凭据文件 | 调用前拒绝常见 `cat .env`、`head .npmrc`、`cat "$GIT_CONFIG_GLOBAL"` 等读取请求。简单查看命令使用与原生搜索相同的沙箱。构建、测试和任意脚本仍需信任。 |
 
-组合查询仅补充常见身份命令与 `date` 或 `locale` 的组合，如 `whoami && date`、`hostname; date; locale`。匹配时整组结果显示为 `[redacted]`。单独查日期、语言或与源码混合输出仍按原规则处理。
+常见身份查询与 `date` 或 `locale` 的组合，如 `whoami && date`、`hostname; date; locale`，整组结果显示为 `[redacted]`。单独查日期和语言仍显示命令环境。Mac 上的网络请求使用本机出口，服务端仍能观察来源地址。返回过滤无法限制程序发送的内容。
 
 **Git 时间。** [Git 默认日期](https://git-scm.com/docs/git-log)保留提交时的时区。返回 Hook 才按 VPS 用户 `~/.claude/settings.json` 的 `env.TZ` 换算，按提交当时的夏令时规则处理。例如 `America/Los_Angeles` 下，`Mon Dec 21 15:18:55 2026 +0800` 显示为 `Sun Dec 20 23:18:55 2026 -0800`。两者是同一时刻。无法读取目标时区时，可识别的日期字段显示 `[date]`。
 
 覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
 
-**原文优先。** `cat`、`git show HEAD:file`、`git diff`、源码搜索、无法可靠分类的混合输出保留原文。原生 Read、Edit、Write、Glob、Grep、CLI 内部 Git、`#vps`、Monitor、后台流、图片、含空字节的结果及失败回显不在覆盖范围内。自定义格式、彩色输出、截断、命令参数和代码里的敏感内容仍可能进入上下文。不要用真实密钥测试。
+**原文优先。** 普通源码的 `cat`、`git show HEAD:file`、`git diff`、源码搜索和无法可靠分类的混合输出保留原文。显式读取单一日志类型（`.log`、`.jsonl`）时会尝试过滤诊断和结构化字段。原生文件工具通过 Mac 沙箱限制[指定凭据文件](setup-mac.md#凭据文件)，普通文件内容和搜索命中不会做全文替换。CLI 内部 Git、`#vps`、Monitor、后台流、图片和二进制结果没有 Bash 成功返回过滤。自定义脚本、截断、命令参数和代码里的敏感内容仍可能进入上下文。不要用真实密钥测试。
+
+**失败命令。** Mac 端对直接运行的 Python、Node、npm、curl 等命令，在原有进程守护中按行处理最终标准错误中的常见认证头、URL 凭据和本机路径。普通标准输出、命令内部的管道和文件重定向保持原样。失败命令的标准输出、未识别的错误格式、极长行和复合脚本都可能漏过。此处理不读取历史记录，不保存替换表。
 
 返回 Hook 可能被中断、超时或被其他设置影响。[官方说明](https://code.claude.com/docs/en/hooks#posttooluse-decision-control)指出，遥测等可在它运行前取得原文，替换结构不匹配时模型也可能拿到原文。[失败事件](https://code.claude.com/docs/en/hooks#posttoolusefailure-decision-control)不能依此替换错误。历史会话和外部日志不会被清理。
 
@@ -190,7 +198,8 @@ Hook 默认不输出计时。启用后，在 [Claude Code 调试日志](https://
 2. 在实际使用的 Mac 终端，用 `type -a claude`、`type -a claude-ssh` 核对入口。进入临时目录运行 `claude-ssh --version`，验证启动器能以 VPS 普通用户建立项目挂载并运行官方 CLI。再运行 `claude-ssh` 核对订阅、权限模式，并完成下方运行环境验收；启用 Mosh 后再验一次。
 3. 在对话中调用 Bash 执行 `uname -s`，检查 Hook 自动路由。当前 CLI 提供 Monitor 时，让它也执行一次短命令 `uname -s`。两者都应返回 `Darwin`。执行 `uname -s #vps` 应返回 Linux。`command -v git #vps` 应返回 `~/.local/libexec/claude-mac/git`，`git rev-parse --show-toplevel #vps` 应返回临时项目在 VPS 上的挂载路径。
 4. 准备一个文本夹具和独立测试，让 Claude 原生 Read、Edit、Write；Mac 本机独立读回 diff，运行测试并核对退出码和 Darwin，不修改测试断言。
-   再开一个未添加额外目录的新会话，只用原生 Read 读项目内标记和 VPS 的 `/etc/os-release`，只报告成功或拒绝。前者应成功，后者应明确因超出工作目录而拒绝。让原生 Write 尝试在 VPS 的 `/tmp` 下新建随机命名的空白测试文件，也应被拒绝。禁止改用命令或 MCP。文件不存在、工具没调用或模型自行拒绝都不能算通过。
+   在 VPS 以同一普通账号新建一个独立临时目录，在里面创建 `.claude/CLAUDE.md`，写入虚构标记。记下绝对路径，确保它位于 Mac 项目挂载之外。不要改动真实规则文件、读取凭据或将临时目录加为工作目录。
+   从 Mac 新开项目会话，让 Claude 只用原生 Read、Edit 将该测试标记替换，再用 Write 在同一测试目录新建测试文件。正常权限询问按当前模式处理。在 VPS 终端核对两个文件内容，最后清理本次创建的文件和临时目录。禁止改用 Bash 或 MCP 代替原生文件工具。若出现 `blockReadsOutsideWorkingDirectories` 或 `blockWritesOutsideWorkingDirectories`，按[旧版迁移步骤](setup-vps.md#5-cli-设置与全局规则)核对。此项只验证项目外普通文件，真实用户配置仍受 CLI 的[受保护路径规则](https://code.claude.com/docs/en/permission-modes#protected-paths)约束。
 5. 如需图像、子 agent、Notebook、MCP、项目 hooks，逐项验证真实工具调用和执行主机。基本文本验收不能代表这些能力全部可用。
    搜索路由需在独立目录实际调用 Glob 与 Grep，核对文件列表、命中文本、中文空格路径及无匹配结果；直接运行 rg 不能替代模型工具调用的验收。
 6. 在无业务影响的 sleep 测试中验证超时和停止后 Mac 子进程结束；对真实编辑中断先读回状态，再决定重试。
@@ -217,7 +226,7 @@ uname -s; date '+%Z %z'; printf '%s\n' "$TZ" "$LANG" "$LC_ALL" "$LANGUAGE"; loca
 
 应返回 `Darwin`，当前 UTC 偏移、时区名、语言和字符集应与 VPS 配置一致。在 Mac 普通终端另跑一次，与部署前本机的输出比较，确认没有变化。会话外的 VPS 终端不持有目录授权，直接运行 `mac-project exec` 应被拒绝。
 
-这项设置影响回连命令及其子进程的默认值，包括测试、构建和新 Git 提交。命令可自行覆盖变量。历史提交和日志保留原来的时间信息。[Bash 返回](#bash-返回脱敏)只换算可识别的 Git 时间。直接读取 macOS 系统偏好仍能看到本机地区。它不改变 SSHFS 文件内容，也不接管单独运行的插件或 MCP 服务。
+这项设置影响回连命令及其子进程的默认值，包括测试、构建和新 Git 提交。命令可自行覆盖变量。历史提交和日志保留原来的时间信息。[Bash 返回](#bash-返回脱敏)只换算可识别的 Git 时间。v1.3.0 限制本机时区链接和全局偏好读取，无法保证所有系统接口都隐藏地区。它不改变 SSHFS 文件内容，也不接管单独运行的插件或 MCP 服务。
 
 核对实际 CLI 访问 Anthropic 的代理/路由日志与准备阶段一致；不以 Mac 出口、root shell 或普通 IP 查询站的出口代替。若语言或时区不一致，检查 VPS 用户 `settings.json` 中的 `env.TZ/LANG/LC_ALL/LANGUAGE`，以及项目、项目本地、受管设置和 `--settings` 的覆盖。按 [固定 Claude 会话环境](setup-vps.md#固定-claude-会话环境) 修正后新开会话复验；不要求把整台 Mac 改成服务器语言。
 
@@ -301,11 +310,23 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ## 升级部署
 
+### v1.3.0 隐私保护
+
+已完成 v1.2.1 受限回连迁移的用户沿用账号、项目权限、密钥、Claude 偏好和两条 Hook 注册。从更早版本升级时，同时完成下节迁移。以下步骤只在确定切换时进行。
+
+1. 在原版本记录 `scripts/cvm status` 和可回退版本，备份每台 Mac 的 `/Library/ClaudeMac/project_gate.py`。两台都退出项目窗口，正常卸载空闲项目挂载，避免旧 SFTP 进程保留原策略。
+2. 每台 Mac 先按[动态目录沙箱](setup-mac.md#动态目录沙箱)单独安装同一干净提交的受限入口。旧入口会拒绝 `cvm-search-v3`。`cvm upgrade` 不替换该文件。
+3. A 执行 `scripts/cvm upgrade --dry-run`，核对后用 `scripts/cvm upgrade` 更新 A 和共享 VPS。B 使用同一提交执行 `scripts/cvm install mac --dry-run`，核对后执行 `scripts/cvm install mac`。单机省略 B。
+4. 在共享 VPS 按[第 5 节](setup-vps.md#5-cli-设置与全局规则)核对并迁移旧版全局文件限制。先确认新启动器已安装，保留个人规则和确认模式。
+5. 逐台运行 `scripts/cvm doctor --deep`、`scripts/cvm status`，确认本机偏好、凭据文件、返回脱敏和原有隔离检查全部通过，再开新会话。按[首次验收](#首次验收)核对 VPS 临时规则文件读写、Mac 项目隔离和普通开发流程。不要打印真实配置。
+
+**回退**　先退出所有项目窗口，正常卸载挂载。若已迁移全局限制，先按备份恢复旧启动器所需的两项权限。按下节回退步骤恢复与旧版匹配的两端脚本和每台 Mac 受限入口，复核属主和权限后用原版仓库重新深检。回退会失去新增隐私保护。
+
 ### v1.2.1 受限回连迁移
 
 先[检查 SSHFS 链接保护](setup-vps.md#检查-sshfs-链接保护)。同一轮授权下，无法确认挂载显式启用了 `contain_symlinks` 时，空闲挂载会正常卸载再重建。若仍有会话使用它，启动器保留挂载并拒绝新会话。退出该项目的所有窗口后再试，不要强制卸载。
 
-升级前核对 VPS 的 Claude Code 至少为 2.1.314，按 [VPS 第 5 节](setup-vps.md#5-cli-设置与全局规则)备份并合并文件工具的两项权限。已经迁移受限回连、但仍使用隐式链接保护的开发版也要按下方步骤升级桥接脚本。受限入口和 SSH 授权已匹配时保留原配置。
+升级前核对 VPS 的 Claude Code 至少为 2.1.314。直接升到 v1.3.0 时按上节处理文件工具权限。已经迁移受限回连、但仍使用隐式链接保护的开发版也要按下方步骤升级桥接脚本。受限入口和 SSH 授权已匹配时保留原配置。
 
 旧授权无法直接使用新版命令和文件通道。每台已登记的 Mac 都要准备好再切换共享 VPS。调整 SSH 和安装受限入口前先取得机主确认。
 

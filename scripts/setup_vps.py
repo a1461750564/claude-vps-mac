@@ -278,6 +278,9 @@ def result_hook(hooks, template, *, detach=False):
     return True
 
 
+FILE_LIMITS = ('blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories')
+
+
 def merged_settings(current, env, choices, group, post):
     require(isinstance(current, dict), 'settings.json 顶层必须是对象。')
     result = copy.deepcopy(current)
@@ -289,6 +292,9 @@ def merged_settings(current, env, choices, group, post):
     require(isinstance(result.get('permissions', {}), dict), 'permissions 格式错误。')
     require(result.get('permissions', {}).get('additionalDirectories', []) == [],
             'permissions.additionalDirectories 扩大了工作目录范围，请先核对。')
+    for key in FILE_LIMITS:
+        require(type(result.get('permissions', {}).get(key, False)) is bool, 'permissions.' + key + ' 必须为布尔值。')
+        require(key not in choices.get('permissions', {}), '请更新向导，桥接不再设置 VPS 文件读写限制。')
     for name in ('CLAUDE_CODE_SIMPLE', 'CLAUDE_CODE_SAFE_MODE'):
         require(str(values.get(name, '')).lower() not in ('1', 'true', 'on', 'yes'), name + ' 会禁用 Hook。')
     for section, items in [('env', env), ('env', choices['env']), ('permissions', choices.get('permissions', {}))]:
@@ -344,7 +350,7 @@ def version():
     result = subprocess.run([str(CLI), '--version'], text=True, capture_output=True, timeout=10)
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', result.stdout.strip())
     require(not result.returncode and match and tuple(map(int, match.groups())) >= (2, 1, 314),
-            'VPS 原生文件工具读写限制要求 Claude Code 2.1.314 或更新版本。')
+            '当前桥接要求 Claude Code 2.1.314 或更新版本。')
     return match[0]
 
 
@@ -370,6 +376,7 @@ def settings_step(action, request, facts):
         require(facts['installed'] == request['installed'], 'CLI 安装状态已变化，请重新预检。')
     if action == 'plan':
         return {'digest': fingerprint(original), 'changed': current != updated,
+                'global_limits': any(updated.get('permissions', {}).get(key) for key in FILE_LIMITS),
                 'bypass': updated.get('permissions', {}).get('defaultMode') == 'bypassPermissions'}
     require(fingerprint(original) == request['digest'], '预检后 settings.json 已变化，请重新预检。')
     if action == 'prepare':

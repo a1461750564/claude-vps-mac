@@ -19,6 +19,16 @@ def decide(command, env=ENV, **fields):
 
 
 class Decide(unittest.TestCase):
+    def test_direct_credential_reads_only(self):
+        for cmd in ('cat .env', 'head -10 config/.env.local', 'cd sub && /bin/cat .env.production.local',
+                    'grep token .npmrc', 'awk 1 .pypirc', 'rg -e secret id_ed25519', 'cat < .env',
+                    'command cat "$GIT_CONFIG_GLOBAL"', 'cat "${GIT_CONFIG_GLOBAL}" | head'):
+            with self.subTest(cmd=cmd), self.assertRaisesRegex(hook.Refused, '凭据'):
+                decide(cmd)
+        for cmd in ('cat .env.example', 'cat .env.template', 'cat id_ed25519.pub', 'rg .env src', 'rg --files -g .env',
+                    'npm run build --env-file .env', 'git status .env', 'test -f .env', 'cat <<EOF\ncat .env\nEOF'):
+            self.assertRouted(cmd)
+
     def assertRouted(self, command):
         updated = decide(command)
         self.assertEqual(shlex.split(updated['command']), [hook.MAC_RUN, command])
@@ -496,8 +506,62 @@ class BashResult(unittest.TestCase):
     def test_only_common_identity_and_time_queries_are_added(self):
         for command in ('git config user.name; date', 'hostname; date; locale', 'whoami && date'):
             self.assertEqual(self.displayed(command, 'example\nFri Dec 25\n')[0], '[redacted]\n')
-        for command in ('date', 'locale', 'uname -a', 'hostname; date; cat sample', 'date "+%Y"; hostname'):
+        for command in ('date', 'locale', 'uname -s', 'hostname; date; cat sample', 'date "+%Y"; hostname'):
             self.assertIsNone(hook.result_output(self.event(command, self.sample), self.env))
+
+    def test_host_queries_and_ip_responses(self):
+        for command in ('uname -a', 'scutil --get ComputerName', 'sysctl -n kern.hostname',
+                        'python3 -c "import socket; print(socket.gethostname())"',
+                        'curl -s example.invalid | jq -r .city',
+                        'readlink /etc/localtime', 'defaults read -g AppleLanguages', 'dscl . -read /Users/test'):
+            self.assertEqual(self.displayed(command, 'sample\n')[0], '[redacted]\n')
+        for command in ('networksetup -getinfo Wi-Fi', 'ifconfig en0', 'scutil --dns'):
+            self.assertEqual(self.displayed(command, 'sample\n')[0], '[local network]\n')
+        for command in ('curl -s https://example.invalid', 'python3 addr.py', 'node inspect.js',
+                        'curl -s example.invalid | jq -r .ip'):
+            for raw in ('203.0.113.5', '2001:db8::1', 'fe80::123%en0'):
+                self.assertEqual(self.displayed(command, raw + '\n')[0], '[ip]\n')
+            for value in ('127.0.0.1', '::1', '1.0.0', 'v2.0.1.1', 'const ip = "203.0.113.5"'):
+                self.assertIsNone(hook.result_output(self.event(command, value), self.env))
+
+    def test_json_preserves_unrelated_fields_spacing_and_literals(self):
+        raw = ('{\n  "ip": "203.0.113.9", "city":"Sample City", "lat":-10.1, "timezone":"Test/Area",\n'
+               '  "data":[{"access_token":"opaque","email":"x@y.test","ok":true}], "count": 2.5000\n}\n')
+        want = ('{\n  "ip": "[ip]", "city":"[location]", "lat":"[location]", "timezone":"[redacted]",\n'
+                '  "data":[{"access_token":"[redacted]","email":"[email]","ok":true}], "count": 2.5000\n}\n')
+        for command in ('curl -s https://example.invalid', 'python3 api.py', "python3 - <<'PY'\nprint(1)\nPY", 'npm test'):
+            self.assertEqual(self.displayed(command, raw)[0], want)
+        for command in ('cat data.json', 'git diff', 'git show HEAD:data.json', 'rg ip data.json',
+                        'python3 -c \'print(open("sample.json").read())\'',
+                        'python3 - <<PY\nprint(Path("sample.json").read_text())\nPY',
+                        'node -e \'console.log(fs.readFileSync("sample.json"))\'',
+                        'python3 api.py #vps', 'cat <<EOF\n' + raw + 'EOF'):
+            self.assertIsNone(hook.result_output(self.event(command, raw), self.env))
+        raw = '{"city":"Example","location":"warehouse","code":"token=unchanged"}'
+        self.assertIsNone(hook.result_output(self.event('python3 report.py', raw), self.env))
+
+    def test_mixed_and_inline_errors_do_not_rewrite_code(self):
+        code = 'const sample = "Authorization: Bearer synthetic";\n' + self.project + '/literal\n'
+        for command in ('pwd && cat example.py', 'pwd; rg token demo.py'):
+            self.assertEqual(self.displayed(command, self.project + '/src\n' + code)[0], '[project]/src\n' + code)
+        err = 'Error: request failed Authorization: Bearer synthetic\n'
+        self.assertEqual(self.displayed('npm test', err + code)[0], 'Error: request failed Authorization: [redacted]\n' + code)
+        self.assertEqual(self.displayed('python3 demo.py', code, err)[1], 'Error: request failed Authorization: [redacted]\n')
+
+    def test_log_and_structured_metadata_do_not_rewrite_literal_payloads(self):
+        entry = {'accessToken': 'opaque', 'email': 'dev@example.invalid', 'AppleLanguages': ['xx'],
+                 'timezone': {'id': 'Test/Zone'}, 'example': '{"token":"literal"}', 'ok': False}
+        want = dict(entry, accessToken='[redacted]', email='[email]', AppleLanguages='[redacted]', timezone='[redacted]')
+        for command in ('cat run.jsonl', 'python3 api.py', 'curl -s example.invalid'):
+            raw = json.dumps(entry) + '\n' + json.dumps(entry)
+            self.assertEqual(self.displayed(command, raw)[0], json.dumps(want) + '\n' + json.dumps(want))
+        self.assertEqual(self.displayed('rg token worker.log', 'worker.log:14:access_token=sample\n')[0],
+                         'worker.log:14:access_token=[redacted]\n')
+        self.assertEqual(self.displayed('npm test', 'Error: https://user:opaque@host.invalid/')[0],
+                         'Error: https://[redacted]@host.invalid/')
+        self.assertEqual(self.displayed('python3 cwd.py', self.project + '\n')[0], '[project]\n')
+        for command in ('rg token worker.log src.py', 'cat worker.log script.py', 'rg token .'):
+            self.assertIsNone(hook.result_output(self.event(command, 'access_token=sample'), self.env))
 
     def test_preserve_raw_read_search_diff_and_mixed_output(self):
         for command in ('cat sample.py', 'cat sample.py >&2', 'rg -n .', 'sed -n 1p script', 'git grep Author',

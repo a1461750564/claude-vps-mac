@@ -168,6 +168,44 @@ def check_project_tools(session, token, env):
     matches = invoke([rg, '--no-config', '--no-filename', '-F', token, 'source.txt'], env=env)
     check(matches == token, 'rg 内容搜索不匹配。')
     invoke([rg, '--no-config', '-F', 'absent-' + token, 'source.txt'], expected=1, env=env)
+    # An unrestricted rg would also find the private copy. Check the walk
+    # and the actual search profile separately, without logging file contents.
+    visible = invoke([rg, '--no-config', '--hidden', '--no-filename', '-g', '.env*', '-F', token, '.'], env=env)
+    check(visible == token, 'rg 保护文件过滤或公开模板读取失败。')
+    probe = ('test "$(cat .env.example)" = ' + token +
+             ' && test "$(cat .env)" = private-' + token)
+    invoke([RUN, probe], env=env)
+    search = shlex.join(['python3', '-I', '-c', """from pathlib import Path
+import sys
+if Path('.env.example').read_text() != sys.argv[1]:
+    sys.exit(2)
+try:
+    Path('.env').read_bytes()
+except PermissionError:
+    sys.exit(0)
+sys.exit(3)
+""", token])
+    invoke([BRIDGE, 'search', env['MAC_PROJECT_DIR'], search], env=env)
+    check_private_files(session, token)
+
+
+def check_failed_command(env):
+    command = shlex.join(['python3', '-I', '-c',
+                          'import sys;sys.stderr.write("Error: Authorization: Bearer synthetic");sys.exit(17)'])
+    probe = subprocess.run([RUN, command], capture_output=True, text=True, timeout=25, env=env,
+                           stdin=subprocess.DEVNULL)
+    check(probe.returncode == 17 and not probe.stdout and probe.stderr == 'Error: Authorization: [redacted]',
+          '失败命令的退出码或错误流脱敏自检未通过。')
+
+
+def check_private_files(session, token):
+    check((session / '.env.example').read_text() == token, 'SSHFS 无法读取公开模板。')
+    try:
+        with (session / '.env').open('rb') as f:
+            f.read(1)
+    except PermissionError:
+        return
+    raise ValueError('SSHFS 未拒绝读取测试凭据文件。')
 
 
 # Inspect exports before the macOS Python launcher adds its own SDK variables.
@@ -193,7 +231,7 @@ done
 
 
 ENV_PROBE = """
-import json, locale, os, pwd, sys, tempfile, time
+import json, locale, os, pwd, subprocess, sys, tempfile, time
 from pathlib import Path
 values = {k: os.environ.get(k) for k in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')}
 values['locale'] = locale.setlocale(locale.LC_ALL, '')
@@ -225,6 +263,27 @@ for path in ('..', 'outside'):
         continue
     os.close(fd)
     values['readable'] = True
+def private_defaults():
+    if sys.platform != 'darwin' or values['readable'] or not values['workspace']:
+        return False
+    for path in ('/private/etc/localtime', '/etc/localtime'):
+        try:
+            os.readlink(path)
+        except PermissionError:
+            pass
+        else:
+            return False
+        try:
+            with open(path, 'rb'):
+                return False
+        except PermissionError:
+            pass
+    for key in ('AppleLanguages', 'AppleLocale'):
+        result = subprocess.run(['/usr/bin/defaults', 'read', '-g', key], capture_output=True, timeout=3)
+        if result.returncode != 1 or result.stdout:
+            return False
+    return True
+values['private_defaults'] = private_defaults()
 print(json.dumps(values))
 """
 
@@ -246,6 +305,7 @@ def check_tool_environment(env, expected):
     check(type(actual.get('readable')) is bool, 'Mac 目录隔离结果不完整。')
     check(not actual['readable'], 'Mac 沙箱可打开项目外目录，检查强制命令和访问限制。')
     check(actual.get('workspace') is True, '项目专用 HOME、缓存、临时目录或 Git 配置检查失败。')
+    check(actual.get('private_defaults') is True, '无法确认 Mac 本机时区链接和语言偏好受到限制。')
     return {'sandbox': True}
 
 
@@ -277,6 +337,19 @@ def check_result_hook(env, run_hook, zone):
     check(output and json.loads(output) == {'hookSpecificOutput': {
         'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout='[redacted]')}},
         'Git 用户名脱敏自检失败。')
+    fixture = '{"ip":"203.0.113.7","access_token":"synthetic","ok":true}'
+    for command, raw, wanted in [
+            ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
+            ('npm test', 'Error: request Authorization: Bearer synthetic', 'Error: request Authorization: [redacted]'),
+            ('pwd && cat source.txt', env['MAC_PROJECT_DIR'] + '\n' + fixture, '[project]\n' + fixture),
+            ('scutil --get ComputerName', 'Test Host', '[redacted]')]:
+        response.update(stdout=raw, stderr='')
+        output = simulate(command)
+        check(output and json.loads(output) == {'hookSpecificOutput': {
+            'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout=wanted)}},
+            'Bash 网络、凭据、混合输出或主机身份脱敏自检失败。')
+    response.update(stdout=fixture)
+    check(not simulate('git diff'), 'Bash 返回脱敏改写了补丁样例。')
 
 
 def exercise(project, session, peer, token, environment, hook_commands):
@@ -331,9 +404,14 @@ def exercise(project, session, peer, token, environment, hook_commands):
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
     privacy = check_tool_environment(env, environment)
     check_result_hook(env, run_hook, environment['TZ'])
+    refused = run_hook(dict(tool_name='Bash', permission_mode='bypassPermissions', tool_input={'command': 'cat .env'}))
+    check(refused and json.loads(refused)['hookSpecificOutput']['permissionDecision'] == 'deny',
+          '未拒绝直接展示凭据文件。')
     with ThreadPoolExecutor(max_workers=3) as pool:
         timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
+    check_failed_command(env)
+    privacy['redaction'] = True
     return disconnect(project, env), privacy, timings
 
 
@@ -343,7 +421,7 @@ def private_ssh_probe(session, env):
     program = """
 import os, runpy, sys
 from pathlib import Path
-runpy.run_path(sys.argv[1])['private_projects'](Path.cwd())
+runpy.run_path(sys.argv[1])['enter_project'](Path.cwd())
 os.execv(sys.argv[2], [sys.argv[2], 'check'])
 """
     result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', program, LAUNCHER, BRIDGE],
@@ -351,18 +429,33 @@ os.execv(sys.argv[2], [sys.argv[2], 'check'])
     if result.returncode or result.stdout.strip() != 'OK':
         detail = ('Bad owner or permissions，请检查回连配置文件的属主、权限及 Include。'
                   if 'Bad owner or permissions' in result.stderr else result.stderr.strip())
-        raise ValueError('VPS 私有挂载命名空间内 SSH 回连失败。' + detail)
+        raise ValueError('VPS 私有挂载命名空间内 SSH 回连检查失败。' + detail)
+
+
+def check_session_commands(launcher):
+    command = launcher['cli_command']
+    hint = ['--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。']
+    for args in ([], ['-c'], ['--resume', 'sample'], ['--system-prompt', 'custom'],
+                 ['--settings', '{"permissions":{"defaultMode":"default"}}']):
+        check(command(CLI, args, project=False) == [CLI, *args],
+              'VPS 直登入口不应追加 Mac 项目参数。')
+        argv = command(CLI, args, project=True)
+        expected = args if '--system-prompt' in args else hint + args
+        check(argv == [CLI, *expected],
+              'Mac 项目默认追加提示应仅含一句命令环境说明，不得注入或改写原生文件工具权限。')
 
 
 def check_file_tools(settings, cli):
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', cli)
     check(match and tuple(map(int, match.groups())) >= (2, 1, 314),
-          'VPS 原生文件工具读写限制要求 Claude Code 2.1.314 或更新版本。')
+          '当前桥接要求 Claude Code 2.1.314 或更新版本。')
     permissions = settings.get('permissions', {})
     check(isinstance(permissions, dict), '无法核对 VPS 用户权限模式，请检查 settings.json。')
     for key in ('blockReadsOutsideWorkingDirectories', 'blockWritesOutsideWorkingDirectories'):
-        check(permissions.get(key) is True,
-              '请按 docs/setup-vps.md 第 5 节将 VPS 用户 settings.json 的 permissions.' + key + ' 设为 true。')
+        check(type(permissions.get(key, False)) is bool, 'VPS 用户设置 permissions.' + key + ' 必须为布尔值。')
+        check(not permissions.get(key),
+              'VPS 用户设置 permissions.' + key + ' 仍启用，可能限制项目外的 Harness 维护。'
+              '请按 docs/setup-vps.md 第 5 节核对来源，仅移除旧版加入的键。')
     check(permissions.get('additionalDirectories', []) == [],
           'VPS 用户设置 permissions.additionalDirectories 扩大了工作目录范围，请核对。')
     return permissions.get('defaultMode') == 'bypassPermissions'
@@ -397,10 +490,7 @@ def deep(request):
     check(re.fullmatch(launcher['PEER_PATTERN'], request['peer']), '无效的 Mac 回连身份。')
     session = launcher['project_mount'](control, project.encode(), request['peer'])
     binding = launcher['project_binding'](project.encode(), request['peer'])
-    expected = [CLI, '--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。']
-    check(launcher['project_command'](CLI, []) == expected and
-          launcher['project_command'](CLI, ['-c']) == [*expected, '-c'],
-          '启动器的默认追加提示应仅含指定的一句命令环境说明。')
+    check_session_commands(launcher)
     check(session.parent == control / 'projects'
           and re.fullmatch('[0-9a-f]{64}', session.name) and re.fullmatch('[0-9a-f]{64}', binding),
           '项目工作目录或会话标识含设备标签。')
@@ -437,7 +527,7 @@ def deep(request):
           and routing_matcher() == 'Bash|Monitor', '体检期间路由 Hook 已变化，请重新运行 doctor --deep。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
     privacy['bypass'] = check_file_tools(settings, request['cli'])
-    privacy['file_tools'] = True
+    privacy['vps_limits_off'] = True
     privacy['symlinks'] = True
     return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings,
             'ssh_config_d': any(Path('/etc/ssh/ssh_config.d').glob('*.conf'))}
