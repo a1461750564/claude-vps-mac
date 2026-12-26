@@ -440,6 +440,12 @@ def runtime_samples():
         ("SyntaxError: Unexpected token '}' at line 7", "SyntaxError: Unexpected token '}' at line 7"),
         ('jwt: enabled auth 200 jwt=fict-1', 'jwt: enabled auth 200 jwt=[redacted]'),
         ('primary_key=id cache_key: orders:page:2', 'primary_key=id cache_key: orders:page:2'),
+        ('hotkey: ctrl+k sortKey: createdAt cacheKey=user:12 user=fict-1 APP_KEY=theme',
+         'hotkey: ctrl+k sortKey: createdAt cacheKey=user:12 user=[redacted] APP_KEY=[redacted]'),
+        ('{"routing_key":"orders.created","queryKey":"fict-1","hmacKey":"users"}',
+         '{"routing_key":"orders.created","queryKey":"[redacted]","hmacKey":"[redacted]"}'),
+        ("Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10",
+         "Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10"),
         ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
 

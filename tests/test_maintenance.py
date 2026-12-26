@@ -1003,7 +1003,10 @@ class Commands(Temporary):
                          'Config { token: "[redacted]", retry: 3 }', 'password: Some("[redacted]")',
                          '初始密码为[redacted]，订单号：ORD-1', '--deploy-key [redacted] tenantKey=[redacted]',
                          '{"SERVICE_ROLE_KEY":"[redacted]","pass":12,"fail":0}', 'PASS src/demo.test.js',
-                         "SyntaxError: Unexpected token '}' at line 7", 'jwt: enabled auth 200 jwt=[redacted]'):
+                         "SyntaxError: Unexpected token '}' at line 7", 'jwt: enabled auth 200 jwt=[redacted]',
+                         'hotkey: ctrl+k sortKey: createdAt cacheKey=user:12 user=[redacted] APP_KEY=[redacted]',
+                         '{"routing_key":"orders.created","queryKey":"[redacted]","hmacKey":"[redacted]"}',
+                         "Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10"):
             self.assertIn(expected, samples[0][2])
         self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
                          (1, '1c1\n< const token = "literal";\n---\n> const token = "example";\n', ''))

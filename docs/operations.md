@@ -141,7 +141,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 常见身份查询与 `date` 或 `locale` 的组合，如 `whoami && date`、`hostname; date; locale`，整组结果显示为 `[redacted]`。单独查日期和语言仍显示命令环境。Mac 上的网络请求使用本机出口，服务端仍能观察来源地址。返回过滤无法限制程序发送的内容。
 
-**Git 时间**　[Git 默认日期](https://git-scm.com/docs/git-log)保留提交时的时区。v1.5.0 的 Mac 过滤器把可识别的时间换算到固定时区显示。换算不读取设备时区或 `env.TZ`，不更改提交对象、Git 配置或命令的运行环境。
+**Git 时间**　[Git 默认日期](https://git-scm.com/docs/git-log)保留提交时的时区。v1.5.0 的 Mac 过滤器把可识别的时间统一换算到 UTC。换算不读取设备时区或 `env.TZ`，不更改提交对象、Git 配置或命令的运行环境。
 
 覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
 
@@ -169,7 +169,11 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 **配置与日志**　Mac 会处理运行时打印的 `PGPASSWORD`、常见 XML 字段、转义 JSON、YAML 多行密码和 TOML 凭据列表。YAML 中相邻的 `name` 和 `value` 可以互换顺序。如果先收到一个短的 `value:` 行，最多等一秒看下一行的字段名。超时会隐藏这个值。单独用文件工具打开普通配置文件时仍能看到原文。不要把真实凭据写进源码、测试数据或提交说明。
 
-**密码和令牌**　按字段结尾和完整单词匹配。中文支持密码、口令、令牌、密钥和授权码。英文支持驼峰、下划线及连接号，例如 `clientSecret`、`SMTP_PASS`、`--db-pass`。单个减号也能引出凭据字段。真实补丁按块头中的行数保留增删行，补丁结束后紧接的 `-token=example` 会隐藏值。密钥支持 `SERVICE_ROLE_KEY`、`tenantKey`、`--master-key` 等格式。结合值保留常见列名和缓存索引，例如 `primary_key=id`、`cache_key: orders:page:2`。保留 `# pass 12`、`PASS src/a.test.js` 和 `Unexpected token` 等诊断信息。同一行的独立凭据仍会隐藏。
+**密码和令牌**　按字段结尾和完整单词匹配。中文支持密码、口令、令牌、密钥和授权码。英文支持驼峰、下划线及连接号，例如 `clientSecret`、`SMTP_PASS`、`--db-pass`。单个减号也能引出凭据字段。真实补丁按块头中的行数保留增删行，补丁结束后紧接的 `-token=example` 会隐藏值。
+
+**业务字段与密钥**　同时核对完整字段名和值的格式。例如 `storageKey=theme` 原样保留，`APP_KEY=theme` 显示为 `APP_KEY=[redacted]`。常见的快捷键、列名、翻译键、消息路由和缓存索引可以保留。如果值像令牌、格式不符或字段用途不明，优先隐藏。`cacheKey=user:12 user=demo` 只保留缓存索引，后面的用户名仍会隐藏。
+
+**诊断提示**　保留 `# pass 12`、`PASS src/a.test.js`、`Unexpected token 'export'`、`password is too short` 和 `token has expired`。单独一行的 `pass: 10` 按测试计数处理，带引号或较长的数字仍会隐藏。相同文本有时代表不同含义，勿用这些格式输出真实凭据。
 
 **明确给出口令的日志**　覆盖 SQL 的 `IDENTIFIED BY` 和带列名及对应字面量的单行 `INSERT ... VALUES`、PHP 的 `print_r` 和 `var_dump`、Rust 的 `Some("…")`，以及“初始密码为…”这样的中文句子。带引号的 SQL 用户名也可能被替换。未指定列名、用表达式或占位符传值、跨行 SQL 和任意对象格式不保证识别。
 

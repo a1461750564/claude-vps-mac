@@ -320,6 +320,68 @@ error TS2322: Type '{ token: string; user: User; }' is not assignable to type 'S
         self.compare('cache_key=slot.87 cacheKey: ledger.items.832 column_key: item_id')
         self.compare('{"cacheKey":"catalog/view/299","count":3}')
 
+    def test_business_keys_preserve_only_matching_references(self):
+        self.compare("""hotkey: ctrl+k
+sortKey: createdAt
+queryKey: users
+i18nKey: home.title
+rowKey: id
+storageKey=theme
+groupKey=status
+dataKey: amount
+shortcutKey: F5
+event_key: login
+routing_key: orders.created
+translation_key=home.title
+idempotency_key: order-99
+object_key: uploads/a.png
+cacheKey=user:12""")
+        record = dict(sort_key='lastModifiedAt', i18n_key='menu.file.open', rowKey='invoice_id',
+                      shortcutKey='Cmd+Shift+P', eventKey='cart.added', cacheKey='user:12',
+                      storageKey='layout', objectKey='assets/icons/cart.svg', idempotencyKey='invoice-7',
+                      hmacKey='fiction_782', APP_KEY='fiction_782')
+        self.compare(json.dumps(record))
+        self.compare(repr(record))
+        self.compare('cacheKey="user:12" user=fiction_782 APP_KEY=fiction_782\n'
+                     'cache_key: user:12 token=fiction_782\n'
+                     '\033[32msortKey\033[0m: createdAt --master-key fiction_782')
+
+    def test_key_exceptions_do_not_apply_to_secrets(self):
+        keys = ('hotkey sortKey queryKey i18nKey rowKey storageKey groupKey dataKey shortcutKey '
+                'event_key routing_key translation_key idempotency_key object_key cacheKey').split()
+        self.compare(json.dumps(dict.fromkeys(keys, 'fiction_782')))
+        self.compare('\n'.join(f'{key}=fiction_782' for key in keys))
+        for key in ('MASTER_KEY', 'APP_KEY', 'DEPLOY_KEY', 'SERVICE_ROLE_KEY', 'AES_KEY', 'ssh_key',
+                    'hmacKey', 'RAILS_MASTER_KEY', '--master-key', 'secretQueryKey', 'api.storageKey'):
+            with self.subTest(key=key):
+                raw = f'{key}=theme {key}=user:12 {key}=home.title'
+                self.assertEqual(output('echo data', raw, 1, []).decode(), ' '.join([f'{key}=[redacted]'] * 3))
+        for key, value in (('cacheKey', 'token:secret'), ('queryKey', 'ghp_' + 'a' * 36),
+                           ('storageKey', 'a' * 48), ('object_key', '/Users/demo/private.txt'),
+                           ('queryKey', 'npm_' + 'a' * 16), ('dataKey', 'hf_' + 'a' * 20),
+                           ('storageKey', 'service_secret'), ('idempotencyKey', 'sk-123456'),
+                           ('queryKey', 'fakeSecretValue'), ('cacheKey', 'user:demo'),
+                           ('sortKey', 'deadbeefdeadbeef'), ('eventKey', 'test_token'),
+                           ('routing_key', 'sk-fictsecretfortests'), ('idempotency_key', 'f4a3bc7d-02c1')):
+            with self.subTest(key=key):
+                raw = json.dumps({key: value})
+                self.assertEqual(output('echo data', raw, 1, []).decode(), json.dumps({key: '[redacted]'}))
+
+    def test_short_status_messages_keep_neighboring_secrets_hidden(self):
+        self.compare("""Unexpected token 'export'
+password is too short
+token has expired
+pass: 10
+SyntaxError: Unexpected token 'export' jwt=fiction_782
+password is too short SMTP_PASS=fiction_782
+token has expired token=fiction_782
+Unexpected token 'fiction_782'
+password is fiction_782
+pass: fiction_782""")
+        for raw in ('pass=10', 'pass: 0123', 'pass: 123456', 'SMTP_PASS: 10', 'pass: "10"'):
+            with self.subTest(raw=raw):
+                self.assertIn(b'[redacted]', output('echo data', raw, 1, []))
+
     def test_diagnostic_words_do_not_exempt_credentials(self):
         self.compare("""ℹ pass 2
 # pass 12

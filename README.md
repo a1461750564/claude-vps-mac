@@ -98,9 +98,11 @@ scripts/cvm status
 
 **v1.5.0 开发版**沿用 v1.4.1 的 Mac 沙箱。免确认会话里的命令和子进程也不能读写受保护的凭据文件。项目需要配置时，请准备[不含密钥的开发参数](docs/setup-mac.md#凭据文件)。普通 Mac 终端不受影响。
 
-**命令成功或失败，Mac 都先处理输出再发给 VPS。** 例如构建报错时，`user=demo logged in token=fake order=17` 会显示为 `user=[redacted] logged in token=[redacted] order=17`。报错原因、订单号和退出码保留。像 `SMTP_PASS`、`支付密码`、`APP_KEY` 和 `--master-key` 这样的字段也会隐藏值。测试通过数、失败文件名、常见语法错误和 `cache_key: orders:page:2` 等业务信息保留。
+**命令成功或失败，Mac 都先处理输出再发给 VPS。** 例如构建报错时，`user=demo logged in token=fake order=17` 会显示为 `user=[redacted] logged in token=[redacted] order=17`。报错原因、订单号、测试通过数和退出码保留。
 
-**查代码时保留原文。** 例如 `cat a.py; python3 build.py` 会保留文件里的 `password = "example"`，同时隐藏构建日志里同样的密码值。循环读文件、`nl -ba`、`git show HEAD:文件` 和真实补丁也有对应检查。用 `git log --format='%h %an %s' | head -3` 查看最近提交时，提交号和标题保留，作者显示为 `[name]`。可识别的 Git 日期按固定时区显示。提交记录和写入磁盘的数据不变。
+**字段名和内容一起判断。** 快捷键 `hotkey: ctrl+k`、排序字段 `sortKey: createdAt` 和缓存索引 `cacheKey=user:12` 保留原样。`APP_KEY`、`--master-key`、`SMTP_PASS` 和 `支付密码` 等凭据字段会隐藏值。无法确认用途的 `xxxKey` 也优先隐藏。
+
+**查代码时保留原文。** 例如 `cat a.py; python3 build.py` 会保留文件里的 `password = "example"`，同时隐藏构建日志里同样的密码值。循环读文件、`nl -ba`、`git show HEAD:文件` 和真实补丁也有对应检查。用 `git log --format='%h %an %s' | head -3` 查看最近提交时，提交号和标题保留，作者显示为 `[name]`。可识别的 Git 日期统一按 UTC 显示。提交记录和写入磁盘的数据不变。
 
 **查日志要注意入口。** 用 Bash 单独 `cat app.log` 会经过过滤。原生 Read 会读到文件原文，包括日志里的真实密钥。提交说明里的签名也可能包含真实邮箱。复杂脚本里分不清源码和日志时，会优先过滤日志。请只用虚构值验收。[覆盖范围和例外](docs/operations.md#bash-返回脱敏)
 

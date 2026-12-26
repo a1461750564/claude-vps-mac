@@ -674,9 +674,7 @@ def address(value):
     return value if parsed.is_loopback or parsed.is_unspecified else '[ip]'
 
 
-# Cache bounded, repeated field names only. No log records or field values.
-@lru_cache(maxsize=256)
-def field_mask(name, network):
+def _field_mask(name, network):
     qualified = KEY_NAMES.get(name, name)
     name = qualified.rsplit('.', 1)[-1]
     if name.endswith(('密码', '口令', '令牌', '密钥', '授权码')):
@@ -716,22 +714,41 @@ def field_mask(name, network):
         return key
 
 
+# Cache bounded, repeated field names only. Never cache inspected values.
+field_mask = lru_cache(maxsize=256)(_field_mask)
+
+
 def ordinary_value(name, value):
     """Do not exempt all values of an overloaded field, e.g. pass or cache_key."""
     if name.lower() == 'pass':
         return type(value) is int and value >= 0
-    if not isinstance(value, str) or not name.lower().endswith('key'):
+    if not isinstance(value, str) or not name.lower().endswith('key') or len(value) > 80:
         return False
-    role = name.lower().replace('-', '_').replace('.', '_')
-    if role in ('cache_key', 'cachekey'):
-        return bool(re.fullmatch(r'[\w-]+(?:[.:/][\w-]+)+', value))
-    if role.replace('_', '') in ('primarykey', 'sortkey', 'foreignkey', 'partitionkey', 'columnkey'):
-        return bool(re.fullmatch(r'[a-z][a-z_]{0,62}', value))
-    if not role.endswith('_key') and not re.search(r'[a-z0-9]K|[A-Z]Key$', name) and not name.isupper():
-        # A lower-case suffix alone (e.g. "monkey") needs a credential-shaped
-        # value. Keep the earlier explicit, undelimited key families strict.
-        if not re.search(r'(?:api|private|access|encryption|signing|secret|auth|cipher|crypto|encrypted)key$', role):
-            return bool(re.fullmatch(r'[a-zA-Z]{1,8}', value))
+    # JSON and Python records do not get a second free-text scan. Never put
+    # values into the field-name cache when checking a prospective reference.
+    if (re.search(TYPED, value) or re.search(r'(?i)secret|token|password|passwd|api[_-]?key|[a-f0-9]{16,}', value)
+            or value.startswith(('sk-', 'npm_', 'ghp_', 'hf_', 'glpat-', 'xoxb-'))):
+        return False
+    # Match the entire role, not a suffix like "QueryKey" in "secretQueryKey".
+    role = name[:-3].lower().replace('-', '_').removesuffix('_')
+    if role in ('hot', 'shortcut'):
+        return bool(re.fullmatch(r'(?i)(?:(?:ctrl|cmd|alt|shift|meta|opt|control|command|option)\+){0,4}'
+                                 r'(?:[a-z0-9]|f(?:[1-9]|1\d|2[0-4])|enter|escape|space|tab|backspace|delete)', value))
+    if role in ('primary', 'sort', 'foreign', 'partition', 'column', 'query', 'row', 'storage', 'group', 'data'):
+        return len(value) <= 32 and bool(re.fullmatch(r'[a-z]{1,20}(?:[_A-Z][a-z]{1,19}){0,4}', value))
+    if role in ('i18n', 'translation', 'event', 'routing'):
+        return bool(re.fullmatch(r'[a-z][a-z_]{0,19}(?:\.[a-z][a-z_]{0,19}){0,5}', value))
+    if role == 'idempotency':
+        return bool(re.fullmatch(r'[a-z]{1,16}-[0-9]{1,8}', value))
+    if role == 'object':
+        return bool(re.fullmatch(r'(?:[a-z][a-z_]{0,19}/)+[a-z][a-z_]{0,19}\.[a-z]{1,6}', value))
+    if role == 'cache':
+        if re.fullmatch(r'user:[0-9]{1,8}', value):
+            return True
+        return (bool(re.fullmatch(r'[a-z][a-z_]{0,19}(?:[.:/](?:[a-z][a-z_]{0,19}|[0-9]{1,8}))+', value))
+                and not any(_field_mask(part, False) for part in re.split(r'[.:/]', value)[:-1]))
+    if name in ('monkey', 'donkey', 'turkey'):
+        return bool(re.fullmatch(r'[a-zA-Z]{1,8}', value))
     return False
 
 
@@ -1208,7 +1225,10 @@ def field_spans(line, spans):
     network = re.search(r'(?i)\b(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip|lat|lng|lon|latitude|longitude|纬度|经度)'
                         r'[ \t]*[:=：]', line)
     value = re.compile(VALUE)
+    cache_user = None
     for match in re.finditer(KEY, line):
+        if match.start() == cache_user:
+            continue  # "user:12" was already validated as the entire cache reference.
         key = match['key']
         key = KEY_NAMES.get(key.lower(), key.replace(' ', '_'))
         name = key.lower().replace('-', '_')
@@ -1246,10 +1266,16 @@ def field_spans(line, spans):
             continue
         left, right = item.span(item.lastindex)
         raw = line[left:right]
-        if not raw or shown == '[redacted]' and ordinary_value(key, raw):
+        if not raw:
+            continue
+        if shown == '[redacted]' and ordinary_value(key, raw):
+            if raw.startswith('user:'):
+                cache_user = left
             continue
         if item.lastindex == 3:
-            if name == 'pass' and raw.isdecimal() and re.search(r'(?i)\bfail(?:ed)?\s*[:=]\s*\d+', line):
+            if name == 'pass' and raw.isdecimal() and (
+                    re.search(r'(?i)\bfail(?:ed)?\s*[:=]\s*\d+', line)
+                    or re.fullmatch(r'pass:[ \t]+(?:0|[1-9][0-9]{0,2})', line.strip())):
                 continue
             if name == 'jwt' and ':' in match[0] and raw.lower() in ('enabled', 'disabled'):
                 continue
@@ -1536,9 +1562,11 @@ def has_space_key(lower):
 
 def diagnostic_label(line, field, name, raw):
     """Only exempt a status phrase, never another credential later on the line."""
-    if len(field[0].split()) != 1:  # "password is ..." explicitly supplies a value
-        return False
     label = name.lower()
+    words = field[0].lower().split()
+    if len(words) != 1:  # "password is ..." usually supplies a value
+        return (words == ['password', 'is'] and field.lastindex == 3 and raw == 'too'
+                and bool(re.match(r'\s+short\b', line[field.end(field.lastindex):])))
     if label == 'pass':
         return (raw.isdecimal() or name == 'PASS' and
                 bool(re.fullmatch(r'(?:[\w.@+-]+/)*[\w.-]+\.(?:[cm]?[jt]sx?|py|go|rb|rs|java)', raw)))
@@ -1546,6 +1574,10 @@ def diagnostic_label(line, field, name, raw):
         return bool(re.fullmatch('[1-5][0-9]{2}', raw))
     if label == 'token':
         before = line[max(0, field.start() - 16):field.start()].lower().rstrip()
+        if field.lastindex == 3 and raw == 'has' and re.match(r'\s+expired\b', line[field.end(field.lastindex):]):
+            return True
+        if before.endswith('unexpected') and field.lastindex in (1, 2) and raw in ('export', 'import'):
+            return True
         return (before.endswith('unexpected') and (raw == 'end' or len(raw) == 1 and not raw.isalnum()) or
                 before.endswith(('invalid', 'unexpected')) and raw == 'at' and
                 bool(re.match(r'\s+(?:position|line|column)\s+\d+', line[field.end(field.lastindex):])))
