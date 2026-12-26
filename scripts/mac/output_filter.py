@@ -157,6 +157,10 @@ def producer(args, *, nested=False):
         return None
     if name == 'mkdir' and all(a == '-p' or not a.startswith('-') for a in args):
         return None
+    if name == 'wc' and args and args[0] in ('-l', '-c') and len(args) > 1:
+        return 'paths'
+    if name == 'echo' and not args:
+        return 'label'
     if name == 'cat' and len(args) == 4 and '<<' in args[::2] and ('>' in args[::2] or '>>' in args[::2]):
         # The heredoc goes to a file. Only the following command produces output.
         return None
@@ -447,9 +451,13 @@ def output_kind(command, *, nested=False):
         if '<<' in args and os.path.basename(args[0]) not in ('cat', 'python', 'python3', 'node', 'ruby', 'perl'):
             return 'trace'
         kind = producer(args, nested=nested)
-        if kind == 'message' and args[0] == 'echo' and re.fullmatch(
-                r'(?:[A-Za-z ]{1,48}|[-=_.: ]{2,48})', ' '.join(args[1:])):
-            kind = 'label'
+        if kind == 'message' and (args[0] == 'echo' or args[:2] == ['printf', '--']):
+            label = restore_punctuation(' '.join(args[2:] if args[:2] == ['printf', '--'] else args[1:]))
+            # Only headings and separators may accompany a raw file. A variable,
+            # a format directive or an assignment can introduce runtime values.
+            if (re.fullmatch(r'(?:[A-Za-z ]{1,48}:?|[-=_.: ]{2,48}|(?:==+|---+) [A-Za-z .;]{1,48}(?:==+|---+)?)', label)
+                    and not re.search(r'(?i)\b(?:token|password|secret|user|bearer|cookie|authorization)\s+\w', label)):
+                kind = 'label'
         if kind == 'listing':
             listing = True
             kind = 'paths'
@@ -655,7 +663,7 @@ def address(value):
 @lru_cache(maxsize=256)
 def field_mask(name, network):
     name = KEY_NAMES.get(name, name).rsplit('.', 1)[-1]
-    if name.lower() == 'pwd' and name != 'PWD':
+    if name.lower() in ('pwd', 'pgpassword', 'mysql_pwd', 'db_pass', 'sid', 'login_user') and name != 'PWD':
         return '[redacted]'
     key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
     if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
@@ -686,13 +694,13 @@ def masked_string(key, value, environ):
     if key == 'message':
         return display_text(value, environ, 'diagnostic', records=False)
     if key == 'identity':
-        return '[redacted]'
+        return value if value == 'localhost' else '[redacted]'
     return address(value) if key in ('origin', 'query', 'address') else display_text(value, environ, 'paths')
 
 
 def scalar(value, environ, decoder, depth, state):
     """A literal in an array or a nested, JSON-encoded log value."""
-    if not any(c in value for c in ('@', '.', ':', '_', '-', '/', '{', '[', 'AKIA', 'ASIA')):
+    if not any(c in value for c in ('@', '.', ':', '_', '-', '/', '{', '[', 'AKIA', 'ASIA', 'AIza')):
         return value
     if depth < 3 and value.lstrip().startswith(('{', '[')):
         try:
@@ -748,18 +756,29 @@ def structured(text, environ, decoder, state, depth=0):
             # string, in contrast, is consumed along with its key below.
             start, end = match.span(1)
             value = json.loads(match[1]) if '\\' in match[1] else match[1][1:-1]
+            # Two-element arrays from Object.entries / exported environment pairs.
+            if value and len(value) <= 80 and re.search(r'\[\s*$', text[max(0, start - 128):start]):
+                pair = re.compile(r'\s*,\s*("(?:[^"\\]|\\.)+")\s*\]').match(text, end)
+                rule = field_mask(value, False) if pair else None
+                if rule and rule.startswith('['):
+                    covered = pair.end()
+                    changes.append((*pair.span(1), json.dumps(rule)))
+                    continue
             shown = scalar(value, environ, decoder, depth, state)
         else:
             name = json.loads(match[1]) if '\\' in match[1] else match[1][1:-1]
             rule = named.get(match.start()) or field_mask(name, network)
             start = match.end()
             if not rule:
-                if text[start] == '"' and name.lower() in ('code', 'example', 'source', 'sample'):
-                    covered = decoder.raw_decode(text, start)[1]
+                if text[start] == '"':
+                    if name.lower() in ('code', 'example', 'source', 'sample'):
+                        covered = decoder.raw_decode(text, start)[1]
+                    elif name.lower() == 'version' and re.compile(r'"(?:\d+\.){3}\d+"').match(text, start):
+                        covered = decoder.raw_decode(text, start)[1]
                 continue
             value, end = decoder.raw_decode(text, start)
             if rule.startswith('['):
-                if value is None and name.lower() == 'token':
+                if value is None or isinstance(value, bool) or value == '':
                     continue
                 shown = rule
             elif isinstance(value, str):
@@ -816,6 +835,12 @@ def python_record(text, environ, decoder, state):
                         continue
                 changes.append((value.col_offset, value.end_col_offset, repr(shown).encode()))
         elif isinstance(node, (ast.List, ast.Tuple)):
+            if (len(node.elts) == 2 and all(isinstance(v, ast.Constant) and isinstance(v.value, str) for v in node.elts)):
+                key, val = node.elts
+                rule = field_mask(key.value, False) if val.value else None
+                if rule and rule.startswith('['):
+                    changes.append((val.col_offset, val.end_col_offset, repr(rule).encode()))
+                    continue
             pending.extend(node.elts)
         elif isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
             pending.append(node.operand)
@@ -907,14 +932,34 @@ def runtime_records(text, environ, kind, state):
         prefix = text[match.start():pos]
         # A header can have an object as its value. Otherwise all fields
         # before and after the object must pass through the same scanner.
+        leading = gap(text[start:match.start()])
+        if state.get('block') and prefix.isspace() and len(prefix) > state['block'][0]:
+            # A nested JSON-looking line can itself be a YAML secret scalar.
+            pieces.extend((leading, gap(prefix + text[pos:end])))
+            start = end
+            continue
+        state.pop('block', None)
         if prefix and re.search(SECRET_LABEL + r'$', prefix):
             value = '[redacted]'
         if any(mark in prefix for mark in ('=', ':', '@', '/', '：', '.', '+', '-', '_')):
             prefix = gap(prefix)
-        pieces.extend((gap(text[start:match.start()]), prefix, value))
+        pieces.extend((leading, prefix, value))
         state.pop('columns', None)
         state.pop('named', None)
         start = end
+        # Consecutive objects on one physical line share no field context.
+        while True:
+            adjacent = re.compile(r'[ \t]+(?=[{[])').match(text, start)
+            if not adjacent:
+                break
+            try:
+                _, end = decoder.raw_decode(text, adjacent.end())
+            except (ValueError, RecursionError):
+                break
+            if not boundary.match(text, end):
+                break
+            pieces.extend((adjacent[0], structured(text[adjacent.end():end], environ, decoder, state)))
+            start = end
     return ''.join(pieces) + gap(text[start:]) if pieces else None
 
 
@@ -950,7 +995,7 @@ def path_filter(environ, *, urls=False):
     if urls:
         from urllib.parse import quote
         roots.update({quote(path) for path in roots})
-    boundary = r'(?:(?<![\w./])|(?<=file://))'
+    boundary = r'(?:(?<![\w./])|(?<=file://)|(?<=vscode://file)|(?<=-I)|(?<=-L))'
     root = re.compile(boundary + r'(?:' + '|'.join(map(re.escape, sorted(roots, key=len, reverse=True)))
                       + r')(?=$|[/\s:,"\')\]])')
     local = re.compile(boundary + r'(?:/(?:Users|home)/[^/\s:\'"]+|/Volumes/[^/:\r\n\'"]+|'
@@ -982,18 +1027,25 @@ LOCAL_IP = (r'(?<![\w.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.2
 MAIL = (r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]{1,128}@'
         r'(?:[\w-]{1,63}\.){1,12}[a-zA-Z]{2,63}\b')
 TYPED = (r'(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{40,255}|'
+         r'https://hooks\.slack\.(?:com|invalid)/services/[\w-]+/[\w-]+/[\w-]{16,128}|'
+         r'AIza[\w-]{35}|(?:sk_live_|sk_test_|hf_)[\w-]{20,128}|'
          r'(?:sk-|npm_|xox[baprs]-|glpat-)[A-Za-z0-9_-]{12,255}|'
          r'(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]{5,2048}\.[\w-]{3,4096}\.[\w-]{3,1024})(?!\w)')
 MAC = r'(?i)(?<![\w:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![\w:])'
 KEY_BLOCK = r'-----{} (?:[A-Z0-9]+ )*PRIVATE KEY-----'
+KEY_NAMES = {
+    '城市': 'city', '位置': 'location', '纬度': 'lat', '经度': 'lon', '访问令牌': 'token', '令牌': 'token',
+    '密钥': 'secret', '密码': 'password', '登录密码': 'password', '新密码': 'password', '口令': 'password',
+    '登录账号': 'username', '登录用户': 'username', '用户名': 'username', '用户': 'user', '账号': 'username', '姓名': 'username',
+    '客户姓名': 'username', '联系人': 'username', '手机号': 'username', '身份证号': 'username', '收货地址': 'username',
+    'serial number (system)': 'serial_number',
+}
+CHINESE_KEYS = '|'.join(sorted((name for name in KEY_NAMES if not name.isascii()), key=len, reverse=True))
 KEY = (r"""(?i)(?<![\w.-])(?P<flag>--)?(?P<quote>["']?)"""
        r'(?P<key>ip address|api key|time zone|user name|host name|serial number(?: \(system\))?|'
-       r'密码|口令|密钥|城市|访问令牌|令牌|用户名|位置|纬度|经度|[a-z_][\w.-]{0,80})(?P=quote)'
+       + CHINESE_KEYS + r'|[a-z_][\w.-]{0,80})(?P=quote)'
        r'[ \t]*(?:(?:=>|[=：]|:(?![:/]))[ \t]*|(?(flag)(?=\S)|(?!)))')
-VALUE = r'''"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s,;，；。！？'"&<>{}\[\]]+)'''
-KEY_NAMES = {'城市': 'city', '口令': 'password', '密钥': 'secret', '访问令牌': 'token', '用户名': 'username',
-             '密码': 'password', '令牌': 'token', '位置': 'location', '纬度': 'lat', '经度': 'lon',
-             'serial number (system)': 'serial_number'}
+VALUE = r'''"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s,;，；、。！？】）'"&<>{}\[\]|]+)'''
 DATE = (r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
         r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
 
@@ -1045,8 +1097,8 @@ def atoms(line, spans, *, local=False):
         for m in re.finditer(MAIL, line):
             if not credentials or line.index('@', m.start(), m.end()) not in credentials:
                 spans.append((*m.span(), '[email]'))
-    if any(tag in line for tag in ('ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_',
-                                    'sk-', 'npm_', 'xox', 'glpat-', 'AKIA', 'ASIA', 'eyJ')):
+    if ('_' in line or '-' in line or 'AKIA' in line or 'ASIA' in line or 'eyJ' in line or 'AIza' in line
+            or 'hooks.slack.' in line):
         for m in re.finditer(TYPED, line):
             spans.append((*m.span(), '[redacted]'))
     if line.count(':') >= 5:
@@ -1054,12 +1106,55 @@ def atoms(line, spans, *, local=False):
             spans.append((*m.span(), '[redacted]'))
     if has_address(line):
         for m in re.finditer(ADDRESS, line):
+            if re.fullmatch(r'[0-9a-fA-F]{1,3}::[0-9a-fA-F]{1,3}', m[0]):
+                continue  # C++ names or ranges. Explicit address fields are handled separately.
+            if re.search(r"""(?:["']?version["']?\s*:\s*["']?|kernel |driver=|nginx/)$""",
+                         line[max(0, m.start() - 32):m.start()], re.I):
+                continue
+            if (line.endswith('-', 0, m.start()) and re.compile(r'-py\d').match(line, m.end())):
+                continue
             if line.endswith('==', 0, m.start()) and re.search(r'[\w.-]+==$', line[max(0, m.start() - 128):m.start()]):
                 continue
             if local and re.fullmatch(LOCAL_IP, m[0]):
                 spans.append((*m.span(), '[local-ip]'))
             elif address(m[0]) != m[0]:
                 spans.append((*m.span(), '[ip]'))
+
+
+# Runtime values only. File viewers and patch bodies never reach these rules.
+STATUS_TEXT = frozenset('required missing optional null None none undefined true false ok OK valid invalid denied unknown '
+                        '未填写 必填 已过期 校验通过 无 未配置'.split())
+
+
+def header_span(line, match, name):
+    """A quoted header ends at its quote. Basic/Bearer and cookies have different delimiters."""
+    start = match.end()
+    if start >= len(line):
+        return None
+    if line[start] in ('"', "'"):
+        item = re.compile(VALUE).match(line, start)
+        if item:
+            return item.span(item.lastindex)
+    before = line[match.start() - 1:match.start()]
+    if before not in ('"', "'") and line.endswith(('"', "'")) and line[:match.start()].count(line[-1]) % 2:
+        before = line[-1]
+    if before in ('"', "'"):
+        end = line.find(before, start)
+        if end >= 0:
+            return start, end
+    if name.endswith('authorization'):
+        auth = re.compile(r"""(?i)(?:basic|bearer)[ \t]+[^ \t,;，；、|}\]"']+""").match(line, start)
+        if auth:
+            end = auth.end()
+            if line[end:].strip() == 'sent':
+                end = len(line.rstrip())
+            return start, end
+    else:
+        # Do not mistake cookie attributes or a second cookie for log fields.
+        tail = re.compile(r'[ \t]+(?=HTTP/\d|(?:status|order|elapsed|duration|latency|retries)=)').search(line, start)
+        if tail:
+            return start, tail.start()
+    return start, len(line.rstrip())
 
 
 def field_spans(line, spans):
@@ -1071,6 +1166,8 @@ def field_spans(line, spans):
         key = KEY_NAMES.get(key.lower(), key.replace(' ', '_'))
         name = key.lower().replace('-', '_')
         start = match.end()
+        if line[match.start() - 1:match.start()] == '<' and key.isupper() and '>' in line[start:start + 50]:
+            continue
         if name == 'groups' and 'gid=' in line:
             groups = re.compile(r'\d+\([^)\n]+\)(?:,\d+\([^)\n]+\))*').match(line, start)
             if groups:
@@ -1091,40 +1188,48 @@ def field_spans(line, spans):
         if name == 'location' and (line.startswith(('https://', 'http://', '/'), start)
                                    or re.compile(r'[^ \t]+:\d+(?::\d+)?(?:\s|$)').match(line, start)):
             continue  # HTTP Location header. Its URL is scanned independently.
-        if name in ('authorization', 'proxy_authorization', 'cookie', 'set_cookie'):
-            # Cookie attributes and authentication schemes may themselves
-            # contain spaces and assignments. Preserve a quoted header's suffix.
-            before = line[match.start() - 1:match.start()]
-            if before not in ('"', "'") and line.endswith(('"', "'")) and line[:match.start()].count(line[-1]) % 2:
-                before = line[-1]
-            end = line.find(before, start) if before in ('"', "'") else -1
-            if start < len(line):
-                if end < 0 and name.endswith('authorization'):
-                    # Basic/Bearer may end in '=' padding. Do not mistake
-                    # the credential itself or Digest parameters for fields.
-                    auth = re.compile(r'(?i)(?:basic|bearer)[ \t]+\S+(?=[ \t]+[\w.-]{1,64}=)').match(line, start)
-                    if auth:
-                        end = auth.end()
-                spans.append((start, end if end >= 0 else len(line.rstrip()), '[redacted]'))
-            continue
         item = value.match(line, start)
         if not item:
             continue
         left, right = item.span(item.lastindex)
         raw = line[left:right]
+        if not raw:
+            continue
         if item.lastindex == 3:
-            if raw in ('required', 'missing', 'optional') and match[0].rstrip().endswith(':'):
+            if match[0][-1].isspace() and re.match(r'(?:status|retry|retries|order|order_id|elapsed|ok)=', raw):
                 continue
-            if raw in ('null', 'None') and name in ('token', 'user', 'host'):
+            if (raw in STATUS_TEXT or line.startswith(('created successfully', 'not found'), left)
+                    or raw.isdigit() and line.startswith((' records', ' found', ' 人在线'), right)):
                 continue
-            if shown == 'identity' and (raw in ('ok', 'OK') or line.startswith('created successfully', left)):
+            if ((match['flag'] and raw == key.upper() and 'usage:' in line)
+                    or line.startswith(('must match', 'getToken()', 'req.body.'), left)):
                 continue
+            if raw.rstrip('):') in ('string', 'str', 'User', 'number', 'boolean') and re.search(
+                    r'\b(?:function|interface|def|Type|type)\b', line[:left]):
+                continue
+            if shown == '[location]' and (raw == 'header' or name in ('lat', 'lng', 'lon')
+                                           and re.fullmatch(r'\d+(?:\.\d+)?ms|[a-z]{2}', raw)):
+                continue
+        if name in ('authorization', 'proxy_authorization', 'cookie', 'set_cookie'):
+            header = header_span(line, match, name)
+            if header:
+                spans.append((*header, '[redacted]'))
+            continue
+        if item.lastindex == 3:
+            if match['key'] == '收货地址':
+                delim = re.compile(r'[,;，；。！？、】]').search(line, right)
+                right = delim.start() if delim else len(line)
             if shown == '[location]' and name in ('city', 'country', 'region', 'location', 'org', 'isp'):
                 end = re.compile(r'[,;，；。！？]|[ \t]+(?=[\w.-]{1,64}[ \t]*[=:：])').search(line, right)
                 right = end.start() if end else len(line)
             if raw.endswith(')') and '(' not in raw:
                 right -= 1
-        spans.append((left, right, '[redacted]' if shown == 'identity' else shown))
+        replacement = '[redacted]' if shown == 'identity' else shown
+        spans.append((left, right, replacement))
+        if '->' in line and '~' in line[:match.start()]:
+            change = re.compile(r'[ \t]*->[ \t]*(?:' + VALUE + ')').match(line, item.end())
+            if change:
+                spans.append((*change.span(change.lastindex), replacement))
 
 
 def source_line(line):
@@ -1134,7 +1239,7 @@ def source_line(line):
         return True
     if re.fullmatch(r'(?:const|let|var)\s+[\w$]+\s*=\s*(?:"[^"]*"|\x27[^\x27]*\x27|[{[].*[}\]]);?', text):
         return True
-    if re.fullmatch(r'\w+ += +[{\[].*[}\]];?', text):
+    if re.fullmatch(r'(?!credentials\b|passwords\b|tokens\b)\w+ += +[{\[].*[}\]];?', text):
         return True
     return bool(re.match(r'\w+\s*=\s*(?:os\.(?:environ(?:\.get)?|getenv)[([]|process\.env[.[])', text))
 
@@ -1142,10 +1247,10 @@ def source_line(line):
 def table_spans(line, spans, state):
     """Keep column rules only, scoped to a contiguous table on this descriptor."""
     previous = state.pop('columns', None)
-    if previous and line.startswith('├'):
+    if previous and (line.startswith('├') or '+' in line and not line.strip('-+ ')):
         state['columns'] = previous
         return
-    sep = '│' if '│' in line else '|' if '|' in line else ','
+    sep = next((s for s in ('│', '|', '\t', ',') if s in line), '  ')
     if sep not in line or len(line) > 32768:
         return
     if previous and previous[0] == sep and line == previous[2]:
@@ -1157,8 +1262,12 @@ def table_spans(line, spans, state):
         if sep == ',':
             for match in re.finditer(r'(?:^|,)[ \t]*("(?:[^"]|"")*"|[^,]*)(?=,|$)', line):
                 cells.append(match.span(1))
+        elif sep == '  ':
+            cells = [m.span() for m in re.finditer(r'\S+(?: \S+)*', line)]
         else:
-            cells = [m.span() for m in re.finditer('[^' + sep + ']+', line)]
+            offsets = [-1] + [i for i, c in enumerate(line) if c == sep] + [len(line)]
+            cells = [(a + 1, b) for a, b in zip(offsets, offsets[1:])
+                     if sep == '\t' or a + 1 != b or a != -1 and b != len(line)]
         if len(cells) == len(previous[1]):
             state['columns'] = previous
             if sep == '|' and not line.strip(' |:-\t'):
@@ -1177,34 +1286,104 @@ def table_spans(line, spans, state):
             return
     if sep == ',' and (':' in line or '=' in line or '{' in line or '[' in line):
         return
-    labels = [col.strip(' \t"\'') for col in line.strip(sep if sep != ',' else '\r\n').split(sep)]
+    if sep == '  ' and not line.isupper():
+        return
+    columns = re.split('  +', line.strip()) if sep == '  ' else line.strip(sep if sep in ('│', '|') else '\r\n').split(sep)
+    labels = [col.strip(' \t"\'') for col in columns]
     if 2 <= len(labels) <= 128 and all(re.fullmatch(r'[\w.()-]{1,80}', name) for name in labels):
         masks = [field_mask(name, False) for name in labels]
-        masks = [rule if rule and rule.startswith('[') else None for rule in masks]
+        masks = ['[redacted]' if rule == 'identity' else rule if rule and rule.startswith('[') else None for rule in masks]
         if any(masks):
             state['columns'] = (sep, masks, line)
 
 
+YAML_NAME = r"""[ \t]*(?:-[ \t]+)?name:[ \t]*["']?([\w.-]{1,80})["']?[ \t]*"""
+YAML_VALUE = rb'([ \t]*(?:-[ \t]+)?value:[ \t]*)([^\r\n]+)(\r?\n)'
+
+
+def yaml_name(line):
+    key = re.fullmatch(YAML_NAME, line)
+    rule = field_mask(key[1], False) if key else None
+    return rule if rule and rule.startswith('[') else None
+
+
+def config_spans(line, spans, state):
+    """Track only indentation/delimiters, scoped to one output stream."""
+    block = state.pop('block', None)
+    if block:
+        indent, delimiter = block
+        body = line.lstrip()
+        left = len(line) - len(body)
+        if delimiter in ('"', "'"):
+            end = line.find(delimiter * 3)
+            if end < 0:
+                state['block'] = block
+                end = len(line.rstrip())
+            if end > left:
+                spans.append((left, end, '[redacted]'))
+            return
+        if not body or left > indent:
+            if delimiter == '-' and body.startswith('- '):
+                left += 2
+            if body:
+                spans.append((left, len(line.rstrip()), '[redacted]'))
+            state['block'] = block
+            return
+    if ':' not in line and '=' not in line:
+        return
+    key = re.match(r'([ \t]*)([\w.-]{1,80})[ \t]*[:=][ \t]*', line)
+    if not key:
+        return
+    name = key[2].lower()
+    if name in ('passwords', 'tokens', 'secrets'):
+        if key.end() == len(line):
+            state['block'] = (len(key[1]), '-')
+        elif line.startswith('[', key.end()):
+            start = key.end() + 1
+            for cell in re.finditer(VALUE, line[start:]):
+                left, right = cell.span(cell.lastindex)
+                spans.append((start + left, start + right, '[redacted]'))
+        return
+    if field_mask(name, False) != '[redacted]':
+        return
+    rest = line[key.end():]
+    if rest in ('|', '|-', '|+', '>', '>-', '>+'):
+        state['block'] = (len(key[1]), '|')
+    elif rest.startswith(('"""', "'" * 3)):
+        end = rest.find(rest[:3], 3)
+        if end < 0:
+            state['block'] = (len(key[1]), rest[0])
+            end = len(rest)
+        if end > 3:
+            spans.append((key.end() + 3, key.end() + end, '[redacted]'))
+
+
 def contextual_spans(line, spans, state):
-    if 'columns' in state or any(sep in line for sep in ('│', '|', ',')):
+    if ('block' in state or '|' in line or '>' in line or '"""' in line or "'''" in line
+            or 's:' in line or 's =' in line or 's=' in line):
+        config_spans(line, spans, state)
+    if 'columns' in state or '│' in line or '|' in line or ',' in line or '\t' in line or '  ' in line:
         table_spans(line, spans, state)
     # The short YAML name/value pair emitted in environment listings.
     previous = state.pop('named', None)
     if previous:
-        item = re.fullmatch(r'[ \t]*value:[ \t]*(?:' + VALUE + r')[ \t]*', line)
-        if item:
-            spans.append((*item.span(item.lastindex), previous))
+        item = re.match(r'[ \t]*value:[ \t]*', line)
+        if item and item.end() < len(line):
+            start, end = item.end(), len(line.rstrip())
+            quote = int(line[start] in ('"', "'") and line[start] == line[end - 1])
+            spans.append((start + quote, end - quote, previous))
     if 'name:' in line:
-        key = re.fullmatch(r"""[ \t]*(?:-[ \t]+)?name:[ \t]*["']?([\w.-]{1,80})["']?[ \t]*""", line)
-        rule = field_mask(key[1], False) if key else None
-        if rule and rule.startswith('['):
+        rule = yaml_name(line)
+        if rule:
             state['named'] = rule
-    if '-u ' in line or '-p' in line:
-        for match in re.finditer(r'(?<!\S)(-p|-u)([ \t]*)(?:' + VALUE + ')', line):
+    if '-u ' in line or '-p' in line or '-a ' in line or '-U ' in line:
+        for match in re.finditer(r'(?<!\S)(-p|-u|-a|-U)([ \t]*)(?:' + VALUE + ')', line):
             prefix = line[:match.start()].strip()
             arg = match[match.lastindex]
-            if match[1] == '-u':
-                sensitive = re.search(r'\bcurl\b', prefix) or not prefix and ':' in arg
+            if match[1] == '-a':
+                sensitive = re.search(r'\bredis-cli\b', prefix)
+            elif match[1] in ('-u', '-U'):
+                sensitive = re.search(r'\b(?:curl|docker login|mysql|mysqldump|psql)\b', prefix) or not prefix and ':' in arg
             elif re.search(r'\b(?:mysql|mysqldump)\b', prefix):
                 sensitive = True
             else:
@@ -1212,6 +1391,85 @@ def contextual_spans(line, spans, state):
                     not prefix or re.search(r'\b(?:redis-cli|sshpass)\b', prefix))
             if sensitive:
                 spans.append((*match.span(match.lastindex), '[redacted]'))
+
+
+# Context has to identify an actual value, not a mention of the field in prose.
+SPACE_KEY = (r'(?i)(?<![\w.=-])(?:' + CHINESE_KEYS +
+             r'|(?:app\.password|db_password|api_token|access_token|password|passwd|pwd|token|passphrase|secret|session_id|user|username|bearer))'
+             r'[ \t]+(?:(?:is|was)[ \t]+)?')
+SPACE_HINTS = ('token ', 'bearer ', 'user ', 'username ', 'password ', 'passwd ', 'passphrase ', 'pwd ', 'secret ',
+               'session_id ', 'logged in as ', 'cookie ', 'authorization ', '令牌 ', '密钥 ', '口令 ', '密码 ', '用户 ', '用户名 ', '账号 ', '姓名 ')
+
+
+def has_space_key(lower):
+    return ' ' in lower and any(word in lower for word in SPACE_HINTS)
+
+
+def diagnostic_spans(line, spans, lower):
+    if '\\"' in line:
+        for field in re.finditer(r'\\"([\w.-]{1,80})\\"\s*:\s*\\"((?:[^"\\]|\\\\)*)\\"', line):
+            rule = field_mask(field[1], False)
+            if rule and (rule == 'identity' or rule.startswith('[')):
+                spans.append((*field.span(2), '[redacted]' if rule == 'identity' else rule))
+    if '</' in line:
+        for field in re.finditer(r'<([\w.-]{1,80})>([^<]+)</\1>', line):
+            rule = field_mask(field[1], False)
+            if rule and (rule == 'identity' or rule.startswith('[')):
+                spans.append((*field.span(2), '[redacted]' if rule == 'identity' else rule))
+    if 'environ[' in line:
+        for field in re.finditer(r"""environ\[['"]([\w.-]+)['"]\]\s*=\s*(?:""" + VALUE + ')', line):
+            if field_mask(field[1], False):
+                spans.append((*field.span(field.lastindex), '[redacted]'))
+    if '[' in line and not line.isascii():
+        for field in re.finditer(r'(' + CHINESE_KEYS + r')\[([^\]]+)\]', line):
+            spans.append((*field.span(2), '[redacted]'))
+    if has_space_key(lower):
+        for field in re.finditer(SPACE_KEY + '(?:' + VALUE + ')', line):
+            raw = field[field.lastindex]
+            if (raw in STATUS_TEXT or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
+                    or raw.startswith(('ORD-', '--')) or raw in ('=', 'authentication', 'failed')
+                    or field[0].lower().startswith('bearer ') and 'authorization' in line[:field.start()].lower()):
+                continue
+            standalone = (field.start() == 0 and field.end() == len(line)
+                          and field[0].lower().split()[0] not in ('user', '用户') and raw.isalpha())
+            if (standalone or field.lastindex != 3 or re.search(r'[_\d.-]', raw) or ' is ' in field[0] or ' was ' in field[0]
+                    or field[0].lower().startswith('bearer ')):
+                spans.append((*field.span(field.lastindex), '[redacted]'))
+        for field in re.finditer(r'(?i)\b(?:cookie|authorization)\s+((?:bearer\s+|basic\s+)?\S+)', line):
+            if '=' in field[1] or ' ' in field[1]:
+                spans.append((*field.span(1), '[redacted]'))
+    if ' - ' in line and '/' in line and '[' in line:
+        for user in re.finditer(r'(?<= - )([\w.-]+)(?= \[\d\d?/\w{3}/\d{4}:)', line):
+            spans.append((*user.span(1), '[redacted]'))
+    if ' -h ' in line and 'psql ' in line:
+        for host in re.finditer(r'(?<= -h )[\w.-]+', line):
+            spans.append((*host.span(), '[redacted]'))
+    if 'logged in as ' in lower:
+        for user in re.finditer(r'(?i)\blogged in as ([\w.@+-]+)', line):
+            spans.append((*user.span(1), '[redacted]'))
+    if 'ssh ' in line and '@' in line:
+        for host in re.finditer(r'\bssh\s+([\w.-]+)@([\w.-]+)', line):
+            spans.append((*host.span(), 'ssh [redacted]@[redacted]'))
+    if ' as ' in line and '@' in line:
+        person = re.search(r'\bas ([^<>\n]+) <[^<>\s]+@[^<>\s]+> from ([\w.-]+)', line)
+        if person:
+            spans.extend([(*person.span(1), '[name]'), (*person.span(2), '[redacted]')])
+    if 'role:' in line and 'name:' in line:
+        for name in re.finditer(r'\bname:\s*([^,]+),\s*(?:email|role):', line):
+            spans.append((*name.span(1), '[redacted]'))
+    if '  ' in line and '.' in line and line[:1].isalnum():
+        ps = re.match(r'(\S+)\s+\d+\s+\d+\.\d+\s+\d+\.\d+\s+', line)
+        if ps:
+            spans.append((*ps.span(1), '[redacted]'))
+    if '\\Users\\' in line or '.claude/projects/' in line:
+        for path in re.finditer(r'[A-Za-z]:\\Users\\[^\\\s]+|(?<=\.claude/projects/)-(?:Users|home)-[^\s/]+', line):
+            spans.append((*path.span(), '~'))
+    if 'offset=' in line:
+        for zone in re.finditer(r'(?<=offset=)' + OFFSET, line):
+            spans.append((*zone.span(), '[timezone]'))
+    if 'Z ' in line and '(' in line and re.search(r'T\d\d:\d\d:\d\dZ ', line):
+        for zone in re.finditer(r'\(([A-Z]{2,5})\)$', line):
+            spans.append((*zone.span(1), '[timezone]'))
 
 
 def log_filter(environ, text, kind, state, *, version=False):
@@ -1230,9 +1488,7 @@ def log_filter(environ, text, kind, state, *, version=False):
         if version and re.fullmatch(r'\d+(?:\.\d+){3}', line):
             return original
         spans = []
-        if (state.get('columns') or state.get('named') or '│' in line or '|' in line or ',' in line
-                or 'name:' in line or '-u ' in line or '-p' in line):
-            contextual_spans(line, spans, state)
+        contextual_spans(line, spans, state)
         if not spans and (not line or source_line(line)):
             return original
         if line.startswith(('Author:', 'Commit:', 'Committer:', 'Tagger:')) and re.search(r'<[^>]+>$', line):
@@ -1250,12 +1506,7 @@ def log_filter(environ, text, kind, state, *, version=False):
         if ':' in line or '=' in line or '：' in line or '--' in line:
             field_spans(line, spans)
         lower = line.lower()
-        if ' is ' in lower:
-            for match in re.finditer(r'(?i)\b(?:password|passphrase|token|secret) is ([^\s,;，；。！？]+)', line):
-                spans.append((*match.span(1), '[redacted]'))
-        if 'token ' in lower or 'bearer ' in lower:
-            for match in re.finditer(r'(?i)\b(?:(?:access_)?token[ \t]+(?=[\w.-]*[_\d.-])|bearer[ \t]+)([\w./+=-]+)', line):
-                spans.append((*match.span(1), '[redacted]'))
+        diagnostic_spans(line, spans, lower)
         if kind == 'records-and-listing' or re.search(r'[bcdlps-][rwxStTs-]{9}', line):
             row = re.match(r'(?:\[[\w .:+-]{1,72}\][ \t]*)?' + LIST_ROW, line)
             if row:
@@ -1283,7 +1534,11 @@ def display_text(text, environ, kind, command='', *, records=True, state=None):
     if kind in ('private', 'network'):
         label = '[redacted]' if kind == 'private' else '[local network]'
         return label + text[len(text.rstrip('\r\n')):]
-    if kind in ('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing', 'version'):
+    if kind in RUNTIME_KINDS:
+        if '-----BEGIN' in text and '-----END' in text:
+            # Escaped, inline PEM inside JSON must not consume sibling fields.
+            text = re.sub(KEY_BLOCK.format('BEGIN') + r'[^\r\n]*?' + KEY_BLOCK.format('END') + r'(?:\\n)?',
+                          '[redacted]', text)
         if state.get('key_block') or '-----BEGIN' in text:
             visible = []
             for line in text.splitlines(keepends=True):
@@ -1312,9 +1567,9 @@ def display_text(text, environ, kind, command='', *, records=True, state=None):
             filtered = runtime_records(text, environ, kind, state)
             if filtered is not None:
                 return filtered
-        if not state.get('columns') and not state.get('named') and not any(tag in text for tag in (
-                ',', '|', '=', ':', '：', '@', '/', '.', '+', '-', '_', 'AKIA', 'ASIA', 'eyJ', '│')) and not (
-                kind == 'records-and-listing' or re.search(r'(?i)\b(?:token|bearer|is)[ \t]', text)):
+        if not state.get('block') and not state.get('columns') and not state.get('named') and not any(tag in text for tag in (
+                ',', '|', '=', ':', '：', '@', '/', '.', '+', '-', '_', 'AKIA', 'ASIA', 'eyJ', '│', 'AIza', '\t', '  ', '[')) and not (
+                kind == 'records-and-listing' or has_space_key(text.lower())):
             return text
         clean = log_filter(environ, text, kind, state, version=kind == 'version')
         return ''.join(map(clean, text.splitlines(keepends=True)))
@@ -1455,9 +1710,13 @@ class OutputFilter:
         self.history = self.git_headers and re.search(r'(?<![\w.])(?:log|show|whatchanged|reflog)\b', command)
         self.pretty = self.history and re.search(
             r"""%[hH](?: +|%x09|[\t|])%([ac])[nN]( +<%[ac][eE]>)?(?:( +|%x09|[\t|])(%[ac][dDiI]|%s))?(?=['"\s;|&]|$)""", command)
+        # A pipeline must receive the original bytes. At its output only
+        # accept a delimited name/email/date/subject with a verifiable date.
+        self.pipe_history = self.history and re.search(
+            r"""--(?:format|pretty)=['"]%[ac][nN]\|%[ac][eE]\|%[ac][dDiI]\|%s['"]\s*\|""", command)
         self.filtered_patch = kind == 'file-metadata' and self.history and re.search(
             r'\|\s*(?:grep|rg|tail|sort)\b', command)
-        self.omitted_name = False
+        self.git_tag = None
         # With a literal echo and a single file viewer, the actual first
         # line can confirm the boundary. Never infer one from a line count.
         self.intro = None
@@ -1478,29 +1737,78 @@ class OutputFilter:
             self.stderr = 'merged-file' if kind == 'raw' else kind
 
     def display_command(self):
-        """Have Git omit ambiguous names at the source for a direct display only.
+        """Mark direct pretty records, never an argument to another program.
 
-        %an and %s both contain spaces. Never change a pipeline, substitution,
-        file redirection, function, variable, or an option with side effects.
+        Git knows the boundary between a multi-word name and a subject.
+        Use a per-command tag so unrelated logs and --oneline can coexist.
         """
-        if not self.pretty or self.pretty[4] != '%s' or self.pretty[2] or self.pretty[3] != ' ':
-            return self.command
-        direct = re.fullmatch(
-            r'(?:set -e\n)?[ \t]*(?:/usr/bin/)?git(?:[ \t]+-C[ \t]+[\w./-]+)*[ \t]+log'
-            r'(?:[ \t]+(?:-\d+|--max-count=\d+|--all|--no-merges|--reverse))*'
-            r"""[ \t]+--(?:format|pretty)=(?:format:|tformat:)?(["'])%[hH] (%[ac][nN]) %s\1"""
-            r'(?:[ \t]+(?:-\d+|--max-count=\d+|HEAD[\w~^.-]*))*(?:[ \t]+1?>&2)?'
-            r'[ \t]*(?:;[ \t]*(?:exit[ \t]+\d+|true|false))?[ \t]*\n?', self.command)
-        if not direct:
-            return self.command
-        self.omitted_name = True
-        return self.command[:direct.start(2)] + '[name]' + self.command[direct.end(2):]
+        cmd = self.command
+        if not self.history or '%' not in cmd or len(cmd) > 16384:
+            return cmd
+        if any(token in cmd for token in ('<<', '$(', '\x60', '\\')):
+            return cmd
+        tag = os.urandom(8).hex() + ':'
+        edits = []
+        start = 0
+        for sep in re.finditer(QUOTED_OR_ESCAPED + r'|[;\n]|&&|\|\||$', cmd):
+            if sep[0].startswith(("'", '"')):
+                continue
+            part = cmd[start:sep.start()]
+            offset, start = start, sep.end()
+            if not part.strip():
+                continue
+            # Reject unknown shell contexts (functions, exec, sourced code,
+            # wrappers, etc.). A neighbouring grep never consumes this log.
+            if re.fullmatch(
+                    r'\s*(?:set +-(?:[eu]+|[eu]*o +pipefail)|[A-Za-z_]\w*=[\w./-]+|cd +["\x27]?[\w./$ {}-]+["\x27]?(?: +2>/dev/null)?'
+                    r'|echo(?: +["\x27]?[\w #.:-]+["\x27]?)?|true|false|exit +\d+'
+                    r'|git +(?:shortlog|config) +[\w. -]+(?:\| +grep +[\w \x27^-]+)?'
+                    r'|git +log +[-\w ]*--oneline[-\w ]*(?:1?>&2)?)\s*', part):
+                continue
+            direct = re.fullmatch(
+                r'\s*(?:/usr/bin/)?git(?: +-C +[\w./-]+)* +(?:log|show +-s)'
+                r'(?: +(?:-\d+|--max-count=\d+|--all|--no-merges|--reverse|--date=[\w-]+))*'
+                r' +--(?:format|pretty)=(?:t?format:)?'
+                r"""(?P<fmt>'[^'\n]+'|"[^"$\n]+"|[%\w.-]+)"""
+                r'(?: +(?:-\d+|--max-count=\d+|--date=[\w-]+|HEAD[\w~^.-]*))*(?: +1?>&2)?\s*', part)
+            if not direct:
+                return cmd
+            fmt = direct['fmt']
+            quoted = fmt.startswith(("'", '"'))
+            if quoted:
+                fmt = fmt[1:-1]
+            pos = offset + direct.start('fmt') + quoted
+            prefix = re.match('t?format:', fmt)
+            if prefix:
+                pos += prefix.end()
+                fmt = fmt[prefix.end():]
+            if not re.search(r'%[ac][nNeEdDiI]', fmt) or '%' in re.sub(
+                    r'%(?:[ac][nNeEdDiIr]|[hHsdD]|x09|%)', '', fmt):
+                return cmd
+
+            def field(match):
+                code = match[0]
+                if code[1] not in 'ac':
+                    return code
+                if code[2] in 'nNeE':
+                    return '%x5b' + ('name' if code[2] in 'nN' else 'email') + '%x5d'
+                return tag + code + tag
+
+            edits.append((pos, pos + len(fmt), tag + re.sub(r'%%|%[ac][nNeEdDiI]', field, fmt) + tag))
+        if edits and sum(len(marked) for _, _, marked in edits) <= 32768:
+            self.git_tag = tag.encode()
+            for start, end, marked in reversed(edits):
+                cmd = cmd[:start] + marked + cmd[end:]
+        return cmd
 
     def stream(self, fd):
         stream = OutputStream(self, self.stdout if fd == 1 else self.stderr)
         if fd == 1:
             stream.intro = self.intro
         return stream
+
+
+RUNTIME_KINDS = frozenset(('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing', 'version'))
 
 
 class OutputStream:
@@ -1522,6 +1830,7 @@ class OutputStream:
         self.expect_key = False
         self.deadline = None
         self.file_tail = False
+        self.yaml_row = None
         self.discard_line = False
         self.string = self.escaped = self.dropping = False
         self.git = {}
@@ -1533,7 +1842,7 @@ class OutputStream:
         self.lane = b''
         self.diff_rows = 0
         self.diff = kind == 'trace' and re.search(r'(?:^|[;&|]\s*)(?:/usr/bin/)?diff\s', policy.command)
-        self.mixed_git = policy.git_headers and (bool(policy.pretty) or kind not in (
+        self.mixed_git = policy.git_headers and (bool(policy.git_tag or policy.pretty or policy.pipe_history) or kind not in (
             'show', 'history', 'named-history', 'blame'))
         self.path_query = kind == 'file-metadata' and re.search(
             r'\b(?:realpath|readlink|ls|which|dirname|du|stat|rev-parse|worktree)\b', policy.command)
@@ -1580,9 +1889,7 @@ class OutputStream:
                 # A space is legal in both fields. Do not guess the number
                 # of words in the name or leak its last components.
                 key = 'GIT_AUTHOR_NAME' if fmt[1] == 'a' else 'GIT_COMMITTER_NAME'
-                if self.policy.omitted_name and value.startswith('[name]' + sep):
-                    shown += value[len('[name]'):]
-                elif fmt[2] and value.startswith(sep):
+                if fmt[2] and value.startswith(sep):
                     shown += value
                 elif sep in ('\t', '|') and sep in value:
                     shown += sep + value.partition(sep)[2]
@@ -1620,6 +1927,48 @@ class OutputStream:
             if match:
                 self.hunk = sum(int(n or 1) for n in match.groups())
                 return data
+        tag = self.policy.git_tag
+        if tag and data.startswith(tag):
+            # format: has no trailing LF. A second record (or an unmarked
+            # config / shortlog row) can immediately follow the subject.
+            fields = data.split(tag)
+            tail = fields.pop()
+            for i in range(2, len(fields), 2):
+                if 'dates' not in self.git:
+                    self.git['dates'] = GitDates(self.policy.environ, '')
+                fields[i] = self.git['dates'].history(fields[i].decode('utf-8', 'surrogateescape')).encode(
+                    'utf-8', 'surrogateescape')
+            if tail.strip():
+                shown = self.git_line(tail)
+                tail = self.render(tail) if shown is None else shown
+            return b''.join(fields) + tail
+        if self.policy.pipe_history and not tag and plain.count(b'|') >= 3:
+            author, email, stamp, subject = plain.split(b'|', 3)
+            stamp = stamp.decode('utf-8', 'surrogateescape')
+            if author and b'@' in email and re.fullmatch(GitDates.stamp, stamp):
+                if 'dates' not in self.git:
+                    self.git['dates'] = GitDates(self.policy.environ, '')
+                return b'[name]|[email]|' + self.git['dates'].convert(stamp).encode() + b'|' + subject
+        if not tag and ' - %' in cmd and b' - ' in plain and re.search(r'%[hH] - %[ac][nN], %[ac]r : %s', cmd):
+            # A downstream filter can change relative dates. Inspect only the
+            # final row and keep the producer and its pipe byte-for-byte intact.
+            row = re.fullmatch(rb'([a-f0-9]{4,64} - )(.+?)( : [^\r\n]*)([\r\n]*)', plain)
+            if row:
+                relative = re.search(rb', (?:[A-Z]{2,8}|[^,:\r\n]{1,64} ago|in the future)$', row[2])
+                return row[1] + b'[name]' + (relative[0] if relative else b'') + row[3] + row[4]
+        if tag and '--oneline' in cmd and re.match(rb'^[a-f0-9]{4,64} ', plain):
+            return data
+        if 'config' in cmd and not self.files and re.match(rb'(?i)^(?:user|author|committer)\.(name|email)[=\t ]', plain):
+            return re.sub(rb'(?i)^([^=\t ]+[=\t ]+)([^\r\n]*)',
+                          lambda m: m[1] + (b'[email]' if b'.email' in m[1].lower() else b'[name]'), plain)
+        if 'shortlog' in cmd:
+            if re.fullmatch(rb'\S[^\r\n]* \(\d+\):[\r\n]*', plain):
+                self.header = 'shortlog'
+                return re.sub(rb'^[^\r\n]+(?= \(\d+\):)', b'[name] <[email]>' if b' <' in plain else b'[name]', plain)
+            if self.header == 'shortlog':
+                if plain.startswith((b'      ', b'\t')):
+                    return data
+                self.header = None
         if 'blame' in cmd:
             if re.fullmatch(rb'(?:[a-f0-9]{40}|[a-f0-9]{64}) \d+ \d+(?: \d+)?[\r\n]*', plain):
                 self.header = 'blame'
@@ -1697,7 +2046,7 @@ class OutputStream:
             self.header = None
         if 'blame' in cmd and re.match(rb'^\^?[a-f0-9]{4,64} +\(', plain):
             return display_text(plain.decode('utf-8', 'surrogateescape'), self.policy.environ, 'blame', state=self.git)
-        if self.policy.pretty:
+        if self.policy.pretty and not tag:
             pretty = self.git_pretty(plain)
             if pretty is not None:
                 return prefix.decode() + pretty
@@ -1812,7 +2161,16 @@ class OutputStream:
             return result
         return bytes(fragment)
 
+    def finish_yaml(self, *, mask):
+        row, self.yaml_row = self.yaml_row, None
+        self.deadline = None
+        if mask:
+            return row[1] + b'[redacted]' + row[3]
+        return row[0]
+
     def expire(self):
+        if self.yaml_row:
+            return self.finish_yaml(mask=True)
         # Keep tracking possible continuation fields after timeout. An ordinary
         # line resets this state immediately; no more data waits on the opener.
         self.discard_line = bool(self.pending) and not self.pending.endswith(b'\n')
@@ -1892,6 +2250,17 @@ class OutputStream:
                 self.pending.extend(piece)
                 if end < 0 and not eof and len(self.pending) <= self.LIMIT:
                     break
+                if self.yaml_row:
+                    name = self.pending.strip().decode('utf-8', 'surrogateescape') if len(self.pending) < 512 else ''
+                    paired = bool(yaml_name(name))
+                    ready.extend(self.finish_yaml(mask=paired))
+                    if paired:
+                        ready.extend(self.pending)
+                        output.extend(self.render(ready))
+                        self.git.pop('named', None)  # already consumed by the preceding row
+                        self.pending.clear()
+                        ready.clear()
+                        continue
                 if self.files and len(self.pending) > self.LIMIT:
                     ready.extend(self.pending)
                     self.pending.clear()
@@ -1951,8 +2320,18 @@ class OutputStream:
                 continue
             self.deadline = None
             self.dropping = self.string = self.escaped = False
-            ready.extend(self.pending)
+            # A Kubernetes value can precede its name. Hold at most one short
+            # candidate row, not subsequent command output or file content.
+            if (not self.files and b'value:' in self.pending and self.kind in RUNTIME_KINDS
+                    and len(self.pending) <= 4096):
+                self.yaml_row = re.fullmatch(YAML_VALUE, bytes(self.pending))
+            if self.yaml_row:
+                self.deadline = time.monotonic() + self.MAX_WAIT
+            else:
+                ready.extend(self.pending)
             self.pending.clear()
+        if eof and self.yaml_row:
+            ready.extend(self.finish_yaml(mask=False))
         if eof and self.depth:
             ready.extend(self.abandon())
         if output:

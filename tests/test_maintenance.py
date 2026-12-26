@@ -811,6 +811,7 @@ class Commands(Temporary):
         self.assertIn('复合命令的标准输出和标准错误', self.output.getvalue())
         self.assertIn('多字段与彩色日志', self.output.getvalue())
         self.assertIn('认证头后的状态码保留', self.output.getvalue())
+        self.assertIn('TSV、倒序和多行 YAML、转义 JSON', self.output.getvalue())
         self.assertIn('残缺记录和未闭合私钥头后收到 READY', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
@@ -985,21 +986,36 @@ class Commands(Temporary):
                     if raw != safe:
                         self.assertNotIn(raw, stdout)
         commands = {cmd: (code, stdout, stderr) for cmd, code, stdout, stderr in samples}
-        mixed = commands['cat cvm-raw.json cvm-raw.txt; echo done; cat a.py; echo ---; cat b.txt'][1]
-        self.assertIn('"token":"fake_token"', mixed)
-        self.assertTrue(mixed.endswith('password = "fict-1"\n---\nexport API_TOKEN=fict-1\n# email=demo@example.invalid\n'))
         self.assertNotIn('fict-1', samples[0][2])
         self.assertIn('password = "[redacted]"\n口令：[redacted]，订单号：ORD-1\naddr:[ip]\n'
                       'Authorization: [redacted] status=401', samples[0][2])
         self.assertIn('"requireStack":["~/file"]', samples[0][2])
+        for expected in ('PGPASSWORD=[redacted]', r'{\"password\":\"[redacted]\",\"ok\":true}',
+                         'id\ttoken\tstatus\n1\t[redacted]\tok', '- value: [redacted]\n  name: API_TOKEN',
+                         'password: |\n  [redacted]\norder: 17', '登录密码：[redacted]，订单号：ORD-1',
+                         '{"password":null,"token":"","ok":true}', 'Authorization: [redacted] HTTP/1.1 401 12ms'):
+            self.assertIn(expected, samples[0][2])
         self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
                          (1, '1c1\n< const token = "literal";\n---\n> const token = "example";\n', ''))
         self.assertIn('--format=%h%x09%an%x09%s >&2; exit 17', samples[-2][0])
         self.assertEqual(samples[-2][1:], (17, '', 'a1b2c3d\t[name]\tBuild release\n'))
+        self.assertTrue(samples[-1][2].startswith('user.name=[name]\n[name] (1):\n      Build release\n'))
         self.assertIn('  Author: [name] <[email]>', samples[-1][2])
         self.assertIn(' +0000\n', samples[-1][2])
         self.assertIn('[main ddddddd] message\n Author: [name] <[email]>\n Date:   ', samples[-1][2])
         self.assertTrue(samples[-1][2].endswith(' +0000\n'))
+
+    def test_deep_mixed_reader_matches_original_file_bytes_with_headings(self):
+        samples = list(checks.output_samples('UTC'))
+        create = next(cmd for cmd, *_ in samples if '> a.py' in cmd)
+        read, _, stdout, stderr = next(s for s in samples if s[0].startswith('echo "== a"; cat a.py; echo ---; cat b.txt'))
+        self.assertTrue(stdout.startswith('== a\ndef login(user: str, password: str) -> bool:\n'))
+        self.assertIn('password = "fict-1"\n---\nexport API_TOKEN=fict-1\n# email=demo@example.invalid\n', stdout)
+        self.assertIn('"token":"fake_token"', stdout)
+        for command in (create, read):
+            result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', command],
+                                    cwd=self.root, env={'PATH': '/usr/bin:/bin'}, capture_output=True, check=True)
+        self.assertEqual((result.stdout, result.stderr), (stdout.encode(), stderr.encode()))
 
     def test_deep_history_replay_requires_no_git_executable_or_repository(self):
         cmd = list(checks.output_samples('UTC'))[-1][0]

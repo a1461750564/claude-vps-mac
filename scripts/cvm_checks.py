@@ -406,6 +406,21 @@ def runtime_samples():
         ('Authorization: Bearer fict-1 status=401', 'Authorization: [redacted] status=401'),
         ('城市：示例，订单号：17', '城市：[location]，订单号：17'),
         ('mysql -pfict-1', 'mysql -p[redacted]'),
+        ('hf_' + 'Demo782Only' * 3, '[redacted]'),
+        ('Logged in as sample_user', 'Logged in as [redacted]'),
+        ('auth（密码：fict-1）已更新', 'auth（密码：[redacted]）已更新'),
+        ('PGPASSWORD=fict-1', 'PGPASSWORD=[redacted]'),
+        (r'{\"password\":\"fict-1\",\"ok\":true}', r'{\"password\":\"[redacted]\",\"ok\":true}'),
+        ('id\ttoken\tstatus\n1\tfict-1\tok', 'id\ttoken\tstatus\n1\t[redacted]\tok'),
+        ('- value: fict-1\n  name: API_TOKEN', '- value: [redacted]\n  name: API_TOKEN'),
+        ('password: |\n  fict-1\norder: 17', 'password: |\n  [redacted]\norder: 17'),
+        ('密码 fict-1', '密码 [redacted]'),
+        ('登录密码：fict-1，订单号：ORD-1', '登录密码：[redacted]，订单号：ORD-1'),
+        ('{"password":null,"token":"","ok":true}', '{"password":null,"token":"","ok":true}'),
+        ('Authorization: Bearer fict-1 HTTP/1.1 401 12ms', 'Authorization: [redacted] HTTP/1.1 401 12ms'),
+        ('gcc -I/Users/demo/include main.c', 'gcc -I~/include main.c'),
+        ('{"version":"1.2.3.4"}', '{"version":"1.2.3.4"}'),
+        ('lat=35ms lng=en location=header', 'lat=35ms lng=en location=header'),
         ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
 
@@ -465,7 +480,7 @@ def output_samples(zone):
     data = '{"email":"demo@example.invalid","token":"fake_token","order":17}\n'
     before, after = 'const token = "literal";\n', 'const token = "example";\n'
     # Match the runtime records above exactly, but require unmodified file contents.
-    python_file = 'password = "fict-1"\n'
+    python_file = 'def login(user: str, password: str) -> bool:\n    return bool(user)\npassword = "fict-1"\n'
     text_file = 'export API_TOKEN=fict-1\n# email=demo@example.invalid\n'
     # The temporary project is deleted by the Mac after the probe.
     yield ('set -e\nprintf %s ' + shlex.quote(data) + ' > cvm-raw.json\n'
@@ -477,8 +492,8 @@ def output_samples(zone):
            'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt'), 0, code + shown, ''
     yield 'cat cvm-source.js cvm-raw.txt', 0, code + log, ''
     yield 'cat cvm-raw.txt; pwd', 0, log + '[project]\n', ''
-    yield ('cat cvm-raw.json cvm-raw.txt; echo done; cat a.py; echo ---; cat b.txt', 0,
-           data + log + 'done\n' + python_file + '---\n' + text_file, '')
+    yield ('echo "== a"; cat a.py; echo ---; cat b.txt; cat cvm-raw.json cvm-raw.txt; echo done', 0,
+           '== a\n' + python_file + '---\n' + text_file + data + log + 'done\n', '')
     yield 'diff cvm-before.js cvm-after.js', 1, '1c1\n< ' + before + '---\n> ' + after, ''
     yield ('LC_ALL=C /bin/cat "$MAC_PROJECT_DIR/cvm-missing.txt" 2>&1', 1,
            'cat: [project]/cvm-missing.txt: No such file or directory\n', '')
@@ -509,10 +524,12 @@ def output_samples(zone):
     # touching any history, even if the temporary project is inside a checkout.
     yield ("git() { printf 'a1b2c3d\\tSample Author\\tBuild release\\n'; } && "
            "git log -1 --format=%h%x09%an%x09%s >&2; exit 17", 17, '', 'a1b2c3d\t[name]\tBuild release\n')
-    yield ('git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2\n'
+    yield ("git() { printf 'user.name=Sample Author\\n'; }\ngit config --list\n"
+           "git() { printf 'Sample Author (1):\\n      Build release\\n'; }\ngit shortlog HEAD\n"
+           'git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2\n'
            'git() { printf %s ' + shlex.quote(graph(header)) + '; }\ngit log --graph -1\n'
            'git() { printf %s ' + shlex.quote(amend(header)) + '; } && git commit --amend --no-edit',
-           0, 'history\n' + converted + graph(converted) + amend(converted), converted)
+           0, 'user.name=[name]\n[name] (1):\n      Build release\nhistory\n' + converted + graph(converted) + amend(converted), converted)
 
 
 def check_mac_output(env, zone):

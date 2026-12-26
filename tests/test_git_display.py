@@ -203,3 +203,117 @@ class GitDisplay(unittest.TestCase):
         cmd = 'git log --graph -p -1; echo token=synthetic'
         patch = (b'| @@ -1,2 +1,2 @@\n|  token=context\n| -token=old\n| +token=new\n')
         self.check_bytes(cmd, patch + b'token=synthetic\n', patch + b'token=[redacted]\n')
+
+
+class GitMixedDisplay(unittest.TestCase):
+    """F02/F03. Exercise the guard's display_command -> shell -> streams path."""
+
+    @classmethod
+    def setUpClass(cls):
+        tmp = tempfile.TemporaryDirectory(dir=ROOT)
+        cls.addClassCleanup(tmp.cleanup)
+        cls.root = Path(tmp.name)
+        cls.env = dict(PATH=os.environ['PATH'], HOME=tmp.name, TZ='UTC', LC_ALL='C',
+                       GIT_CONFIG_NOSYSTEM='1', GIT_CONFIG_GLOBAL='/dev/null',
+                       GIT_AUTHOR_DATE='1797837535 +0930', GIT_COMMITTER_DATE='1797837535 +0930')
+        cls.run_script('git init -q --template= qa-accept-demo && cd qa-accept-demo && '
+                       'git config --local user.name "Fictional Author" && '
+                       'git config --local user.email author@example.invalid && '
+                       'git commit --allow-empty -qm "feat: initial fictional module" && '
+                       'git commit --allow-empty -qm "docs: preserve literal@example.invalid"')
+
+    @classmethod
+    def run_script(cls, cmd, code=0):
+        proc = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', cmd], cwd=cls.root,
+                              env=cls.env, capture_output=True, timeout=10)
+        if proc.returncode != code:
+            raise AssertionError((proc.returncode, proc.stderr))
+        return proc.stdout, proc.stderr
+
+    def check_display(self, cmd, code=0):
+        env = dict(TZ='UTC', MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/sample')
+        policy = output.OutputFilter(cmd, env)
+        original = self.run_script(cmd, code)
+        actual = self.run_script(policy.display_command(), code)
+        for fd, (raw, guarded) in enumerate(zip(original, actual), 1):
+            expected = raw.replace(b'Fictional Author', b'[name]').replace(b'author@example.invalid', b'[email]')
+            expected = expected.replace(b'16:48:55 2026 +0930', b'07:18:55 2026 +0000')
+            expected = expected.replace(b'16:48:55 +0930', b'07:18:55 +0000').replace(b'16:48:55+09:30', b'07:18:55+00:00')
+            for size in (1, 23, 65536):
+                with self.subTest(cmd=cmd, fd=fd, size=size):
+                    stream = policy.stream(fd)
+                    result = b''.join(stream.feed(guarded[i:i+size]) for i in range(0, len(guarded), size))
+                    self.assertEqual(result + stream.feed(b'', eof=True), expected)
+
+    locate = 'T=qa-accept-demo; cd ./$T 2>/dev/null || cd ../../$T 2>/dev/null || cd ../$T || exit 9\n'
+
+    def test_f02_cd_set_and_oneline(self):
+        for prefix in ('cd qa-accept-demo && ', 'cd "qa-accept-demo"; ', 'set -eu\ncd qa-accept-demo\n', self.locate):
+            self.check_display(prefix + """echo "#1"; git log -2 --format='%h %an %s'; echo "#2"; git log -2 --oneline""")
+        self.check_display(self.locate + """echo "#1"; git config --local --list | grep user; echo "#2"; """
+                           """git log -2 --format="%h %an %s"; echo "#3"; git log -2 --oneline""")
+
+    def test_f02_headings_and_stderr(self):
+        self.check_display("""cd qa-accept-demo; echo "first:"; git log -1 --format='%h %an %s'; """
+                           """echo "second:"; git log --oneline -1""")
+        self.check_display("""cd qa-accept-demo; git log -1 --format='%h %an %s' >&2; """
+                           """git log --oneline -1 >&2; exit 21""", 21)
+
+    def test_f03_unambiguous_pipe_fields(self):
+        for suffix in (' | cat', ' | head -1', ' | tee captured'):
+            cmd = "cd qa-accept-demo; git log -1 --format='%an|%ae|%ad|%s'" + suffix
+            self.assertEqual(output.OutputFilter(cmd, {}).display_command(), cmd)
+            self.check_display(cmd)
+
+    def test_f03_relative_date_after_pipe(self):
+        cmd = (self.locate + """echo "#b"; git log -1 --format='%h - %an, %ar : %s' """
+               """| sed 's/, .* ago/, AGO/;s/in the future/FUT/'""")
+        self.assertEqual(output.OutputFilter(cmd, {}).display_command(), cmd)
+        self.check_display(cmd)
+
+    def test_f03_pretty_templates(self):
+        for fmt in ('%an|%ad|%s', '%an', '%an|%ae|%cn|%ce|%ad|%cd|%s', '%s by %an <%ae> at %ai (%cI)',
+                    '%h - %an (%ai) %s', '%s (%an, %ai)', '%an <%ae> | %ad | %s',
+                    '{"hash":"%h","author":"%an","email":"%ae","date":"%aI","msg":"%s"}',
+                    '%h %s (%an)', '%h %aI %s', '%an,%h,%s'):
+            self.check_display("git -C qa-accept-demo log -2 --format='" + fmt + "'")
+            self.check_display(self.locate + "echo start; git log -2 --format='" + fmt + "' --date=iso >&2; echo ok")
+
+    def test_f03_combinations(self):
+        self.check_display(self.locate + """echo "#4"; git log -1 --format='%an|%ad|%s'; echo "#5"; """
+                           """git log -1 --format='%s (%h, %an, %ai)'; echo "#6"; git log -1 --format='%an'; """
+                           """echo "#7"; git log --format='%h %an' -1; echo "#8"; git shortlog HEAD | grep -v '^ ' ; false""", 1)
+        self.check_display(self.locate + """git log -1 --format='%an'; git log -1 --format='%cn <%ce>'; """
+                           """git show -s --format='Author=%an Date=%ad' HEAD; """
+                           """git log -1 --pretty=format:'%h %ad | %s%d [%an]' --date=short; echo""")
+        self.check_display(self.locate + 'git config --local --list; git shortlog HEAD; echo ok')
+        for cmd in ('git config --local --list', 'git shortlog HEAD', 'git shortlog -e HEAD'):
+            self.check_display('cd qa-accept-demo; ' + cmd)
+
+    def test_f02_no_rewriting_consumers_or_stored_data(self):
+        log = "git log -1 --format='%h %an %s'"
+        for cmd in (log + ' | tee saved', log + ' > saved', 'x=$(' + log + ')', 'git() { ' + log + '; }; git',
+                    'exec > saved; ' + log, 'cat <<EOF\n' + log + '\nEOF', 'echo "' + log + '"',
+                    'echo "$(' + log + ')"', 'echo $(\n' + log + '\n)', log + ' --output=saved'):
+            cmd = self.locate + cmd
+            self.assertEqual(output.OutputFilter(cmd, {}).display_command(), cmd)
+
+    def test_f03_pretty_without_newline_before_metadata(self):
+        for suffix in ('git config --local --list | grep user', 'git shortlog HEAD',
+                       "git log -1 --format='%an|%ad|%s'"):
+            self.check_display("set -euo pipefail\ncd qa-accept-demo; git log -1 --pretty=format:'%h %an %s'; " + suffix)
+
+    def test_f02_tee_and_redirect_receive_real_bytes(self):
+        log = "git log -2 --format='%h %an %s'"
+        raw = self.run_script(self.locate + log)[0]
+        cmd = self.locate + log + ' | tee stored; ' + log + ' > saved'
+        policy = output.OutputFilter(cmd, dict(TZ='UTC', MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/sample'))
+        streamed = self.run_script(policy.display_command())[0]
+        self.assertEqual(streamed, raw)
+        self.assertNotIn(b'Fictional Author', policy.stream(1).feed(streamed, eof=True))
+        for path in ('stored', 'saved'):
+            self.assertEqual((self.root / 'qa-accept-demo' / path).read_bytes(), raw)
+
+    def test_f03_literal_prefix_and_percent_escape(self):
+        for prefix in ('format:', 'tformat:'):
+            self.check_display("cd qa-accept-demo; git log -1 --pretty='" + prefix + "%h %an %s %%an'")
