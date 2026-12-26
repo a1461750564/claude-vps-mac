@@ -812,6 +812,8 @@ class Commands(Temporary):
         self.assertIn('多字段与彩色日志', self.output.getvalue())
         self.assertIn('认证头后的状态码保留', self.output.getvalue())
         self.assertIn('TSV、倒序和多行 YAML、转义 JSON', self.output.getvalue())
+        self.assertIn('SQL、PHP、Rust 和中文日志', self.output.getvalue())
+        self.assertIn('临时仓库 git log 自定义格式', self.output.getvalue())
         self.assertIn('残缺记录和未闭合私钥头后收到 READY', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
@@ -993,7 +995,13 @@ class Commands(Temporary):
         for expected in ('PGPASSWORD=[redacted]', r'{\"password\":\"[redacted]\",\"ok\":true}',
                          'id\ttoken\tstatus\n1\t[redacted]\tok', '- value: [redacted]\n  name: API_TOKEN',
                          'password: |\n  [redacted]\norder: 17', '登录密码：[redacted]，订单号：ORD-1',
-                         '{"password":null,"token":"","ok":true}', 'Authorization: [redacted] HTTP/1.1 401 12ms'):
+                         '{"password":null,"token":"","ok":true}', 'Authorization: [redacted] HTTP/1.1 401 12ms',
+                         '支付密码：[redacted] SMTP_PASS=[redacted] adminPass=[redacted]', '-token = "[redacted]"\n-password [redacted]',
+                         'SELECT password FROM demo WHERE id=17',
+                         "CREATE USER '[redacted]' IDENTIFIED BY '[redacted]';", "(id,password) VALUES (17,'[redacted]');",
+                         '[password] => [redacted]', '["password"]=> string(6) "[redacted]"',
+                         'Config { token: "[redacted]", retry: 3 }', 'password: Some("[redacted]")',
+                         '初始密码为[redacted]，订单号：ORD-1'):
             self.assertIn(expected, samples[0][2])
         self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
                          (1, '1c1\n< const token = "literal";\n---\n> const token = "example";\n', ''))
@@ -1016,6 +1024,37 @@ class Commands(Temporary):
             result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', command],
                                     cwd=self.root, env={'PATH': '/usr/bin:/bin'}, capture_output=True, check=True)
         self.assertEqual((result.stdout, result.stderr), (stdout.encode(), stderr.encode()))
+        mixed, _, shown, _ = next(s for s in samples if 'nl -ba' in s[0])
+        result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', mixed],
+                                cwd=self.root, env={'PATH': '/usr/bin:/bin'}, capture_output=True, check=True)
+        self.assertEqual(result.stdout.count(b'password = "fict-1"'), 3)
+        self.assertEqual(shown.count('password = "[redacted]"'), 1)
+        self.assertIn('password = "fict-1"\npassword = "[redacted]"\n', shown)
+        self.assertEqual(result.stdout, shown.replace('[redacted]', 'fict-1').encode())
+
+    def test_deep_custom_git_log_reads_only_the_generated_history(self):
+        samples = list(checks.output_samples('America/Los_Angeles'))
+        create = next(cmd for cmd, *_ in samples if 'mkdir cvm-history' in cmd)
+        read, code, out, err = next(s for s in samples if s[0].startswith('cd cvm-history ||'))
+        self.assertIn('. ./genv.sh; test -d .git || exit 8;', read)
+        self.assertEqual((code, out, err), (17, '', '[name]\tBuild token=fict-1\t2026-07-15 01:00:00 -0700\n'))
+        # A stale caller's Git setup must not redirect the fixture elsewhere.
+        outside = self.root / 'elsewhere'
+        env = dict(PATH=os.environ['PATH'], HOME=str(self.root), GIT_DIR=str(outside),
+                   GIT_WORK_TREE=str(outside), GIT_CONFIG_GLOBAL=str(outside))
+
+        def local(command):
+            return subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', command],
+                                  cwd=self.root, env=env, capture_output=True, text=True, timeout=10)
+
+        self.assertEqual(local(read).returncode, 8)
+        self.assertEqual(local(create).returncode, 0)
+        self.assertTrue((self.root / 'cvm-history/.git').is_dir())
+        self.assertNotEqual(local(create).returncode, 0)
+        result = local(read)
+        self.assertEqual((result.returncode, result.stdout, result.stderr),
+                         (17, '', 'Sample Author\tBuild token=fict-1\t2026-07-15 16:00:00 +0800\n'))
+        self.assertFalse(outside.exists())
 
     def test_deep_history_replay_requires_no_git_executable_or_repository(self):
         cmd = list(checks.output_samples('UTC'))[-1][0]

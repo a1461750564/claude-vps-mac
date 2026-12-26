@@ -175,9 +175,14 @@ def producer(args, *, nested=False):
             return 'log'
     # Positive raw cases only. A heredoc, a formatter reading a pipe or
     # a file reader alongside a logger is not evidence of file-only output.
-    if name in ('cat', 'head', 'tail', 'grep', 'rg', 'sed', 'awk', 'less', 'more', 'bat', 'jq'):
+    if name in ('cat', 'head', 'tail', 'grep', 'rg', 'sed', 'awk', 'less', 'more', 'bat', 'jq', 'nl'):
         if '<<' not in args and '<<<' not in args and not any(a.endswith(('.log', '.jsonl')) for a in args):
             operands = [a for a in args if not a.startswith('-') and a not in ('<', '>')]
+            if name == 'nl' and (not operands or any(a.startswith('-') and a not in ('-ba', '-bt', '--')
+                                                     or '$' in a or a.startswith('/dev/') for a in args)):
+                return 'trace'
+            if name == 'cat' and any('$' in a for a in operands):
+                return 'trace'
             if operands and (name not in ('sed', 'awk', 'jq') or len(operands) >= 2):
                 return 'raw'
     if name == 'diff' and '-' not in args and len([a for a in args if not a.startswith('-')]) >= 2:
@@ -384,8 +389,17 @@ def output_kind(command, *, nested=False):
         command = re.sub(r'(?m)^[ \t]*[A-Za-z_]\w*=\$\(mktemp(?:[ \t]+-d)?(?:[ \t]+[\w./-]+)?\)[ \t]*$', '', command)
     if '$((' in command:
         command = re.sub(r'\$\(\(\s*[a-zA-Z_]\w*\s*[+-]\s*\d+\s*\)\)', '0', command)
+    if '<(' in command:
+        # The only transparent process substitution is a literal file copy.
+        copy = re.fullmatch(r'\s*(?:cd +[\w./-]+ *&& *)?cat +<\((cat +[^()\n]+)\)\s*', command)
+        return 'raw' if copy and viewer(copy[1], None) else 'trace'
     if '$(' in command or '`' in command:
         return 'trace'
+    if command.lstrip().startswith('for '):
+        files = re.fullmatch(r'\s*for +([A-Za-z_]\w*) +in +([\w./+-]+(?: +[\w./+-]+)*); *'
+                             r'do +cat(?: +-n)? +"\$\1"; *done\s*', command)
+        if files and viewer('cat ' + files[2], None):
+            return 'raw'
     words, compound = output_words(command)
     if re.fullmatch(r'\s*command -v [\w.+-]+\s*\|\|\s*(?:true|echo [\w. -]+)\s*', command):
         return 'paths'
@@ -663,10 +677,17 @@ def address(value):
 @lru_cache(maxsize=256)
 def field_mask(name, network):
     name = KEY_NAMES.get(name, name).rsplit('.', 1)[-1]
-    if name.lower() in ('pwd', 'pgpassword', 'mysql_pwd', 'db_pass', 'sid', 'login_user') and name != 'PWD':
+    if name.endswith(('密码', '口令', '令牌', '密钥', '授权码')):
         return '[redacted]'
-    key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
-    if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
+    if name == 'PWD':
+        return 'pwd'
+    # Split both sides of acronyms (dbJWT, SMTPPassword). Only a complete
+    # terminal word counts: bypass, token_count and cache_key are ordinary data.
+    key = re.sub(r'([A-Z])([A-Z][a-z])', r'\1_\2', name)
+    key = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', key).lower().replace('-', '_')
+    if key in ('pgpassword', 'sid', 'login_user') or re.search(
+                 r'(?:^|_)(?:token|jwt|auth|pass|pwd|password|passwd|secret|(?:auth|authorization)_?code|'
+                 r'(?:api|private|access|encryption|signing|secret|auth|cipher|crypto|encrypted)_?key|'
                  r'passphrase|session_?id|authorization|cookies?|set_cookie|ssh_connection|ssh_client|ssh_auth_sock)$', key):
         return '[redacted]'
     if key in ('ip', 'ip_address', 'ipv4', 'ipv6', 'public_ip', 'client_ip', 'local_ip',
@@ -1041,10 +1062,10 @@ KEY_NAMES = {
     'serial number (system)': 'serial_number',
 }
 CHINESE_KEYS = '|'.join(sorted((name for name in KEY_NAMES if not name.isascii()), key=len, reverse=True))
-KEY = (r"""(?i)(?<![\w.-])(?P<flag>--)?(?P<quote>["']?)"""
+KEY = (r"""(?i)(?<![\w.-])(?P<flag>--?)?(?P<quote>["']?)"""
        r'(?P<key>ip address|api key|time zone|user name|host name|serial number(?: \(system\))?|'
-       + CHINESE_KEYS + r'|[a-z_][\w.-]{0,80})(?P=quote)'
-       r'[ \t]*(?:(?:=>|[=：]|:(?![:/]))[ \t]*|(?(flag)(?=\S)|(?!)))')
+       r'[^\W\d][\w.-]{0,100})(?P=quote)'
+       r'(?:[ \t]*(?:=>|[=：]|:(?![:/]))[ \t]*|(?(flag)[ \t]+(?=\S)|(?!)))')
 VALUE = r'''"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s,;，；、。！？】）'"&<>{}\[\]|]+)'''
 DATE = (r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
         r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
@@ -1188,6 +1209,12 @@ def field_spans(line, spans):
         if name == 'location' and (line.startswith(('https://', 'http://', '/'), start)
                                    or re.compile(r'[^ \t]+:\d+(?::\d+)?(?:\s|$)').match(line, start)):
             continue  # HTTP Location header. Its URL is scanned independently.
+        if line.startswith('Some(', start):
+            start += len('Some(')
+        if name.endswith('auth'):
+            prefix = re.compile(r'(?i)(?:bearer|basic)[ \t]+').match(line, start)
+            if prefix:
+                start = prefix.end()
         item = value.match(line, start)
         if not item:
             continue
@@ -1344,7 +1371,7 @@ def config_spans(line, spans, state):
                 left, right = cell.span(cell.lastindex)
                 spans.append((start + left, start + right, '[redacted]'))
         return
-    if field_mask(name, False) != '[redacted]':
+    if field_mask(key[2], False) != '[redacted]':
         return
     rest = line[key.end():]
     if rest in ('|', '|-', '|+', '>', '>-', '>+'):
@@ -1358,7 +1385,78 @@ def config_spans(line, spans, state):
             spans.append((key.end() + 3, key.end() + end, '[redacted]'))
 
 
+# A single SQL statement with literal values and an explicit column list.
+# Walk quoted tokens once, preserving whitespace, escaped quotes and commas.
+SQL_LITERAL = r"""'(?:''|\\.|[^'\\])*'|"(?:""|\\.|[^"\\])*"|[^\s'"(),;]+"""
+
+
+def sql_spans(line, spans):
+    for match in re.finditer(r'(?i)\bIDENTIFIED\s+BY\s+(' + SQL_LITERAL + ')', line):
+        sql_value(match, spans)
+    for row in re.finditer(r'(?i)\bINSERT\s+(?:INTO\s+)?[\w."\x60]+\s*\(([^()]*)\)\s*VALUES\s*', line):
+        columns = [field_mask(col.strip(' \t"\x60[]'), False) for col in row[1].split(',')]
+        if '[redacted]' not in columns:
+            continue
+        start = row.end()
+        while line.startswith('(', start):
+            start += 1
+            for rule in columns:
+                cell = re.compile(r'\s*(' + SQL_LITERAL + r')\s*([,)])').match(line, start)
+                if not cell:
+                    return  # No positional guesses across expressions.
+                if rule == '[redacted]':
+                    sql_value(cell, spans)
+                start = cell.end()
+                if cell[2] == ')':
+                    break
+            more = re.compile(r'\s*,\s*').match(line, start)
+            if not more:
+                break
+            start = more.end()
+
+
+def sql_value(cell, spans):
+    quote = int(cell[1][0] in ('"', "'"))
+    if cell[1].lower() not in ('null', 'default', "''", '""'):
+        spans.append((cell.start(1) + quote, cell.end(1) - quote, '[redacted]'))
+
+
+def dump_spans(line, spans, state):
+    """print_r / var_dump labels, including a value on the next line."""
+    pending = state.pop('php', False)
+    if pending:
+        value = re.match(r'\s*string\(\d+\)\s*(?:' + VALUE + ')', line)
+        if value:
+            spans.append((*value.span(value.lastindex), '[redacted]'))
+    for label in re.finditer(r'''\[['"]?([\w.-]+)['"]?\]\s*=>\s*''', line):
+        if field_mask(label[1], False) != '[redacted]':
+            continue
+        if label.end() == len(line):
+            state['php'] = True
+            continue
+        # A plain print_r value can contain spaces, up to the next key.
+        if not label[0].startswith(('["', "['")) and not line.startswith(('"', "'"), label.end()):
+            end = re.compile(r'\s+(?=\[[\w.-]+\]\s*=>|\)$)').search(line, label.end())
+            right = end.start() if end else len(line.rstrip())
+            if line[label.end():right] not in ('NULL', 'null', ''):
+                spans.append((label.end(), right, '[redacted]'))
+            continue
+        item = re.compile(r'(?:string\(\d+\)\s*)?(?:' + VALUE + ')').match(line, label.end())
+        if item and item[item.lastindex] not in ('NULL', 'null', ''):
+            spans.append((*item.span(item.lastindex), '[redacted]'))
+
+
 def contextual_spans(line, spans, state):
+    if 'php' in state or ']' in line and '=>' in line:
+        dump_spans(line, spans, state)
+    if state.pop('some', False):
+        quoted = re.match(r'\s*"((?:[^"\\]|\\.)+)"\s*,?\s*$', line)
+        if quoted:
+            spans.append((*quoted.span(1), '[redacted]'))
+    if line.rstrip().endswith('Some('):
+        field = re.search(r'([\w.-]+)\s*:\s*Some\(\s*$', line)
+        if field and field_mask(field[1], False) == '[redacted]':
+            state['some'] = True
     if ('block' in state or '|' in line or '>' in line or '"""' in line or "'''" in line
             or 's:' in line or 's =' in line or 's=' in line):
         config_spans(line, spans, state)
@@ -1394,18 +1492,25 @@ def contextual_spans(line, spans, state):
 
 
 # Context has to identify an actual value, not a mention of the field in prose.
-SPACE_KEY = (r'(?i)(?<![\w.=-])(?:' + CHINESE_KEYS +
-             r'|(?:app\.password|db_password|api_token|access_token|password|passwd|pwd|token|passphrase|secret|session_id|user|username|bearer))'
-             r'[ \t]+(?:(?:is|was)[ \t]+)?')
+SPACE_KEY = (r'(?i)(?<![\w.=-])\w[\w.-]{0,100}'
+             r'[ \t]+(?:(?:is|was)[ \t]+)?(?![=：:\s])')
 SPACE_HINTS = ('token ', 'bearer ', 'user ', 'username ', 'password ', 'passwd ', 'passphrase ', 'pwd ', 'secret ',
-               'session_id ', 'logged in as ', 'cookie ', 'authorization ', '令牌 ', '密钥 ', '口令 ', '密码 ', '用户 ', '用户名 ', '账号 ', '姓名 ')
+               'pass ', 'key ', 'auth ', 'jwt ', 'code ', 'session_id ', 'logged in as ', 'cookie ', 'authorization ',
+               '令牌 ', '密钥 ', '口令 ', '密码 ', '授权码 ', '用户 ', '用户名 ', '账号 ', '姓名 ')
+SPACE_SUFFIXES = tuple(hint.rstrip() for hint in SPACE_HINTS)
 
 
 def has_space_key(lower):
-    return ' ' in lower and any(word in lower for word in SPACE_HINTS)
+    return '\t' in lower or ' ' in lower and any(word in lower for word in SPACE_HINTS)
 
 
 def diagnostic_spans(line, spans, lower):
+    if 'identified' in lower or 'insert' in lower:
+        sql_spans(line, spans)
+    if '为' in line or '是' in line:
+        for label in re.finditer(r'(?:密码|口令|密钥|令牌|授权码)\s*[为是]\s*[:：]?\s*(?:“([^”]*)”|' + VALUE + ')', line):
+            if label[label.lastindex] not in STATUS_TEXT:
+                spans.append((*label.span(label.lastindex), '[redacted]'))
     if '\\"' in line:
         for field in re.finditer(r'\\"([\w.-]{1,80})\\"\s*:\s*\\"((?:[^"\\]|\\\\)*)\\"', line):
             rule = field_mask(field[1], False)
@@ -1424,15 +1529,22 @@ def diagnostic_spans(line, spans, lower):
         for field in re.finditer(r'(' + CHINESE_KEYS + r')\[([^\]]+)\]', line):
             spans.append((*field.span(2), '[redacted]'))
     if has_space_key(lower):
-        for field in re.finditer(SPACE_KEY + '(?:' + VALUE + ')', line):
+        for field in re.finditer(SPACE_KEY + '(?=' + VALUE + ')', line):
+            name = field[0].split()[0]
+            if not name.lower().endswith(SPACE_SUFFIXES) or (
+                    name.lower() != 'bearer' and field_mask(name, False) not in ('[redacted]', 'identity')):
+                continue
             raw = field[field.lastindex]
             if (raw in STATUS_TEXT or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
+                    or field.lastindex == 3 and raw.lower() in ('as', 'from', 'null', 'desc', 'asc')
+                    and re.compile(r'\b(?:select|order by)\b').search(lower, 0, field.start())
                     or raw.startswith(('ORD-', '--')) or raw in ('=', 'authentication', 'failed')
                     or field[0].lower().startswith('bearer ') and 'authorization' in line[:field.start()].lower()):
                 continue
-            standalone = (field.start() == 0 and field.end() == len(line)
-                          and field[0].lower().split()[0] not in ('user', '用户') and raw.isalpha())
-            if (standalone or field.lastindex != 3 or re.search(r'[_\d.-]', raw) or ' is ' in field[0] or ' was ' in field[0]
+            word = (raw.isalpha() and name.lower() not in ('user', '用户', 'username', '用户名', '姓名', '账号')
+                    and raw.lower() not in ('count', 'type', 'length', 'policy', 'status', 'is', 'was', 'expired',
+                                            'expires', 'bearer', 'basic'))
+            if (word or field.lastindex != 3 or re.search(r'[_\d.-]', raw) or ' is ' in field[0] or ' was ' in field[0]
                     or field[0].lower().startswith('bearer ')):
                 spans.append((*field.span(field.lastindex), '[redacted]'))
         for field in re.finditer(r'(?i)\b(?:cookie|authorization)\s+((?:bearer\s+|basic\s+)?\S+)', line):
@@ -1503,7 +1615,7 @@ def log_filter(environ, text, kind, state, *, version=False):
             if not (line.startswith('/Volumes/') and line.startswith(environ['MAC_PROJECT_DIR'].rstrip('/') + '/')
                     and ':' not in line):
                 paths(line, spans)
-        if ':' in line or '=' in line or '：' in line or '--' in line:
+        if ':' in line or '=' in line or '：' in line or '-' in line and (' ' in line or '\t' in line):
             field_spans(line, spans)
         lower = line.lower()
         diagnostic_spans(line, spans, lower)
@@ -1567,8 +1679,8 @@ def display_text(text, environ, kind, command='', *, records=True, state=None):
             filtered = runtime_records(text, environ, kind, state)
             if filtered is not None:
                 return filtered
-        if not state.get('block') and not state.get('columns') and not state.get('named') and not any(tag in text for tag in (
-                ',', '|', '=', ':', '：', '@', '/', '.', '+', '-', '_', 'AKIA', 'ASIA', 'eyJ', '│', 'AIza', '\t', '  ', '[')) and not (
+        if not state.keys() & {'php', 'some', 'block', 'columns', 'named'} and not any(tag in text for tag in (
+                ',', '|', '=', ':', '：', '@', '/', '.', '+', '-', '_', '为', '是', 'AKIA', 'ASIA', 'eyJ', '│', 'AIza', '\t', '  ', '[')) and not (
                 kind == 'records-and-listing' or has_space_key(text.lower())):
             return text
         clean = log_filter(environ, text, kind, state, version=kind == 'version')
@@ -1693,6 +1805,75 @@ GIT_FIELDS = (b'Author:', b'Commit:', b'Committer:', b'Tagger:', b'Date:', b'Aut
               b'author ', b'committer ', b'tagger ')
 
 
+def simple_parts(cmd):
+    """Source offsets for foreground statements. Never re-quote shell arguments."""
+    start = 0
+    for sep in re.finditer(QUOTED_OR_ESCAPED + r'|#[^\n]*|[;\n]|&&|\|\||$', cmd):
+        if sep[0].startswith(("'", '"', '\\', '#')):
+            continue
+        part = cmd[start:sep.start()]
+        if part.strip():
+            yield start, part
+        start = sep.end()
+
+
+SED_RANGE = r"""(?:/usr/bin/)?sed +-n +(?:'[0-9,$p;]+'|"[0-9,p;]+"|[0-9,p]+)"""
+
+
+def viewer(part, loop):
+    """Only literal file reads, never stdin, substitutions or arbitrary programs."""
+    if loop and re.fullmatch(r'(?:cat(?: +-n)?|nl +-ba) +"\$' + re.escape(loop) + '"', part):
+        return True
+    path = r"""(?!['"]?-)(?:[\w./+-]+|'[\w./+ -]+'|"[\w./+ -]+")"""
+    if not re.fullmatch(
+            r'(?:(?:/bin/)?cat(?: +-[nb]+)?|(?:/usr/bin/)?nl(?: +-b[at])?'
+            r'|' + SED_RANGE + r'|(?:/usr/bin/)?git(?: +-C +' + path + r')* +show +[\w~^./-]+:)'
+            r'(?:(?<=:)| +)' + path + r'(?: +' + path + r')*', part):
+        return False
+    return not re.search(r"""(?:^|[\s:'"])(?:-|/dev/\S+)(?:$|[\s'"])|[.](?:log|jsonl)(?:$|[\s'"])""", part, re.I)
+
+
+def mark_readers(cmd):
+    """Separate final stdout of file viewers using Bash builtins, never a new process."""
+    reads, loop = [], None
+    for offset, part in simple_parts(cmd):
+        stripped = part.strip()
+        syntax = re.sub(QUOTED_OR_ESCAPED, '', stripped)
+        if re.search(r'[&<>]|(?:^|\s)(?:trap|set +-.*x)\b', syntax.replace('2>/dev/null', '').replace('>&2', '')):
+            return cmd, None
+        if stripped.startswith('for '):
+            header = re.fullmatch(r'for +([A-Za-z_]\w*) +in +([\w./+-]+(?: +[\w./+-]+)*)', stripped)
+            if loop or not header or not viewer('cat ' + header[2], None):
+                return cmd, None
+            loop = header[1]
+        elif stripped == 'done':
+            loop = None
+        else:
+            if stripped.startswith('do '):
+                stripped = stripped[3:].lstrip()
+            if loop and re.search(r'\b' + re.escape(loop) + r'\+?=', stripped):
+                loop = None
+            if viewer(stripped, loop):
+                reads.append(offset + part.index(stripped))
+            elif '|' in stripped:
+                # Mark the last reader, never the producer feeding the pipe.
+                source, _, end = stripped.partition('|')
+                if viewer(source.strip(), loop) and re.fullmatch(SED_RANGE, end.lstrip()):
+                    reads.append(offset + len(part.rstrip()) - len(end.lstrip()))
+    if not reads:
+        return cmd, None
+    nonce = os.urandom(12).hex()
+    name = '__cvm_' + nonce
+    # Do not trust a shell function that happens to be named cat.
+    # Preserve the viewer's status, including failure in an && or || list.
+    prelude = (name + '() { if builtin declare -F -- "$1" >/dev/null; then "$@"; return; fi; '
+               "builtin printf '\\036" + nonce + "'; " + 'local rc=0; "$@" || rc=$?; '
+               "builtin printf '\\036" + nonce + "'; " + 'return "$rc"; }\n')
+    for pos in reversed(reads):
+        cmd = cmd[:pos] + name + ' ' + cmd[pos:]
+    return prelude + cmd, b'\036' + nonce.encode()
+
+
 class OutputFilter:
     """A command can select a metadata formatter, never opt out on parse failure."""
     def __init__(self, command, environ):
@@ -1716,7 +1897,7 @@ class OutputFilter:
             r"""--(?:format|pretty)=['"]%[ac][nN]\|%[ac][eE]\|%[ac][dDiI]\|%s['"]\s*\|""", command)
         self.filtered_patch = kind == 'file-metadata' and self.history and re.search(
             r'\|\s*(?:grep|rg|tail|sort)\b', command)
-        self.git_tag = None
+        self.git_tag = self.file_tag = None
         # With a literal echo and a single file viewer, the actual first
         # line can confirm the boundary. Never infer one from a line count.
         self.intro = None
@@ -1743,27 +1924,39 @@ class OutputFilter:
         Use a per-command tag so unrelated logs and --oneline can coexist.
         """
         cmd = self.command
-        if not self.history or '%' not in cmd or len(cmd) > 16384:
+        git = self.history and '%' in cmd
+        files = self.stdout in RUNTIME_KINDS and re.search(r'\b(?:cat|nl|sed|show)\s', cmd)
+        if not (files or git) or len(cmd) > 16384:
             return cmd
-        if any(token in cmd for token in ('<<', '$(', '\x60', '\\')):
+        if any(token in cmd for token in ('<<', '$(', '\x60', '<(', '>(', '&>', '|&')):
             return cmd
+        # Unbalanced constructs can make a command-looking string data.
+        plain = re.sub(QUOTED_OR_ESCAPED, '', cmd)
+        if re.search(r"""['"()\\]|(?:^|[\s;])(?:exec|function|eval)\b""", plain):
+            return cmd
+        # A redirect or pipe on a whole group also consumes its inner
+        # commands. Never insert display markers into that data path.
+        if re.search(r'(?:^|[;\s])(?:done|fi|esac|})[ \t]*(?:\d*>|[|&](?![|&]))', plain):
+            return cmd
+        if git:
+            cmd = self.mark_git(cmd)
+        if files:
+            cmd, self.file_tag = mark_readers(cmd)
+        return cmd
+
+    def mark_git(self, cmd):
         tag = os.urandom(8).hex() + ':'
         edits = []
-        start = 0
-        for sep in re.finditer(QUOTED_OR_ESCAPED + r'|[;\n]|&&|\|\||$', cmd):
-            if sep[0].startswith(("'", '"')):
-                continue
-            part = cmd[start:sep.start()]
-            offset, start = start, sep.end()
-            if not part.strip():
-                continue
-            # Reject unknown shell contexts (functions, exec, sourced code,
-            # wrappers, etc.). A neighbouring grep never consumes this log.
-            if re.fullmatch(
-                    r'\s*(?:set +-(?:[eu]+|[eu]*o +pipefail)|[A-Za-z_]\w*=[\w./-]+|cd +["\x27]?[\w./$ {}-]+["\x27]?(?: +2>/dev/null)?'
-                    r'|echo(?: +["\x27]?[\w #.:-]+["\x27]?)?|true|false|exit +\d+'
-                    r'|git +(?:shortlog|config) +[\w. -]+(?:\| +grep +[\w \x27^-]+)?'
-                    r'|git +log +[-\w ]*--oneline[-\w ]*(?:1?>&2)?)\s*', part):
+        for offset, part in simple_parts(cmd):
+            # Protect only the actual oneline subjects. A log that happens
+            # to start with a hexadecimal identifier is still a log.
+            if '--oneline' in part and '--format' not in part and '--pretty' not in part:
+                oneline = re.fullmatch(
+                    r'\s*(?:/usr/bin/)?git(?: +-C +[\w./-]+)* +log(?: +-\d+)? +(--oneline)'
+                    r'(?: +(?:-\d+|HEAD))*(?: +1?>&2)?\s*', part)
+                if oneline:
+                    edits.append((offset + oneline.start(1), offset + oneline.end(1),
+                                  "--format='" + tag + "%h %s" + tag + "'"))
                 continue
             direct = re.fullmatch(
                 r'\s*(?:/usr/bin/)?git(?: +-C +[\w./-]+)* +(?:log|show +-s)'
@@ -1772,7 +1965,7 @@ class OutputFilter:
                 r"""(?P<fmt>'[^'\n]+'|"[^"$\n]+"|[%\w.-]+)"""
                 r'(?: +(?:-\d+|--max-count=\d+|--date=[\w-]+|HEAD[\w~^.-]*))*(?: +1?>&2)?\s*', part)
             if not direct:
-                return cmd
+                continue
             fmt = direct['fmt']
             quoted = fmt.startswith(("'", '"'))
             if quoted:
@@ -1783,8 +1976,8 @@ class OutputFilter:
                 pos += prefix.end()
                 fmt = fmt[prefix.end():]
             if not re.search(r'%[ac][nNeEdDiI]', fmt) or '%' in re.sub(
-                    r'%(?:[ac][nNeEdDiIr]|[hHsdD]|x09|%)', '', fmt):
-                return cmd
+                    r'%(?:[ac][nNeEdDiIr]|[hHsdD]|x(?:09|[2-7][a-fA-F0-9])|%)', '', fmt):
+                continue
 
             def field(match):
                 code = match[0]
@@ -1804,11 +1997,46 @@ class OutputFilter:
     def stream(self, fd):
         stream = OutputStream(self, self.stdout if fd == 1 else self.stderr)
         if fd == 1:
+            if self.file_tag:
+                return ViewerStream(self, stream)
             stream.intro = self.intro
         return stream
 
 
 RUNTIME_KINDS = frozenset(('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing', 'version'))
+
+
+class ViewerStream:
+    """Separate file bytes even without a final LF or with a split boundary."""
+    def __init__(self, policy, stream):
+        self.policy, self.stream = policy, stream
+        self.tail = b''
+        self.reading = False
+
+    @property
+    def deadline(self):
+        return self.stream.deadline
+
+    def expire(self):
+        return self.stream.expire()
+
+    def feed(self, data, *, eof=False):
+        tag = self.policy.file_tag
+        data, self.tail = self.tail + data, b''
+        if not eof:
+            start = data.rfind(tag[:1], max(0, len(data) - len(tag) + 1))
+            if start >= 0 and tag.startswith(data[start:]):
+                data, self.tail = data[:start], data[start:]
+        chunks = data.split(tag)
+        result = bytearray()
+        for i, chunk in enumerate(chunks):
+            last = i == len(chunks) - 1
+            result.extend(chunk if self.reading else self.stream.feed(chunk, eof=eof or not last))
+            if not last:
+                if self.reading:
+                    self.stream = OutputStream(self.policy, self.policy.stdout)
+                self.reading = not self.reading
+        return bytes(result)
 
 
 class OutputStream:
@@ -1928,10 +2156,12 @@ class OutputStream:
                 self.hunk = sum(int(n or 1) for n in match.groups())
                 return data
         tag = self.policy.git_tag
-        if tag and data.startswith(tag):
+        if tag and tag in data:
             # format: has no trailing LF. A second record (or an unmarked
             # config / shortlog row) can immediately follow the subject.
             fields = data.split(tag)
+            if fields[0]:
+                fields[0] = self.render(fields[0])
             tail = fields.pop()
             for i in range(2, len(fields), 2):
                 if 'dates' not in self.git:
@@ -1942,22 +2172,20 @@ class OutputStream:
                 shown = self.git_line(tail)
                 tail = self.render(tail) if shown is None else shown
             return b''.join(fields) + tail
-        if self.policy.pipe_history and not tag and plain.count(b'|') >= 3:
+        if self.policy.pipe_history and plain.count(b'|') >= 3:
             author, email, stamp, subject = plain.split(b'|', 3)
             stamp = stamp.decode('utf-8', 'surrogateescape')
             if author and b'@' in email and re.fullmatch(GitDates.stamp, stamp):
                 if 'dates' not in self.git:
                     self.git['dates'] = GitDates(self.policy.environ, '')
                 return b'[name]|[email]|' + self.git['dates'].convert(stamp).encode() + b'|' + subject
-        if not tag and ' - %' in cmd and b' - ' in plain and re.search(r'%[hH] - %[ac][nN], %[ac]r : %s', cmd):
+        if ' - %' in cmd and b' - ' in plain and re.search(r'%[hH] - %[ac][nN], %[ac]r : %s', cmd):
             # A downstream filter can change relative dates. Inspect only the
             # final row and keep the producer and its pipe byte-for-byte intact.
             row = re.fullmatch(rb'([a-f0-9]{4,64} - )(.+?)( : [^\r\n]*)([\r\n]*)', plain)
             if row:
                 relative = re.search(rb', (?:[A-Z]{2,8}|[^,:\r\n]{1,64} ago|in the future)$', row[2])
                 return row[1] + b'[name]' + (relative[0] if relative else b'') + row[3] + row[4]
-        if tag and '--oneline' in cmd and re.match(rb'^[a-f0-9]{4,64} ', plain):
-            return data
         if 'config' in cmd and not self.files and re.match(rb'(?i)^(?:user|author|committer)\.(name|email)[=\t ]', plain):
             return re.sub(rb'(?i)^([^=\t ]+[=\t ]+)([^\r\n]*)',
                           lambda m: m[1] + (b'[email]' if b'.email' in m[1].lower() else b'[name]'), plain)
@@ -2046,7 +2274,7 @@ class OutputStream:
             self.header = None
         if 'blame' in cmd and re.match(rb'^\^?[a-f0-9]{4,64} +\(', plain):
             return display_text(plain.decode('utf-8', 'surrogateescape'), self.policy.environ, 'blame', state=self.git)
-        if self.policy.pretty and not tag:
+        if self.policy.pretty and (not tag or '|' in cmd):
             pretty = self.git_pretty(plain)
             if pretty is not None:
                 return prefix.decode() + pretty

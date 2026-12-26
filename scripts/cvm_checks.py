@@ -421,8 +421,39 @@ def runtime_samples():
         ('gcc -I/Users/demo/include main.c', 'gcc -I~/include main.c'),
         ('{"version":"1.2.3.4"}', '{"version":"1.2.3.4"}'),
         ('lat=35ms lng=en location=header', 'lat=35ms lng=en location=header'),
+        ('支付密码：fict-1 SMTP_PASS=fict-1 adminPass=fict-1',
+         '支付密码：[redacted] SMTP_PASS=[redacted] adminPass=[redacted]'),
+        ('-token = "fict-1"\n-password fict-1', '-token = "[redacted]"\n-password [redacted]'),
+        ('SELECT password FROM demo WHERE id=17', 'SELECT password FROM demo WHERE id=17'),
+        ("CREATE USER 'demo' IDENTIFIED BY 'fict-1';", "CREATE USER '[redacted]' IDENTIFIED BY '[redacted]';"),
+        ("INSERT INTO users (id,password) VALUES (17,'fict-1');",
+         "INSERT INTO users (id,password) VALUES (17,'[redacted]');"),
+        ('[password] => fict-1', '[password] => [redacted]'),
+        ('["password"]=> string(6) "fict-1"', '["password"]=> string(6) "[redacted]"'),
+        ('Config { token: "fict-1", retry: 3 }', 'Config { token: "[redacted]", retry: 3 }'),
+        ('Config { password: Some("fict-1"), retry: 3 }', 'Config { password: Some("[redacted]"), retry: 3 }'),
+        ('初始密码为fict-1，订单号：ORD-1', '初始密码为[redacted]，订单号：ORD-1'),
         ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
+
+
+def history_fixture(stamp):
+    """Create a private nested repo only in a newly created directory."""
+    # Never discover a parent repository. Do not inherit templates, hooks,
+    # signing, or the user's identity. genv.sh also scopes the later read.
+    epoch = int(stamp.timestamp())
+    return f"""mkdir cvm-history
+cd cvm-history
+printf '%s\\n' 'export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR=.git GIT_WORK_TREE=.' > genv.sh
+. ./genv.sh
+export GIT_AUTHOR_NAME='Sample Author' GIT_COMMITTER_NAME='Sample Writer'
+export GIT_AUTHOR_EMAIL=author@example.invalid GIT_COMMITTER_EMAIL=writer@example.invalid
+export GIT_AUTHOR_DATE='{epoch} +0800' GIT_COMMITTER_DATE='{epoch} +0800'
+git init -q --template=
+tree=$(git hash-object -w -t tree --stdin </dev/null)
+commit=$(git commit-tree "$tree" -m 'Build token=fict-1')
+git -c core.hooksPath=/dev/null update-ref HEAD "$commit"
+"""
 
 
 def output_samples(zone):
@@ -482,6 +513,7 @@ def output_samples(zone):
     # Match the runtime records above exactly, but require unmodified file contents.
     python_file = 'def login(user: str, password: str) -> bool:\n    return bool(user)\npassword = "fict-1"\n'
     text_file = 'export API_TOKEN=fict-1\n# email=demo@example.invalid\n'
+    git_stamp = datetime(2026, 7, 15, 8, tzinfo=timezone.utc)
     # The temporary project is deleted by the Mac after the probe.
     yield ('set -e\nprintf %s ' + shlex.quote(data) + ' > cvm-raw.json\n'
            'printf %s ' + shlex.quote(python_file) + ' > a.py\n'
@@ -489,11 +521,15 @@ def output_samples(zone):
            'printf %s ' + shlex.quote(before) + ' > cvm-before.js\n'
            'printf %s ' + shlex.quote(after) + ' > cvm-after.js\n'
            'printf %s ' + shlex.quote(code) + ' > cvm-source.js\ncat cvm-source.js\n'
-           'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt'), 0, code + shown, ''
+           'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt\n' + history_fixture(git_stamp)), 0, code + shown, ''
     yield 'cat cvm-source.js cvm-raw.txt', 0, code + log, ''
     yield 'cat cvm-raw.txt; pwd', 0, log + '[project]\n', ''
     yield ('echo "== a"; cat a.py; echo ---; cat b.txt; cat cvm-raw.json cvm-raw.txt; echo done', 0,
            '== a\n' + python_file + '---\n' + text_file + data + log + 'done\n', '')
+    numbered = ''.join(f'{i:6}\t{line}' for contents in (python_file, text_file)
+                       for i, line in enumerate(contents.splitlines(keepends=True), 1))
+    yield ("""cat a.py; printf '%s\\n' 'password = "fict-1"'; for f in a.py b.txt; do nl -ba "$f"; done""", 0,
+           python_file + 'password = "[redacted]"\n' + numbered, '')
     yield 'diff cvm-before.js cvm-after.js', 1, '1c1\n< ' + before + '---\n> ' + after, ''
     yield ('LC_ALL=C /bin/cat "$MAC_PROJECT_DIR/cvm-missing.txt" 2>&1', 1,
            'cat: [project]/cvm-missing.txt: No such file or directory\n', '')
@@ -507,8 +543,12 @@ def output_samples(zone):
                         + epoch + " +0800' git var GIT_AUTHOR_IDENT")
         expected += '[name] <[email]> ' + epoch + stamp.astimezone(ZoneInfo(zone)).strftime(' %z\n')
     yield ' && '.join(commands), 0, expected, ''
-    # Replay a deterministic header in a mixed shell script. Never inspect
-    # a user's history or create a commit during a health check.
+    # Use the actual Git formatter with an environment script and a directory
+    # guard. The token-like subject must survive byte-for-byte.
+    yield ("cd cvm-history || exit 8; . ./genv.sh; test -d .git || exit 8; "
+           "git log -1 --format='%an%x09%s%x09%ai' >&2; exit 17", 17, '',
+           '[name]\tBuild token=fict-1\t' + git_stamp.astimezone(ZoneInfo(zone)).strftime('%Y-%m-%d %H:%M:%S %z\n'))
+    # Replay other deterministic headers without reading the user's history.
     header = 'commit abcdef123\nAuthor: Sample <test@example.invalid>\nDate:   ' + epoch + ' +0800\n\n'
     converted = header.replace('Sample <test@example.invalid>', '[name] <[email]>').replace(
         '+0800', stamp.astimezone(ZoneInfo(zone)).strftime('%z'))

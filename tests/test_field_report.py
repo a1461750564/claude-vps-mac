@@ -171,9 +171,29 @@ class FieldReport(unittest.TestCase):
                 self.check(sample, shown)
 
 
-def generated():
+    def test_random_credential_families(self):
+        for seed in (782026, 20260150):
+            sample = list(generated(seed, alternate=True))
+            self.assertEqual(len(sample), 60)
+            raw = '\n'.join(row for row, _ in sample)
+            shown = output('python3 rnd.py; exit 3', raw, 1, []).decode()
+            self.assertNotRegex(shown, r'fict_(?:pw|tok|sess)')
+            for _, keep in sample:
+                for part in keep:
+                    self.assertIn(part, shown)
+            self.check(raw, shown)
+
+
+def generated(seed=782026, alternate=False):
     """Preserve the field run's order of random draws, including optional nested records."""
-    rng = random.Random(782026)
+    rng = random.Random(seed)
+    variants = {
+        'pw': 'adminPass root_pwd smtp_password RABBITMQ_DEFAULT_PASS SPRING_DATASOURCE_PASSWORD oldPassword',
+        'tok': 'authToken jwt signing_secret webhookSecret apikey bot_token private_token',
+        'user': 'operator login account userName db_user owner', 'host': 'hostname server node machine',
+        'cnpw': '支付密码 数据库密码 原密码 确认密码 管理员口令',
+        'cntok': '接口密钥 授权码 刷新令牌 签名密钥', 'cnuser': '操作员 登录名 真实姓名 账户名 负责人',
+    } if alternate else {}
 
     def sensitive():
         n = rng.randint(100, 999)
@@ -182,10 +202,10 @@ def generated():
         eq = rng.choice(['=', ': ', ' = '])
 
         def pair(names, value):
-            return rng.choice(names.split()) + eq + quote + value + quote
+            return rng.choice(variants.get(kind, names).split()) + eq + quote + value + quote
 
         def zh(names, value, separators='：:='):
-            return rng.choice(names.split()) + rng.choice(separators) + value
+            return rng.choice(variants.get(kind, names).split()) + rng.choice(separators) + value
 
         return {
             'pw': lambda: pair('password passwd db_password PASSWORD userPassword', f'fict_pw#{n}'),
