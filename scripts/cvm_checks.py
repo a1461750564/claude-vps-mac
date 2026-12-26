@@ -365,6 +365,37 @@ def check_result_hook(env, run_hook):
     check(replaced(dict(response, stderr='[redacted]')), 'VPS 临时授权脱敏自检失败。')
 
 
+def runtime_samples():
+    """Literal wire examples. No installed language runtimes or external data needed."""
+    # Construct the fake bearer value at runtime so it cannot be confused with
+    # a checked-in credential. These fixtures never query a real service.
+    synthetic = 'ghp_' + 'FAKEfake' * 4 + '1234'
+    return (
+        ('user=demo_user logged in token=fake_token email=demo@example.invalid ip=203.0.113.77',
+         'user=[redacted] logged in token=[redacted] email=[email] ip=[ip]'),
+        ("{\n  email: 'demo@example.invalid',\n  token: 'fake_token',\n  order: { id: 'ORD-1', amount: 199.5 }\n}",
+         "{\n  email: '[email]',\n  token: '[redacted]',\n  order: { id: 'ORD-1', amount: 199.5 }\n}"),
+        ("{'email': 'demo@example.invalid',\n 'token': 'fake_token'}",
+         "{'email': '[email]',\n 'token': '[redacted]'}"),
+        ('DB_PASSWORD=fake_password\ndb:\n  password: fake_password\n  port: 5432',
+         'DB_PASSWORD=[redacted]\ndb:\n  password: [redacted]\n  port: 5432'),
+        ('\x1b[32mOK\x1b[0m email=demo@example.invalid ip=203.0.113.77',
+         '\x1b[32mOK\x1b[0m email=[email] ip=[ip]'),
+        ('open "/Users/demo_user/Projects/demo/x.json" failed', 'open "~/Projects/demo/x.json" failed'),
+        ('["demo@example.invalid","203.0.113.77",5]', '["[email]","[ip]",5]'),
+        (r'{"raw":"{\"token\":\"fake_token\",\"paid\":true}"}',
+         r'{"raw":"{\"token\":\"[redacted]\",\"paid\":true}"}'),
+        ('addr=2001:db8::77 up', 'addr=[ip] up'),
+        ('location=FictionValley stage=4', 'location=[location] stage=4'),
+        ('token=fake_token request={"order":17}', 'token=[redacted] request={"order":17}'),
+        ('key ' + synthetic + ' used', 'key [redacted] used'),
+        ('added left-pad@1.3.0', 'added left-pad@1.3.0'),
+        ('RuntimeError: sync failed token=fake_token order_id=ORD-1 amount=199.50 retry=3',
+         'RuntimeError: sync failed token=[redacted] order_id=ORD-1 amount=199.50 retry=3'),
+        ('user: created successfully', 'user: created successfully'),
+    )
+
+
 def output_samples(zone):
     """Synthetic values only. Compare mac-run streams without any result hook."""
     mixed = ('start\nresponse: {"ip":"203.0.113.7","city":"Sample","timezone":"Test/Zone",'
@@ -405,6 +436,11 @@ def output_samples(zone):
     safe = prefixed.replace('fake', '[redacted]') + safe_headers + warning.replace(socket, '[ssh-path]')
     safe += safe_messages + safe_row + '\n'.join(
         (masked, safe_fields, safe_logs))
+    # Exercise all additional records on both streams and both exit codes in
+    # the same two requests as before.
+    cases = runtime_samples()
+    raw += '\n' + '\n'.join(before for before, _ in cases)
+    safe += '\n' + '\n'.join(after for _, after in cases)
     emit = 'printf %s ' + shlex.quote(raw)
     for status in (0, 17):
         cmd = ('{ ' + emit + " | sed -n '1,$p'; }\n" + emit + ' >&2\nexit ' + str(status))
@@ -412,11 +448,18 @@ def output_samples(zone):
     code = 'const data = {"access_token":"literal"};\n'
     log = 'worker {"password":"synthetic","order":17}\n'
     shown = 'worker {"password":"[redacted]","order":17}\n'
+    data = '{"email":"demo@example.invalid","token":"fake_token","order":17}\n'
+    before, after = 'const token = "literal";\n', 'const token = "example";\n'
     # The temporary project is deleted by the Mac after the probe.
-    yield ('set -e\nprintf %s ' + shlex.quote(code) + ' > cvm-source.js\ncat cvm-source.js\n'
+    yield ('set -e\nprintf %s ' + shlex.quote(data) + ' > cvm-raw.json\n'
+           'printf %s ' + shlex.quote(before) + ' > cvm-before.js\n'
+           'printf %s ' + shlex.quote(after) + ' > cvm-after.js\n'
+           'printf %s ' + shlex.quote(code) + ' > cvm-source.js\ncat cvm-source.js\n'
            'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt'), 0, code + shown, ''
     yield 'cat cvm-source.js cvm-raw.txt', 0, code + log, ''
     yield 'cat cvm-raw.txt; pwd', 0, log + '[project]\n', ''
+    yield 'cat cvm-raw.json cvm-raw.txt; echo done', 0, data + log + 'done\n', ''
+    yield 'diff cvm-before.js cvm-after.js', 1, '1c1\n< ' + before + '---\n> ' + after, ''
     yield ('LC_ALL=C /bin/cat "$MAC_PROJECT_DIR/cvm-missing.txt" 2>&1', 1,
            'cat: [project]/cvm-missing.txt: No such file or directory\n', '')
     yield 'command -v cvm-probe-tool', 0, '[tools]/cvm-probe-tool\n', ''
@@ -434,23 +477,33 @@ def output_samples(zone):
     header = 'commit abcdef123\nAuthor: Sample <test@example.invalid>\nDate:   ' + epoch + ' +0800\n\n'
     converted = header.replace('Sample <test@example.invalid>', '[name] <[email]>').replace(
         '+0800', stamp.astimezone(ZoneInfo(zone)).strftime('%z'))
-    yield ('git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2',
-           0, 'history\n' + converted, converted)
+
+    def graph(text):
+        return '* ' + text.rstrip('\n').replace('\n', '\n  ') + '\n\n'
+
+    yield ('git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2\n'
+           'git() { printf %s ' + shlex.quote(graph(header)) + '; }\ngit log --graph -1',
+           0, 'history\n' + converted + graph(converted), converted)
 
 
 def check_mac_output(env, zone):
     for index, (cmd, status, stdout, stderr) in enumerate(output_samples(zone), 1):
-        result = subprocess.run([RUN, cmd], env=env, stdin=subprocess.DEVNULL,
-                                capture_output=True, text=True, timeout=25)
+        try:
+            result = subprocess.run([RUN, cmd], env=env, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=25)
+        except subprocess.TimeoutExpired:
+            raise ValueError(f'Mac 回传样例 {index} 超时。') from None
         for name, actual, expected in [('退出码', result.returncode, status),
-                                       ('stdout', result.stdout, stdout), ('stderr', result.stderr, stderr)]:
+                                       ('stdout', result.stdout, stdout.encode()), ('stderr', result.stderr, stderr.encode())]:
             check(actual == expected, f'Mac 回传样例 {index} 的{name}不符合预期，请核对两端版本和输出脱敏。')
 
 
 def check_live_output(env):
     """Wait for the output before allowing the test shell to exit."""
-    expected = b'build [queued\nerror: Unexpected token {\nREADY\n'
-    command = 'printf %s ' + shlex.quote(expected.decode()) + '; read -r -t 20 line && test "$line" = release'
+    prefix = 'build [queued\nerror: Unexpected token {\n'
+    raw = prefix + '{"token":"fake","amount":\n{"token":"fake","amount":10}\nREADY\n'
+    expected = (prefix + '[redacted: incomplete output]\n{"token":"[redacted]","amount":10}\nREADY\n').encode()
+    command = 'printf %s ' + shlex.quote(raw) + '; read -r -t 20 line && test "$line" = release'
     with subprocess.Popen([RUN, command], env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
         try:
@@ -463,9 +516,12 @@ def check_live_output(env):
                     chunk = os.read(job.stdout.fileno(), 4096)
                     check(chunk, 'Mac 持续输出提前结束。')
                     received.extend(chunk)
+                    check(expected.startswith(received), 'Mac 持续输出内容不符。')
             check(received == expected and job.poll() is None, 'Mac 持续输出内容不符或命令提前退出。')
             rest, err = job.communicate(b'release\n', timeout=6)
             check(job.returncode == 0 and not rest and not err, 'Mac 持续输出结束时有异常。')
+        except subprocess.TimeoutExpired:
+            raise ValueError('Mac 持续输出结束超时。') from None
         finally:
             if job.poll() is None:
                 job.kill()

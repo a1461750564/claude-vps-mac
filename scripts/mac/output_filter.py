@@ -4,6 +4,7 @@ The project and the remote command cannot supply the policy module.
 import os
 import re
 import time
+from functools import lru_cache
 
 HEREDOC = r'''(?<!<)<<(?!<)(-?)\s*(["']?)([A-Za-z_][A-Za-z0-9_]*)\2'''
 QUOTED_OR_ESCAPED = r'''\\.|'[^']*'|"(?:[^"\\]|\\.)*"'''
@@ -175,6 +176,8 @@ def producer(args, *, nested=False):
             operands = [a for a in args if not a.startswith('-') and a not in ('<', '>')]
             if operands and (name not in ('sed', 'awk', 'jq') or len(operands) >= 2):
                 return 'raw'
+    if name == 'diff' and '-' not in args and len([a for a in args if not a.startswith('-')]) >= 2:
+        return 'raw'
     if name == 'git':
         i = 0
         while i < len(args) and args[i].startswith('-'):
@@ -184,6 +187,10 @@ def producer(args, *, nested=False):
         sub, args = args[i], args[i + 1:]
         if sub == 'init' and args in (['-q'], ['--quiet']):
             return None
+        if sub == 'format-patch' and '--stdout' in args:
+            return 'file-metadata'
+        if sub == 'cat-file' and ('-p' in args or 'commit' in args or 'tag' in args):
+            return 'raw' if any(':' in arg for arg in args) else 'file-metadata'
         if sub in ('diff', 'grep', 'cat-file', 'diff-tree', 'diff-files', 'diff-index'):
             return 'raw'
         if sub == 'show':
@@ -204,6 +211,8 @@ def producer(args, *, nested=False):
             # A custom format can place a name anywhere in the record.
             if any(re.search(r'%[acg][nN]', arg) for arg in args if arg.startswith(('--format=', '--pretty='))):
                 return 'named-patch' if sub == 'show' else 'named-history'
+            if '--graph' in args and not any('%' in arg for arg in args):
+                return 'file-metadata'  # Preserve lane markers and the indented message.
             return 'patch' if sub == 'show' else 'history'
         if sub == 'config':
             if any(arg.lower() in ('user.name', 'author.name', 'committer.name') for arg in args):
@@ -432,6 +441,9 @@ def output_kind(command, *, nested=False):
         if '<<' in args and os.path.basename(args[0]) not in ('cat', 'python', 'python3', 'node', 'ruby', 'perl'):
             return 'trace'
         kind = producer(args, nested=nested)
+        if kind == 'message' and args[0] == 'echo' and re.fullmatch(
+                r'[A-Za-z ]{1,48}', ' '.join(args[1:])):
+            kind = 'label'
         if kind == 'listing':
             listing = True
             kind = 'paths'
@@ -452,10 +464,16 @@ def output_kind(command, *, nested=False):
             return 'trace'
         if kind:
             kinds.add(kind)
+    if 'label' in kinds:
+        kinds.discard('label')
+        if 'raw' not in kinds:
+            kinds.add('message')
+        elif kinds <= {'paths', 'raw', 'file-metadata'}:
+            return 'file-metadata'
     # A file viewer mixed only with metadata still returns file bytes. Never
     # promote arbitrary log producers to readers just because a reader follows.
     if not compound and 'raw' in kinds and kinds != {'raw'} and kinds <= {
-            'raw', 'paths', 'history', 'show', 'patch'}:
+            'raw', 'paths', 'history', 'show', 'patch', 'file-metadata'}:
         return 'file-metadata'
     if 'message' in kinds:
         if kinds == {'message'}:
@@ -620,6 +638,8 @@ def address(value):
     return value if parsed.is_loopback or parsed.is_unspecified else '[ip]'
 
 
+# Cache bounded, repeated field names only. No log records or field values.
+@lru_cache(maxsize=256)
 def field_mask(name, network):
     key = re.sub(r'([a-z])([A-Z])', r'\1_\2', name).lower().replace('-', '_')
     if re.search(r'(?:^|_)(?:token|api_?key|password|passwd|secret|private_?key|access_?key|'
@@ -629,7 +649,7 @@ def field_mask(name, network):
                'remote_ip', 'x_forwarded_for', 'x_real_ip'):
         return '[ip]'
     if key in ('mac', 'mac_address', 'hostname', 'host_name', 'computername', 'computer_name',
-               'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'username', 'user_name',
+               'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'uid', 'gid', 'username', 'user_name',
                'realname', 'real_name', 'timezone', 'time_zone', 'apple_locale', 'apple_languages',
                'tz', 'lang', 'language', 'lc_all', 'lc_time', 'lc_messages', 'logname',
                'applelocale', 'applelanguages', 'locale', 'email'):
@@ -639,8 +659,8 @@ def field_mask(name, network):
     if key in ('user', 'host'):
         # Preserve nested business objects and visit their fields separately.
         return 'identity'
-    if network and key in ('city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location',
-                           'latitude', 'longitude', 'lat', 'lon', 'postal', 'zip', 'isp', 'org', 'asn'):
+    if key in ('lat', 'lon', 'latitude', 'longitude') or network and key in (
+            'city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location', 'postal', 'zip', 'isp', 'org', 'asn'):
         return '[location]'
     if key in ('origin', 'query', 'address', 'cwd', 'home', 'pwd', 'tmpdir', 'path', 'url'):
         return key
@@ -654,30 +674,63 @@ def masked_string(key, value, environ):
     return address(value) if key in ('origin', 'query', 'address') else display_text(value, environ, 'paths')
 
 
-def structured(text, environ, decoder):
-    """Patch only value spans in a validated JSON record, including duplicate keys."""
+def scalar(value, environ, decoder, depth):
+    """A literal in an array or a nested, JSON-encoded log value."""
+    if not any(c in value for c in ('@', '.', ':', '_', '{', '[', 'AKIA', 'ASIA')):
+        return value
+    if depth < 3 and value.lstrip().startswith(('{', '[')):
+        try:
+            decoder.decode(value)
+        except (ValueError, RecursionError):
+            pass
+        else:
+            return structured(value, environ, decoder, depth + 1)
+    spans = []
+    atoms(value, spans)
+    return replace_spans(value, spans) if spans else value
+
+
+def structured(text, environ, decoder, depth=0):
+    """Patch only value spans in validated JSON, including duplicate keys."""
     import json
     fields = re.compile(r'("(?:[^"\\]|\\.)*")([ \t\r\n]*:[ \t\r\n]*)?')
-    network = network_record(text)
-    pieces, start = [], 0
+    network = bool(network_record(text))
+    changes = []
+    covered = 0
     for match in fields.finditer(text):
-        if match[2] is None or match.start() < start:
+        if match.start() < covered:
             continue
-        raw_key = match[1]
-        name = json.loads(raw_key) if '\\' in raw_key else raw_key[1:-1]
-        shown = field_mask(name, network)
-        if not shown:
-            continue
-        value, end = decoder.raw_decode(text, match.end())
-        if not shown.startswith('['):
-            if not isinstance(value, str):
+        if match[2] is None:
+            # String array entries have no field name. An opaque code/example
+            # string, in contrast, is consumed along with its key below.
+            start, end = match.span(1)
+            value = json.loads(match[1]) if '\\' in match[1] else match[1][1:-1]
+            shown = scalar(value, environ, decoder, depth)
+        else:
+            name = json.loads(match[1]) if '\\' in match[1] else match[1][1:-1]
+            rule = field_mask(name, network)
+            start = match.end()
+            if not rule:
+                if text[start] == '"' and name.lower() in ('code', 'example', 'source', 'sample'):
+                    covered = decoder.raw_decode(text, start)[1]
                 continue
-            shown = masked_string(shown, value, environ)
-            if shown == value:
+            value, end = decoder.raw_decode(text, start)
+            if rule.startswith('['):
+                if value is None and name.lower() == 'token':
+                    continue
+                shown = rule
+            elif isinstance(value, str):
+                covered = end
+                if rule != 'message' or not value.lstrip().startswith(('[', '{')):
+                    shown = masked_string(rule, value, environ)
+                else:
+                    shown = scalar(value, environ, decoder, depth)
+            else:
                 continue
-        pieces.extend((text[start:match.end()], json.dumps(shown)))
-        start = end
-    return ''.join(pieces) + text[start:] if pieces else text
+        if shown != value:
+            changes.append((start, end, json.dumps(shown, ensure_ascii=any(0xD800 <= ord(c) <= 0xDFFF for c in shown))))
+            covered = end
+    return replace_spans(text, changes) if changes else text
 
 
 def network_record(text):
@@ -697,7 +750,7 @@ def python_record(text, environ):
         root = compile(text, '<record>', 'eval', ast.PyCF_ONLY_AST, dont_inherit=True).body
     except (ValueError, SyntaxError, RecursionError):
         return None
-    network = network_record(text)
+    network = bool(network_record(text))
     changes = []
     pending = [root]
     while pending:
@@ -735,13 +788,9 @@ def python_record(text, environ):
 
 OFFSET = r'[+-]\d\d:?\d\d'
 ZONE_NAME = r'[A-Za-z_]+(?:/[\w+-]+)+'
-DIAGNOSTIC = re.compile(r'(?im)^[ \t]*(?:File "|at |(?:[\w.]*error|warning|fatal|traceback|exception|caused by|npm (?:err!|error|warn))\b|'
-                        r'(?:file:///|/Users/|/Volumes/|/(?:private/)?var/folders/).+:\d+)')
 NON_CODE = r'(?!(?:return|yield|throw|export|import|raise|assert|await|const|let|var|print|local|declare|set|echo|printf)\b)'
-LOG_PREFIX = NON_CODE + r'[\w\[][\w .:+@/,\[\]\t-]{0,190}[ \t]'
 SECRET_LABEL = (r'(?i)((?<![\w.-])(?:[\w.-]+[_.-])?(?:authorization|set-cookie|cookie|token|api[_-]?key|password|'
                 r'passwd|secret|private[_-]?key|access[_-]?key)\s*[:=][ \t]*)')
-INLINE_SECRET = SECRET_LABEL + r'[^\r\n]+'
 URL_CREDENTIAL = r'(?i)(\b[a-z][a-z0-9+.-]{1,20}://)[^/?#\s]+@'
 
 
@@ -777,7 +826,7 @@ RECORD = re.compile(
 
 def runtime_records(text, environ, kind):
     """Match data at line starts or after log labels, never scan for arbitrary embedded braces."""
-    if '{' not in text or ':' not in text:
+    if ('{' not in text or ':' not in text) and ('[' not in text or '"' not in text):
         return None
 
     def gap(s):
@@ -808,16 +857,13 @@ def runtime_records(text, environ, kind):
                 continue
             value = structured(text[pos:end], environ, decoder)
         prefix = text[match.start():pos]
-        prefix = mask_timestamp(prefix)
-        if ':' in prefix:
-            # A credential header takes precedence over a JSON-looking value.
-            secret = re.search(SECRET_LABEL, prefix)
-            if secret:
-                if secret.end() == len(prefix):
-                    value = '[redacted]'
-                else:
-                    prefix = prefix[:secret.end()] + '[redacted] '
-        pieces.extend((gap(text[start:match.start()]), mask_addresses(prefix), value))
+        # A header can have an object as its value. Otherwise all fields
+        # before and after the object must pass through the same scanner.
+        if prefix and re.search(SECRET_LABEL + r'$', prefix):
+            value = '[redacted]'
+        if any(mark in prefix for mark in ('=', ':', '@', '/', '：', '.', '+', '-', '_')):
+            prefix = gap(prefix)
+        pieces.extend((gap(text[start:match.start()]), prefix, value))
         start = end
     return ''.join(pieces) + gap(text[start:]) if pieces else None
 
@@ -830,12 +876,8 @@ def has_address(text):
     return text.count('.') >= 3 or '::' in text or text.count(':') >= 7
 
 
-def mask_addresses(text):
-    if not has_address(text):
-        return text
-    return re.sub(r'(?i)(?<!version )(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\w)|'
-                  r'(?<![\w:])(?:[0-9a-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:%\w+)?(?![\w:])',
-                  lambda m: address(m[0]), text)
+ADDRESS = (r'(?i)(?<!version )(?<!version=)(?<!version: )(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\w)|'
+           r'(?<![\w:])(?:[0-9a-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:%\w+)?(?![\w:])')
 
 
 def path_filter(environ, *, urls=False):
@@ -855,171 +897,228 @@ def path_filter(environ, *, urls=False):
     local = re.compile(boundary + r'(?:/(?:Users|home)/[^/\s:\'"]+|/Volumes/[^/:\r\n\'"]+|'
                        r'/(?:private/)?var/folders/[^/\s]+/[^/\s:]+)')
 
-    def replace(line):
-        line = root.sub('[project]', line)
-        return local.sub(lambda m: '~' if m[0].startswith(('/Users/', '/home/')) else '[local]', line)
+    def replace(line, spans=None):
+        if spans is None:
+            line = root.sub('[project]', line)
+            return local.sub(lambda m: '~' if m[0].startswith(('/Users/', '/home/')) else '[local]', line)
+        if environ.get('TOOLS_DIR'):
+            for m in re.finditer(re.escape(environ['TOOLS_DIR']) + r'(?=/|$)', line):
+                spans.append((*m.span(), '[tools]'))
+        if '/tools' in line:
+            for m in re.finditer(r'/Users/[^/\r\n]+/\.local/state/claude-mac/projects/v2-[0-9a-f]{64}/tools(?=[/:\s]|$)', line):
+                spans.append((*m.span(), '[tools]'))
+        for m in root.finditer(line):
+            spans.append((*m.span(), '[project]'))
+        for m in local.finditer(line):
+            spans.append((*m.span(), '~' if m[0].startswith(('/Users/', '/home/')) else '[local]'))
 
     return replace
 
 
-def prose(line, paths):
-    """Plain runtime messages only. Leave expressions, patches and source literals alone."""
-    path = '/Users/' in line or '/home/' in line or '/private/var/folders/' in line
-    if not path and '@' not in line and not has_address(line):
-        return line
-    if line.startswith(('/Users/', '/home/', '/private/var/folders/')):
-        line = paths(line)
-        path = False
-    if line.startswith(('+', '-', '#', '//')) or any(c in line for c in '''"'{}<>''') or re.search(r'\w\(', line):
-        return line
-    if '=' in line and not re.match(r'(?i)(?:npm (?:err!|error|warn)|error|warning|fatal)\b', line):
-        return line
-    if '=' in line or ':' in line:
-        line = re.sub(INLINE_SECRET, r'\1[redacted]', line)
-    if path:
-        line = paths(line)
-    if '@' in line and '://' in line:
-        line = re.sub(URL_CREDENTIAL, r'\1[redacted]@', line)
+# Patterns are gated by literal hints. Offsets always refer to the unmodified
+# line. This lets independent detectors find fields after arbitrary prose.
+COLOR = re.compile(r'\x1b\[[0-9;:]{0,64}m')
+LOCAL_IP = (r'(?<![\w.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|'
+            r'100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\w.])')
+MAIL = (r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]{1,128}@'
+        r'(?:[\w-]{1,63}\.){1,12}[a-zA-Z]{2,63}\b')
+TYPED = (r'(?<!\w)(?:gh[pousr]_[A-Za-z0-9]{30,255}|github_pat_[A-Za-z0-9_]{40,255}|'
+         r'(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]{5,2048}\.[\w-]{3,4096}\.[\w-]{3,1024})(?!\w)')
+MAC = r'(?i)(?<![\w:])(?:[0-9a-f]{2}:){5}[0-9a-f]{2}(?![\w:])'
+KEY_BLOCK = r'-----{} (?:[A-Z0-9]+ )*PRIVATE KEY-----'
+KEY = (r"""(?i)(?<![\w.-])(?P<flag>--)?(?P<quote>["']?)"""
+       r'(?P<key>ip address|api key|time zone|user name|host name|serial number(?: \(system\))?|'
+       r'密码|令牌|位置|纬度|经度|[a-z_][\w.-]{0,80})(?P=quote)'
+       r'[ \t]*(?:(?:[=：]|:(?![:/]))[ \t]*|(?(flag)(?=\S)|(?!)))')
+VALUE = r'''"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|([^\s,;'"&<>{}\[\]]+)'''
+KEY_NAMES = {'密码': 'password', '令牌': 'token', '位置': 'location', '纬度': 'lat', '经度': 'lon',
+             'serial number (system)': 'serial_number'}
+DATE = (r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
+        r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
+
+
+def replace_spans(line, spans, colors=()):
+    """Keep the widest match at a shared start. Carry SGR sequences across replacements."""
+    if len(spans) == 1 and not colors:
+        left, right, shown = spans[0]
+        return line[:left] + shown + line[right:]
+    parts, start = [], 0
+    markers = iter(colors)
+    marker = next(markers, None)
+
+    def emit(end, value=None):
+        nonlocal marker, start
+        if value is not None:
+            parts.append(value)
+        while marker and marker[0] < end:
+            if value is None:
+                parts.append(line[start:marker[0]])
+            parts.append(marker[1])
+            start = marker[0]
+            marker = next(markers, None)
+        if value is None:
+            parts.append(line[start:end])
+        start = end
+
+    for left, right, shown in sorted(spans, key=lambda item: (item[0], -item[1])):
+        if right <= start:
+            continue
+        if left >= start:
+            emit(left)
+            while marker and marker[0] == left:
+                parts.append(marker[1])
+                marker = next(markers, None)
+        emit(right, shown)
+    emit(len(line) + 1)
+    return ''.join(parts)
+
+
+def atoms(line, spans, *, local=False):
+    """Recognizers for values that do not require a field name."""
     if '@' in line:
-        line = re.sub(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+\w', '[email]', line)
-    return mask_addresses(line)
+        credentials = set()
+        if '://' in line:
+            for m in re.finditer(URL_CREDENTIAL, line):
+                credentials.add(m.end() - 1)
+                spans.append((m.end(1), m.end() - 1, '[redacted]'))
+        for m in re.finditer(MAIL, line):
+            if not credentials or line.index('@', m.start(), m.end()) not in credentials:
+                spans.append((*m.span(), '[email]'))
+    if any(tag in line for tag in ('ghp_', 'gho_', 'ghu_', 'ghs_', 'ghr_', 'github_pat_', 'AKIA', 'ASIA', 'eyJ')):
+        for m in re.finditer(TYPED, line):
+            spans.append((*m.span(), '[redacted]'))
+    if line.count(':') >= 5:
+        for m in re.finditer(MAC, line):
+            spans.append((*m.span(), '[redacted]'))
+    if has_address(line):
+        for m in re.finditer(ADDRESS, line):
+            if local and re.fullmatch(LOCAL_IP, m[0]):
+                spans.append((*m.span(), '[local-ip]'))
+            elif address(m[0]) != m[0]:
+                spans.append((*m.span(), '[ip]'))
 
 
-def log_filter(environ, text):
-    """Recognize runtime records before attempting plain message redaction."""
-    # Match an entire sequence of log fields. A line with syntax such as a
-    # call, a declaration, a diff marker or a partial quotation stays intact.
-    label = re.compile(r'(?i)^(?:\[[\w .:+-]{1,72}\][ \t]*)?(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?')
-    header = re.compile(r'(?i)(?<!\S)(?:[<>] )?(?:authorization|proxy-authorization|set-cookie|cookie):[ \t]*(?=\S)')
-    field_start = re.compile(r'(?i)(?<!\S)[a-z_][\w.-]{0,63}(?:[=：]|:(?![:/]))')
-    pair = re.compile(r'''(?i)(ip address|time zone|user name|host name|[a-z_][\w.-]{0,63})[ \t]*(?:[=：]|:(?!:))[ \t]*'''
-                      r'''("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^ \t,;'"(){}\[\]]+)(?:[,;][ \t]*|[ \t]+|$)''')
-    next_field = re.compile(r'[,;][ \t]*|[ \t](?=[\w.-]{1,64}[ \t]*[=:：])')
-    date = re.compile(r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
-                      r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
+def field_spans(line, spans):
+    network = re.search(r'(?i)\b(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip|lat|lon|latitude|longitude|纬度|经度)'
+                        r'[ \t]*[:=：]', line)
+    value = re.compile(VALUE)
+    for match in re.finditer(KEY, line):
+        key = match['key']
+        key = KEY_NAMES.get(key.lower(), key.replace(' ', '_'))
+        name = key.lower().replace('-', '_')
+        start = match.end()
+        if name == 'groups' and 'gid=' in line:
+            groups = re.compile(r'\d+\([^)\n]+\)(?:,\d+\([^)\n]+\))*').match(line, start)
+            if groups:
+                spans.append((*groups.span(), '[redacted]'))
+            continue
+        # Standalone log fields name a device location. A business JSON
+        # "location" stays literal until its record supplies network context.
+        shown = field_mask(key, bool(network) or name == 'location')
+        if not shown or shown in ('origin', 'query', 'address', 'path', 'url', 'tmpdir', 'home', 'pwd', 'cwd', 'message'):
+            continue
+        if '://' in line and '@' in line and re.search(r'://[^/?#\s]*$', line[max(0, start - 512):start]):
+            continue
+        if name == 'location' and line.startswith(('https://', 'http://', '/'), start):
+            continue  # HTTP Location header. Its URL is scanned independently.
+        if name in ('authorization', 'proxy_authorization', 'cookie', 'set_cookie'):
+            # Cookie attributes and authentication schemes may themselves
+            # contain spaces and assignments. Preserve a quoted header's suffix.
+            before = line[match.start() - 1:match.start()]
+            end = line.find(before, start) if before in ('"', "'") else -1
+            if start < len(line):
+                spans.append((start, end if end >= 0 else len(line.rstrip()), '[redacted]'))
+            continue
+        item = value.match(line, start)
+        if not item:
+            continue
+        left, right = item.span(item.lastindex)
+        raw = line[left:right]
+        if item.lastindex == 3:
+            if raw in ('null', 'None') and name in ('token', 'user', 'host'):
+                continue
+            if shown == 'identity' and (raw in ('ok', 'OK') or line.startswith('created successfully', left)):
+                continue
+            if shown == '[location]' and name in ('city', 'country', 'region', 'location', 'org', 'isp'):
+                end = re.compile(r'[,;]|[ \t]+(?=[\w.-]{1,64}[ \t]*[=:：])').search(line, right)
+                right = end.start() if end else len(line)
+            if raw.endswith(')') and '(' not in raw:
+                right -= 1
+        spans.append((left, right, '[redacted]' if shown == 'identity' else shown))
+
+
+def source_line(line):
+    # File-only output bypasses this scanner. In a diagnostic stream, protect
+    # recognizable declarations, traceback source, comments and diff content.
+    text = line.lstrip()
+    if not re.match(NON_CODE, text) or text.startswith(('#', '//')):
+        return True
+    if text.startswith(('+', '-')) and not text.startswith(('- ', '--')) and not re.match(OFFSET, text):
+        return True
+    if text.startswith(('< ', '> ')) and not re.match(r'(?i)[<>] (?:\w[\w-]*:|(?:GET|POST|PUT|PATCH|DELETE) )', text):
+        return True
+    if re.match(r'^(?:Author|Commit|Tagger): .* <[^>]+>$', text):
+        return True
+    if re.fullmatch(r"""(?:\w+[ \t]+=[ \t]*(?:["'{\[].*|\w+)|[a-z_]\w*=["'].*["']|(?:EXAMPLE|SAMPLE)_\w+=\S+)""", text):
+        return True
+    if line.startswith('    ') and re.fullmatch(r'[a-z_]\w*=[\w.]+', text):
+        return True
+    return text.startswith("{'") and not text.endswith(',')
+
+
+def log_filter(environ, text, kind, *, version=False):
     paths = None
 
-    def redact_paths(line):
+    def clean(original):
         nonlocal paths
-        if paths is None:
-            paths = path_filter(environ, urls='file://' in text)
-        return paths(line)
-
-    def clean(line):
-        if not line:
-            return line
-        pos = label.match(line).end()
-        value = line[pos:]
-        row = re.match(LIST_ROW, value)
-        if row:
-            if '/' in value:
-                return line[:pos] + display_text(value, environ, 'paths')
-            return line[:pos] + row[1] + '[owner]' + row[2] + '[group]' + value[row.end():]
-        if line[0].isspace() and ':' in line:
-            body = line.lstrip()
-            if body and header.search(body):
-                return line[:len(line)-len(body)] + clean(body)
-        if (line[0].isspace() or line.startswith(('#', '//'))
-                or line.startswith(('+', '-')) and not re.match(OFFSET, line)):
-            return line
-        if not any(ch in value for ch in '"\'{}()') and re.match(NON_CODE, value):
-            if '?' in value:
-                value = re.sub(r'(?i)([?&](?:token|access_token|api[_-]?key|signature|password)=)[^&\s#]+',
-                               r'\1[redacted]', value)
-            if 'token' in value.lower():
-                value = re.sub(r'(?i)(\b(?:access_)?token[ \t]+)(?=[\w.-]*[_\d.-])[\w.-]{5,}', r'\1[redacted]', value)
-            line = line[:pos] + value
-        if ('+' in value or '-' in value) and re.search(OFFSET + r'\b', value) and not any(
-                c in value for c in '''"'{};()''') and ('=' not in value or 'zone ' in value.lower()):
-            value = mask_timestamp(value)
-            line = line[:pos] + value
-        if not any(c in value for c in ':=@/：') and (
-                value.count('.') < 3 or not re.search(r'\d\.\d{1,3}\.\d{1,3}\.\d', value)):
-            return line
-        if ':' in value:
-            stamp = date.match(value)
-            if stamp:
-                return line[:pos] + stamp[1] + '[timezone]' + stamp[3]
-        if '@' in value and re.fullmatch(r'[\w.+-]+@[\w.-]+\w', value):
-            return line[:pos] + '[email]'
-        if value and value[0] in '0123456789abcdefABCDEF:' and address(value) != value:
-            return line[:pos] + '[ip]'
-        # These headers may contain spaces, commas and embedded assignments.
-        match = header.search(value) if ':' in value else None
-        if match and (not match.start() or re.fullmatch(LOG_PREFIX, value[:match.start()])):
-            before = prose(mask_timestamp(value[:match.start()]), redact_paths)
-            return line[:pos] + before + match[0] + '[redacted]'
-        if not any(mark in value for mark in ('=', ':', '：')) and not pos:
-            return prose(line, redact_paths)
-        network = re.search(r'(?i)(?:^|[\s,;])(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip)[ \t]*[:=：]', value)
-        prefix = pos
-        start, parts = 0, []
-        while pos < len(line):
-            if pos != prefix and ':' in value:
-                match = header.match(line, pos)
-                if match:
-                    return ''.join(parts) + line[start:match.end()] + '[redacted]'
-            item = pair.match(line, pos)
-            if not item:
-                # A short log prefix can precede the first field. Reuse
-                # the field parser so neighboring order numbers and flags survive.
-                if pos == prefix and ('=' in value or ': ' in value):
-                    field = field_start.search(value, 0, 256)
-                    if field and re.fullmatch(LOG_PREFIX, value[:field.start()]):
-                        pos += field.start()
-                        start = pos
-                        parts.append(prose(mask_timestamp(line[:pos]), redact_paths))
-                        continue
-                if parts and start > prefix:
-                    return ''.join(parts) + line[start:pos] + prose(line[pos:], redact_paths)
-                # A marked log message may contain free text between values.
-                # Use the existing diagnostic filter without re-entering this parser.
-                if (prefix and re.search(r'(?i)\b(?:info|debug|trace|error|warn(?:ing)?)\b', line[:prefix])
-                        and not any(c in value for c in '''"'{}()''')):
-                    return display_text(line, environ, 'log', records=False, fields=False)
-                return prose(line, redact_paths)
-            pos = item.end()
-            key, raw = item.groups()
-            # An isolated shell assignment may be a literal code/config line.
-            if item.start() == 0 and pos == len(line) and '=' in line[:item.start(2)]:
-                if raw[0] in "'\"" or re.search(r'\s=', line[:item.start(2)]) or re.fullmatch(
-                        r'[A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD)', key) and (
-                        key not in ('ACCESS_TOKEN', 'REFRESH_TOKEN', 'API_KEY', 'PRIVATE_KEY', 'ACCESS_KEY')):
-                    return line
-            shown = field_mask(key.replace(' ', '_'), network)
-            if shown == 'message':
-                # A message inside a logfmt record is text, not a standalone
-                # shell assignment. Keep the surrounding quotes and fields.
-                if raw[0] not in "'\"" or (not item.start() and pos == len(line)):
-                    continue
-                message = raw[1:-1]
-                redacted = masked_string('message', message, environ)
-                if redacted != message:
-                    parts.extend((line[start:item.start(2)], raw.replace(message, redacted, 1)))
-                    start = item.end(2)
-                continue
-            if not shown:
-                continue
-            quote = raw[0] if raw[0] in "'\"" else ''
-            if not shown.startswith('['):
-                shown = masked_string(shown, raw[1:-1] if quote else raw, environ)
-            parts.extend((line[start:item.start(2)], quote + shown + quote))
-            start = item.end(2)
-            if shown == '[location]' and not quote and pos < len(line) and not pair.match(line, pos):
-                # A multi-word city can be followed by ordinary fields.
-                end = next_field.search(line, pos)
-                start = end.start() if end else len(line)
-                pos = end.end() if end else len(line)
-        return ''.join(parts) + line[start:] if parts else prose(line, redact_paths)
+        colors = []
+        line = original
+        if '\x1b' in line:
+            removed = 0
+            for control in COLOR.finditer(line):
+                colors.append((control.start() - removed, control[0]))
+                removed += len(control[0])
+            line = COLOR.sub('', line)
+        if version and re.fullmatch(r'\d+(?:\.\d+){3}', line):
+            return original
+        if not line or (source_line(line) and not re.match(LIST_ROW, line)):
+            return original
+        spans = []
+        if '/' in line and ('/Users/' in line or '/home/' in line or '/Volumes/' in line
+                              or '/var/folders/' in line or environ['MAC_PROJECT_DIR'] in line
+                              or environ['MAC_PROJECT_MOUNT'] in line or 'file://' in line or '/tools' in line):
+            if paths is None:
+                paths = path_filter(environ, urls='file://' in text)
+            # Bare project file names can be source listings. Treat paths
+            # on other volumes and diagnostic frames as local metadata.
+            if not (line.startswith('/Volumes/') and line.startswith(environ['MAC_PROJECT_DIR'].rstrip('/') + '/')
+                    and ':' not in line):
+                paths(line, spans)
+        if ':' in line or '=' in line or '：' in line or '--' in line:
+            field_spans(line, spans)
+        lower = line.lower()
+        if 'token ' in lower or 'bearer ' in lower:
+            for match in re.finditer(r'(?i)\b(?:(?:access_)?token[ \t]+(?=[\w.-]*[_\d.-])|bearer[ \t]+)([\w./+=-]+)', line):
+                spans.append((*match.span(1), '[redacted]'))
+        if kind == 'records-and-listing' or re.search(r'[bcdlps-][rwxStTs-]{9}', line):
+            row = re.match(r'(?:\[[\w .:+-]{1,72}\][ \t]*)?' + LIST_ROW, line)
+            if row:
+                spans.extend(((row.end(1), row.start(2), '[owner]'), (row.end(2), row.end(), '[group]')))
+        atoms(line, spans, local=lower.lstrip().startswith(('error:', 'warning:', 'fatal:')))
+        result = replace_spans(line, spans, colors) if spans else original
+        if ':' in result:
+            result = re.sub(DATE, r'\1[timezone]\3', result)
+        return mask_timestamp(result) if '+' in result or '-' in result else result
 
     def filter_line(line):
         body = line.rstrip('\r\n')
-        return clean(body) + line[len(body):]
+        shown = clean(body)
+        return '' if shown is None else shown + line[len(body):]
 
     return filter_line
 
 
-def display_text(text, environ, kind, command='', *, records=True, fields=True, state=None):
+def display_text(text, environ, kind, command='', *, records=True, state=None):
     """Filter only display metadata. Never feed a replacement back into the shell."""
     if not text:
         return text
@@ -1028,32 +1127,29 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True, 
     if kind == 'network':
         # Interface dumps include IPv6, hardware addresses and device identifiers.
         return '[local network]' + text[len(text.rstrip('\r\n')):]
-    if records and kind in ('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing'):
-        filtered = runtime_records(text, environ, kind)
-        if filtered is not None:
-            return filtered
-    if kind == 'frames' and DIAGNOSTIC.search(text):
-        kind = 'trace'
-    clean = None
-    if fields and kind in ('frames', 'records', 'records-and-listing', 'trace', 'log', 'diagnostic', 'http'):
-        if (kind == 'records-and-listing' or any(
-                mark in text for mark in ('=', ':', '@', '/home/', '/Users/', '/private/var/folders/', '：', '.'))
-                or re.search(r'(?i)\btoken[ \t]+', text)
-                or (' +' in text or ' -' in text) and re.search(r' [+-]\d{4}\b', text)):
-            clean = log_filter(environ, text)
-    if kind in ('frames', 'records', 'records-and-listing'):
-        if clean:
-            text = ''.join(map(clean, text.splitlines(keepends=True)))
-        if kind in ('records', 'records-and-listing'):
+    if kind in ('frames', 'http', 'trace', 'log', 'diagnostic', 'records', 'records-and-listing', 'version'):
+        if (state and state.get('key_block')) or '-----BEGIN' in text:
+            state = {} if state is None else state
+            visible = []
+            for line in text.splitlines(keepends=True):
+                if '-----' in line and re.search(KEY_BLOCK.format('BEGIN'), line):
+                    state['key_block'] = True
+                    visible.append('[redacted]' + line[len(line.rstrip('\r\n')):])
+                if not state.get('key_block'):
+                    visible.append(line)
+                elif '-----' in line and re.search(KEY_BLOCK.format('END'), line):
+                    state.pop('key_block')
+            text = ''.join(visible)
+        if records:
+            filtered = runtime_records(text, environ, kind)
+            if filtered is not None:
+                return filtered
+        if not any(tag in text for tag in (
+                '=', ':', '：', '@', '/', '.', '+', '-', '_', 'AKIA', 'ASIA', 'eyJ', '│')) and not (
+                kind == 'records-and-listing' or re.search(r'(?i)\b(?:token|bearer)[ \t]', text)):
             return text
-    if kind in ('frames', 'http'):
-        value = text.strip()
-        if address(value) != value:
-            return text.replace(value, '[ip]', 1)
-        if kind == 'frames' and '\n' not in value and value.startswith(('/Users/', '/Volumes/', '/private/var/folders/')):
-            return display_text(text, environ, 'paths')
-        if kind == 'frames' or not any(char in text for char in (':', '<', '>')):
-            return text
+        clean = log_filter(environ, text, kind, version=kind == 'version')
+        return ''.join(map(clean, text.splitlines(keepends=True)))
     if kind == 'paths':
         # pwd and rev-parse are frequent single-line results. Keep the
         # general matcher for normalization, subdirectories and diagnostics.
@@ -1079,20 +1175,15 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True, 
     mail = re.compile(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+')
     credential = re.compile(URL_CREDENTIAL)
     query = re.compile(r'(?i)([?&](?:token|access_token|api[_-]?key|signature|password)=)[^&\s]+')
-    private_ip = re.compile(r'(?<![\w.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|'
-                            r'100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\w.])')
+    private_ip = re.compile(LOCAL_IP)
     secret = re.compile(r'(?i)^((?:[<>]\s+|export\s+)?(?:[\w.-]*[_.-])?(?:token|api[_-]?key|password|passwd|'
                         r'secret|private[_-]?key|access[_-]?key|authorization|cookie|set-cookie|ssh_connection|'
                         r'ssh_client|ssh_auth_sock|user|logname|hostname|extraheader)\s*[:=][ \t]*)[^\r\n]+')
-    inline = re.compile(INLINE_SECRET)
     lines = []
     patch = bool(state and state.get('patch'))
     hunk = state.get('hunk', 0) if state else 0
     for line in text.splitlines(keepends=True):
-        filtered = clean(line) if clean else line
-        is_record = filtered != line
-        line = filtered
-        if kind in ('paths', 'environment', 'diagnostic', 'trace'):
+        if kind in ('paths', 'environment'):
             if environ.get('TOOLS_DIR'):
                 line = line.replace(environ['TOOLS_DIR'] + '/', '[tools]/')
             line = re.sub(r'/Users/[^/\r\n]+/\.local/state/claude-mac/projects/v2-[0-9a-f]{64}/tools(?=[/:\s]|$)',
@@ -1138,29 +1229,14 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True, 
             if not field or variable_kind([field[1]]) == 'private':
                 lines.append((field[1] + '=' if field else '') + '[redacted]' + line[len(line.rstrip('\r\n')):])
                 continue
-        if kind in ('trace', 'http') and not DIAGNOSTIC.match(line) and not line.startswith(('< ', '> ')) and not (
-                kind == 'http' and re.match(r'(?i)^(?:set-cookie|cookie|authorization|proxy-authorization):', line)):
-            lines.append(line)
-            continue
         if kind == 'config':
             line = re.sub(r'(?i)(\.(?:extraheader|password|token|secret|helper)[= \t]+)[^\r\n]+', r'\1[redacted]', line)
-        cleaned = line if is_record else secret.sub(r'\1[redacted]', line)
-        if kind == 'diagnostic' and not is_record and cleaned == line and not DIAGNOSTIC.match(line):
-            lines.append(line)
-            continue
+        cleaned = secret.sub(r'\1[redacted]', line)
         if '@' in cleaned:
             cleaned = credential.sub(r'\1[redacted]@', cleaned)
-        if kind in ('trace', 'http', 'diagnostic', 'log'):
-            if not is_record:
-                cleaned = inline.sub(r'\1[redacted]', cleaned)
-            cleaned = re.sub(r'(?i)\bBearer[ \t]+[^\s,;]+', 'Bearer [redacted]', cleaned)
-            if '@' in cleaned:
-                cleaned = mail.sub('[email]', cleaned)
         line = query.sub(r'\1[redacted]', cleaned)
         line = paths(line)
         line = private_ip.sub('[local-ip]', line)
-        if kind in ('trace', 'http', 'diagnostic', 'log') and ('.' in line or ':' in line):
-            line = mask_addresses(line)
         if kind in ('paths', 'history', 'config'):
             line = re.sub('^' + LIST_ROW, r'\1[owner]\2[group]', line)
         if kind in ('history', 'shortlog', 'config'):
@@ -1205,17 +1281,36 @@ class OutputFilter:
             kind = output_kind(command)
         except (ValueError, IndexError, RecursionError):
             kind = 'trace'
-        self.git_headers = bool(re.search(r'\bgit\b[^\n;&|]*\b(?:diff|show|log|whatchanged|reflog)\b', command))
+        self.git_headers = bool(re.search(
+            r'\bgit\b[^\n;&|]*\b(?:diff|show|log|whatchanged|reflog|format-patch|cat-file|blame|shortlog)\b', command))
+        self.pretty = self.git_headers and re.search(
+            r"""%[hH] +%[ac][nN] +<%[ac][eE]>(?: +%[ac][dDiI])?(?=['"\n;|&]|$)""", command)
+        self.history = self.git_headers and re.search(r'\b(?:log|show|whatchanged|reflog)\b', command)
+        # With a literal echo and a single file viewer, the actual first
+        # line can confirm the boundary. Never infer one from a line count.
+        self.intro = None
+        if kind == 'trace' and command.lstrip().startswith('echo '):
+            intro = re.fullmatch(r' *echo +([^$\x60\\;"\'*?<>&|\n]+) *; *(cat +[\w./-]+) *', command)
+            if intro and not intro[1].startswith('-') and producer(intro[2].split()) == 'raw':
+                self.intro = (' '.join(intro[1].split()) + '\n').encode()
+        # Some CLIs print a bare four-part release. Limit this exception
+        # to stdout of a single explicit version query, never its diagnostics.
+        if kind in ('trace', 'frames') and '--version' in command and re.fullmatch(
+                r'\s*[\w./+-]+[ \t]+--version\s*', command):
+            kind = 'version'
         self.stdout = kind
         self.stderr = 'trace'
         self.merged = bool(re.search(r'2\s*>\s*&1\b|\|&', command))
         if self.merged and kind in ('raw', 'leading-pwd', 'pwd-listing', 'leading-listing'):
             self.stdout = 'merged-file' if kind == 'raw' else 'file-metadata'
-        if kind in ('private', 'network', 'environment', 'raw') and re.search(r'>\s*&2\b', command):
+        if kind in ('private', 'network', 'environment', 'raw', 'file-metadata', 'history', 'named-history') and re.search(r'>\s*&2\b', command):
             self.stderr = 'merged-file' if kind == 'raw' else kind
 
     def stream(self, fd):
-        return OutputStream(self, self.stdout if fd == 1 else self.stderr)
+        stream = OutputStream(self, self.stdout if fd == 1 else self.stderr)
+        if fd == 1:
+            stream.intro = self.intro
+        return stream
 
 
 class OutputStream:
@@ -1231,6 +1326,7 @@ class OutputStream:
     def __init__(self, policy, kind):
         self.policy = policy
         self.kind = kind
+        self.intro = None
         self.pending = bytearray()
         self.depth = 0
         self.expect_key = False
@@ -1242,13 +1338,20 @@ class OutputStream:
         self.paths = None
         self.header = None
         self.hunk = 0
-        self.mixed_git = policy.git_headers and kind not in ('show', 'history', 'named-history', 'blame')
+        self.mixed_git = policy.git_headers and (bool(policy.pretty) or kind not in (
+            'show', 'history', 'named-history', 'blame'))
         self.path_query = kind == 'file-metadata' and re.search(
             r'\b(?:realpath|readlink|ls|which|dirname|du|stat|rev-parse|worktree)\b', policy.command)
         self.pwd = kind == 'file-metadata' and re.search(r'\bpwd\b', policy.command)
         self.files = kind in ('file-metadata', 'merged-file')
 
     def git_line(self, data):
+        shown = self.git_metadata(data)
+        if isinstance(shown, str):
+            return shown.encode('utf-8', 'surrogateescape')
+        return shown
+
+    def git_metadata(self, data):
         """Consume only identifiable Git sections, before trying to parse logs."""
         plain = re.sub(rb'\x1b\[[0-9;]*m', b'', data) if b'\x1b' in data else data
         if self.hunk:
@@ -1263,21 +1366,67 @@ class OutputStream:
             if match:
                 self.hunk = sum(int(n or 1) for n in match.groups())
                 return data
-        if GIT_HEAD.match(plain) or (b'commit ' in plain and re.search(
-                rb'commit (?:[a-f0-9]{40}|[a-f0-9]{64})(?: \([^\r\n]*\))?\r?\n?$', plain)):
+        cmd = self.policy.command
+        # Mail patches and raw commits have distinct header delimiters.
+        # Never apply identity patterns to a blob, patch payload or message.
+        if 'format-patch' in cmd and re.match(rb'From [a-f0-9]{40,64} ', plain):
+            self.header = 'mail'
+            return data
+        if self.header == 'from':
+            if plain.startswith((b' ', b'\t')):
+                return b''  # RFC 5322 folded From: field, including the address.
+            self.header = 'mail'
+        if self.header == 'mail':
+            if not plain.strip():
+                self.header = None
+            if plain.startswith(b'From:'):
+                self.header = 'from'
+                return b'From: [name] <[email]>' + plain[len(plain.rstrip(b'\r\n')):]
+            if not plain.startswith(b'Date:'):
+                return data
+        if 'cat-file' in cmd and re.fullmatch(rb'(?:tree|object) [a-f0-9]{40,64}[\r\n]*', plain):
+            self.header = 'object'
+            return data
+        if self.header == 'object' and not plain.startswith((b'author ', b'committer ', b'tagger ')):
+            if not plain.strip():
+                self.header = None
+            return data
+        # A graph lane is part of Git's display, not part of Author: or Date:.
+        prefix = b''
+        if '--graph' in cmd:
+            graph = re.match(rb'(?:[|*/\\_. -]|\x1b\[[0-9;]*m)+', data)
+            if graph:
+                prefix = graph[0]
+                plain = re.sub(rb'\x1b\[[0-9;]*m', b'', data[graph.end():])
+        if self.policy.history and (GIT_HEAD.match(plain) or (b'commit ' in plain and re.search(
+                rb'commit (?:[a-f0-9]{40}|[a-f0-9]{64})(?: \([^\r\n]*\))?\r?\n?$', plain))):
             self.header = 'head'
             return data
-        if self.header == 'head' and plain.startswith(GIT_FIELDS):
+        if self.header in ('head', 'mail', 'object') and plain.startswith(GIT_FIELDS):
             # Never send a converted Date: through the log formatter again.
             text = plain.decode('utf-8', 'surrogateescape')
-            return display_text(text, self.policy.environ, 'history', state=self.git).encode('utf-8', 'surrogateescape')
+            return prefix.decode() + display_text(text, self.policy.environ, 'history', state=self.git)
         if self.header and not plain.strip():
             self.header = 'body'
             return data
-        if self.header == 'body' and plain.startswith((b'    ', b'\t')):
+        if self.header == 'body' and (plain.startswith((b'    ', b'\t')) or prefix and prefix.endswith(b'    ')):
             return data
         if not plain.startswith((b'Merge:', b'tree ', b'parent ', b'gpgsig ')):
             self.header = None
+        if 'blame' in cmd and re.match(rb'^\^?[a-f0-9]{4,64} +\(', plain):
+            return display_text(plain.decode('utf-8', 'surrogateescape'), self.policy.environ, 'blame', state=self.git)
+        if self.policy.pretty:
+            match = re.fullmatch(rb'([a-f0-9]{4,64} +)[^<\r\n]+ <[^<>\r\n]*>([^\r\n]*[\r\n]*)', plain)
+            if match:
+                tail = match[2].decode('utf-8', 'surrogateescape')
+                dates = self.git.get('dates')
+                if dates is None:
+                    dates = self.git['dates'] = GitDates(self.policy.environ, '')
+                spaces = len(tail) - len(tail.lstrip(' '))
+                return (prefix + match[1] + b'[name] <[email]>').decode() + tail[:spaces] + dates.history(tail[spaces:])
+        if 'shortlog' in cmd and re.match(rb'^[ \t]*\d+\t\S', plain):
+            name = plain.decode('utf-8', 'surrogateescape')
+            return re.sub(r'<[^>]*>', '<[email]>', git_identity(name, 'shortlog'))
         return None
 
     def metadata(self, text):
@@ -1367,7 +1516,23 @@ class OutputStream:
         if not fragment or self.dropping:
             return b''
         if b'"' in fragment or b"'" in fragment:
-            return b'[redacted: incomplete output]\n'
+            result = b'[redacted: incomplete output]\n'
+            # If a value was missing, an independent record that followed
+            # could also have been a nested object. Recover it only now, once
+            # the outer object has proved incomplete. It still goes through render.
+            if b'\n{' in fragment or b'\n[' in fragment:
+                import json
+                tail = []
+                for row in reversed(fragment.splitlines(keepends=True)[1:]):
+                    if not row.startswith((b'{', b'[')):
+                        break
+                    try:
+                        json.loads(row)
+                    except (ValueError, RecursionError):
+                        break
+                    tail.append(row)
+                result += b''.join(reversed(tail))
+            return result
         return bytes(fragment)
 
     def expire(self):
@@ -1452,6 +1617,13 @@ class OutputStream:
                         if self.kind == 'raw':
                             return bytes(output + ready) + data[offset:]
                         continue
+                if self.intro is not None:
+                    expected, self.intro = self.intro, None
+                    if self.pending == expected:
+                        intro = self.render(self.pending)
+                        self.pending.clear()
+                        self.kind = 'raw'
+                        return intro + data[offset:]
                 if self.mixed_git and not self.depth:
                     protected = self.git_line(self.pending)
                     if protected is not None:

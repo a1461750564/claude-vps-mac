@@ -271,7 +271,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 从 v1.3.0 [升级到 v1.3.1](operations.md#升级部署)时，只需按现有流程更新桥接并重跑深检。返回脱敏复用同步 `PostToolUse`，不新增进程或网络往返，不修改 `bypassPermissions` 或其他权限设置。
 
-**v1.5.0 开发版**　先[逐台更新 Mac 的受限入口和输出过滤文件](operations.md#v150-mac-回传脱敏)，再更新共享 VPS 的 `mac-project` 和路由脚本。保留现有 Hook 注册、启动提示和权限模式。新版 `mac-project` 要求 Mac 侧过滤器可用，缺失时停止项目命令。Mac 在 SSH 回传前处理两路输出，VPS 的返回 Hook 只处理 SSH 提示中的路径和会话授权值。升级后通过 `scripts/cvm doctor --deep` 核对合并报错、混合 Git 输出、日志和持续输出。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
+**v1.5.0 开发版**　先[逐台更新 Mac 的受限入口和输出过滤文件](operations.md#v150-mac-回传脱敏)，再更新共享 VPS 的 `mac-project` 和路由脚本。保留现有 Hook 注册、启动提示和权限模式。新版 `mac-project` 要求 Mac 侧过滤器可用，缺失时停止项目命令。Mac 在 SSH 回传前处理两路输出，VPS 的返回 Hook 只处理 SSH 提示中的路径和会话授权值。升级后通过 `scripts/cvm doctor --deep` 核对合并报错、图形 Git 提交头、彩色和多行日志、`diff` 正文，以及残缺日志后的完整记录。原生 Read 仍通过挂载读取原文，勿用真实凭据验收。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 

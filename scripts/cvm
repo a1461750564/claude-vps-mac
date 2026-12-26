@@ -377,6 +377,10 @@ def deployment_id(config, mac, vps_manifest, peer, env, scope=None):
     # A successful check against another target or an earlier installation is not transferable.
     identities = [item['manifest_digest'] if 'manifest_digest' in item else digest(json.dumps(item, sort_keys=True).encode())
                   for item in (mac, vps_manifest)]
+    # The two Mac entry files and the probe sent over SSH aren't in either
+    # installation manifest. A change to their contents invalidates old results.
+    identities.extend(digest((ROOT / path).read_bytes()) for path in
+                      ('scripts/mac/project_gate.py', 'scripts/mac/output_filter.py', 'scripts/cvm_checks.py'))
     return digest(json.dumps([config, identities, peer, env, scope], sort_keys=True).encode())
 
 
@@ -498,7 +502,7 @@ def show_deep_result(record, cli, pair):
     print('OK    上次深检 Mac 动态目录沙箱拒绝访问项目外的测试目录，开发工具只读与命令查找通过。')
     print('OK    上次深检启动器和 VPS 用户设置均未启用原生文件工具的工作目录外读写限制。')
     print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
-    print('OK    上次深检 Mac 时区链接、语言偏好、命令与文件通道凭据保护和 Mac 回传成功与失败命令的日志、属主脱敏样例通过。')
+    print('OK    上次深检 Mac 时区链接、语言偏好、凭据保护、成功与失败命令脱敏、文件原文及持续输出样例通过。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -548,7 +552,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    Mac 时区链接、语言偏好受限，SSHFS、搜索与普通命令拒读写测试凭据，模板可读')
         print('OK    Bash 的带前缀 JSON、Python 字典、键值日志、句中地址、时区、SSH 提示路径和 ls 属主和属组脱敏，源码保持原文')
         print('OK    Mac 回传复合命令的标准输出和标准错误通过（退出码 0 和 17），读文件和 tee 写入保留原文')
-        print('OK    Mac 回传混合命令的 Git 提交头、报错路径、带前后缀日志和文件原文通过，命令退出前已收到 READY')
+        print('OK    Mac 回传多字段与彩色日志、多行对象、嵌套 JSON、报错路径及模拟 Git 提交头脱敏通过')
+        print('OK    混合读文件与 diff 原文保留，诊断字段和包版本保留，残缺记录后收到完整日志和 READY')
         for stage, count in (('PreToolUse', 6), ('PostToolUse', 3), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count

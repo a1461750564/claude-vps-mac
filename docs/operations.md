@@ -91,9 +91,9 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 启动参数与环境 | 检查新建和 `-c` 续聊时默认只追加指定的一句，项目工作目录和会话绑定不含设备标签，自动 Git 快照已关闭。不会读取个人规则、账号邮箱或历史会话。 |
 | 本机信息 | Mac 命令沙箱中 `readlink` 和打开两处 `localtime` 均须返回权限错误。`defaults read -g` 不能返回 `AppleLanguages` 或 `AppleLocale`。只回传检查结论，不回传偏好值。 |
 | 凭据文件 | v1.4.1 开发版先在 Mac 临时项目创建带随机标记的 `.env`、`sub/.env.local`、`sub/.npmrc` 和指向 `.env` 的相对链接。普通命令的 Python 子进程、搜索沙箱和 SSHFS 均不能打开它们读写，且 `.env.example` 可读。缺文件、原始标记变化或免确认 `cat .env` 未提前拒绝均判失败。旧版深检允许普通程序读取测试配置。 |
-| Mac 回传 | v1.5.0 通过 `mac-run` 运行虚构样例，在返回 Hook 之前逐项核对标准输出、标准错误和退出码（0、17）。测试彩色和多段前缀 JSON、尾部请求编号、Python 字典、请求头、时区、SSH 提示、路径、属主、URL 参数和消息中的凭据。另用不存在的测试文件核对合并输出后的报错路径。无需查询真实 IP 或制造 SSH 冲突。 |
-| 源码与工具 | 在临时项目混合输出源码与日志。检查 `tee` 回显中的密码已隐藏，`cat` 读回的磁盘内容仍为原文。另检查读文件后运行 `pwd` 的结果、开发工具路径、混合命令里的模拟 Git 提交头、虚构 Git 署名和 1 月、7 月的时区换算。 |
-| 持续输出 | 先打印带未闭合括号的构建消息和 `READY`，收到完整内容后才允许测试命令退出。 |
+| Mac 回传 | v1.5.0 通过 `mac-run` 运行虚构样例，在返回 Hook 之前逐项核对标准输出、标准错误和退出码（0、17）。测试同一行多个字段、独立位置字段、彩色日志、多行对象、数组和转义 JSON、请求头、时区、SSH 提示、路径、属主和常见凭据。同时检查报错原因、包版本和业务字段是否保留。另用不存在的测试文件核对合并输出后的报错路径。无需查询真实 IP 或制造 SSH 冲突。 |
+| 源码与工具 | 在临时项目混合输出源码与日志。检查 `tee` 回显中的密码已隐藏，`cat` 读回的磁盘内容仍为原文。另检查读文件后运行 `pwd` 或 `echo done` 的结果、`diff` 原文、开发工具路径、普通和图形历史的模拟 Git 提交头、虚构 Git 署名和 1 月、7 月的时区换算。 |
+| 持续输出 | 在残缺记录后打印完整 JSON 和 `READY`，先核对下一条日志和就绪提示，再允许命令退出。 |
 | VPS 返回 | 分别检查普通文件原文、SSH 复用提示中的路径和临时授权值。 |
 | Hook 耗时 | v1.5.0 在 VPS 分别记录六次 `PreToolUse`、三次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)的毫秒数。含进程启动和事件处理，不含 CLI 调度、Mac 命令或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 核对项目专用 `HOME`、缓存、`TMPDIR` 的位置和可写性，以及 `PATH` 各项和顺序、独立 Git 配置、时区语言、Bash 自身和桥接变量。额外导出项会导致失败。 |
@@ -134,7 +134,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
 | Git 远端地址、部分构建诊断和请求头 | 隐藏常见 URL 凭据、令牌参数、认证头、Cookie 及内网 IPv4 地址。网络接口查询可显示为 `[local network]`。 |
 | `scutil --get ComputerName`、`uname -a`、`networksetup` | 常见身份和设备查询整段替换，单独的 `uname -s` 仍能确认 Darwin。 |
-| `curl`、Python 等返回的地址或 JSON | 单独的非回环 IP 显示为 `[ip]`，常见令牌、主机名和时区字段会被替换。含 IP 的定位响应中，常见城市、坐标等字段显示为 `[location]`。同名业务字段也可能被遮住。 |
+| `curl`、Python 等返回的地址或 JSON | 单独的非回环 IP 显示为 `[ip]`，常见令牌、主机名和时区字段会被替换。含 IP 的定位响应中，常见城市、坐标等字段显示为 `[location]`。纯文本日志中的 `location=…` 和明确的经纬度也会隐藏。没有网络信息的业务 JSON 会保留 `location`。同名字段仍可能被误判。 |
 | `ls -la`、`mkdir -p demo && ls -la demo` | 常见长列表的两列显示为 `[owner]` 和 `[group]`。保留文件名、大小和权限。`ls -la && cat sample.py` 只处理开头连续的清单，遇到正文即停止。 |
 | `pwd && cat example.py` | 将首行项目路径替换为 `[project]`，保留后续文件正文。 |
 | 直接展示凭据文件 | 调用前拒绝常见 `cat .env`、`head .npmrc`、`cat "$GIT_CONFIG_GLOBAL"` 等读取请求。v1.4.1 开发版还在 Mac 拒绝普通命令和子进程读写[指定凭据文件](setup-mac.md#凭据文件)。项目专用 Git 署名仍可供 Git 使用。 |
@@ -145,11 +145,13 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
 
-**混合 Git 命令**　`echo latest; git log -1` 等组合按 `commit` 和提交编号识别标准提交头，隐藏署名并换算时间。提交说明和补丁保留原文。自定义格式或管道去掉提交头后，不能保证识别身份。
+**混合 Git 命令**　`echo latest; git log -1` 等组合按 `commit` 和提交编号识别标准提交头，隐藏署名并换算时间。还会检查 `git log --graph`、`git format-patch --stdout`、`git cat-file -p HEAD` 的提交头，以及混合命令中可识别的 `shortlog` 和 `blame` 署名。`git log --format='%h %an <%ae> %ai'` 保留提交编号。补丁正文和提交说明按原文查看。其他自定义格式、管道移除提交头或输出与文件内容混在一起时，可能漏掉署名或误判。
 
 **混合输出**　v1.3.1 在可识别的程序输出和日志中按记录处理完整 JSON（可跨行）和单行 Python 字典（最多 32,768 个字符）。支持记录独占一行、前后另有日志，以及 `[INFO]`、`response:` 等常见前缀。只替换命中的值，保留原有缩进、普通字段及字符串内的代码。
 
 **v1.4.1 开发版**　常见 `printf`、`echo`、Python、Node 和构建输出共用字段识别。比如 `username=demo ip=203.0.113.7 ok=true` 会显示为 `username=[redacted] ip=[ip] ok=true`。支持常见的键值行、独占一行的用户路径、日期里的时区和带 `set -e` 的多行文件列表。单独运行 `date` 仍可查看当前命令环境。
+
+**v1.5.0 的多字段日志**　同一行出现 `user=demo logged in token=fake order=17` 时，用户名和令牌分别替换，保留 `logged in` 和订单号。也检查带颜色的字段、多行 Node 对象和 Python 字典的常见写法、JSON 数组和嵌套编码的日志、命令行密码、设备标识及有明确标记的私钥块。普通 `diff` 正文、包名版本、`token: null` 等状态保留。裸数字可能有多种含义。`version 1.2.3.4` 和单独执行 `工具名 --version` 打印的四段版本号会保留。普通日志里没有上下文的 `1.2.3.4` 按 IP 处理。
 
 **带前缀的日志**　支持 `stdout`、`worker`、带终端颜色的级别、`[时间] [INFO]`、`response=` 和 `body=` 等常见前缀。完整 JSON 后面可以用空白分隔请求编号等文字。键值日志中也会检查 `level=error msg="password: fake"` 这样的消息字段。比如 `stdout {"password":"fake","order":17}` 会显示为 `stdout {"password":"[redacted]","order":17}`。
 
@@ -161,7 +163,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 **文件与路径**　`cat data.json; pwd`、`git status --short; cat data.json` 和 `cat data.json | jq .` 保留读取或格式化后的文件内容。`pwd` 返回的项目根目录显示为 `[project]`。常见的缺文件、权限不足等错误会隐藏项目和用户路径，包括 `2>&1` 合并的输出。
 
-**日志和源码混在一起时**　`cat app.js; python3 build.py` 会按输出内容识别日志。常见源码声明、注释和补丁行保留原文。纯 JSON 文件与运行日志可能完全相同，核对原文时单独使用 `cat` 或原生 Read。显式读取 `.log` 或 `.jsonl` 会按日志处理。直接查询身份或输出敏感变量可能整段隐藏。
+**日志和源码混在一起时**　`cat app.js; python3 build.py` 会按输出内容识别日志。常见源码声明、注释和补丁行保留原文。纯 JSON 文件与运行日志可能完全相同，核对原文时单独使用 `cat` 或原生 Read。Bash 单独用 `cat` 查看 `.log` 或 `.jsonl` 会按日志处理。原生 Read 直接读取文件，日志里的凭据也会保持原文。直接查询身份或输出敏感变量可能整段隐藏。
 
 **边界**　过滤器只处理经 `mac-run` 回传的项目命令。普通文件读取、原生文件工具、内部 Git、rg 搜索命中和 `#vps` 命令不做通用日志替换。Mac 沙箱继续保护[指定凭据文件](setup-mac.md#凭据文件)。程序自己发出的网络请求、命令参数、历史记录和文件内的真实密钥不受输出过滤保护。VPS 本地产生的 SSH 失败提示也可能保留原文。
 
@@ -336,12 +338,12 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ### v1.5.0 Mac 回传脱敏
 
-本节适用于从 v1.4.3 切换到已审查、已提交的 v1.5.0 开发版。旧版本还需核对下方对应的凭据保护、工具和 SSH 授权迁移要求。不要在两端版本混用时启动会话。
+本节适用于从 v1.4.3 或较早的 v1.5.0 开发快照切换到已审查、已提交的新版。请核对提交和文件内容，同一版本号也可能使用不同的过滤器。旧版本还需核对下方对应的凭据保护、工具和 SSH 授权迁移要求。不要在两端版本混用时启动会话。
 
 1. 用原版本运行 `scripts/cvm status`，保存版本名和安装记录。备份每台 Mac 上的 `/Library/ClaudeMac/project_gate.py` 和已有的 `output_filter.py`。退出所有项目窗口，确认没有运行中的任务，再正常卸载空闲挂载。
 2. 在每台 Mac 上由管理员按[受限入口要求](setup-mac.md#动态目录沙箱)先安装 `output_filter.py`，再替换 `project_gate.py`。逐一核对属主、权限和文件内容。两个文件都在安装清单之外，`cvm upgrade` 不会代装。保留个人设置、现有 SSH 授权、沙箱和免确认模式。
 3. 第一台 Mac 运行 `scripts/cvm upgrade --dry-run`。核对 VPS 的 `mac-project` 和 `route-bash-to-mac.py`，确认后运行 `scripts/cvm upgrade`。第二台 Mac 在相同提交运行 `scripts/cvm install mac --dry-run`，核对后运行 `scripts/cvm install mac`。共享 VPS 只升级一次。
-4. 每台 Mac 依次运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。检查退出码 0、17 对应的双路回传、Git 身份与时间、报错路径、源码和写盘对照。确认能在测试命令退出前收到 `READY`。缺少新版回传检查的历史记录不能作为验收依据。新会话只用虚构值复验。
+4. 每台 Mac 依次运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。检查退出码 0、17 对应的双路回传、Git 身份与时间、报错路径、源码和写盘对照。确认能在测试命令退出前收到 `READY`。受限入口、过滤器或深检脚本内容变化后，旧深检结果失效。新会话只用虚构值复验。
 
 **回退**　先退出项目会话、释放空闲挂载。按[定点回退](#定点回退)恢复原 VPS 脚本和两台 Mac 的用户侧入口。管理员再恢复旧版 `project_gate.py` 和原有过滤文件。原来没有过滤文件时，把本次新增的文件移到备份目录。用原版仓库逐台复查。回到 v1.4.3 后，失败命令的输出可能重新暴露原值。
 

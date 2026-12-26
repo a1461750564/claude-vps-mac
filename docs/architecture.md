@@ -70,7 +70,9 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。Mac 的 SFTP 和搜索通道共用[凭据文件规则](setup-mac.md#凭据文件)。`mac-rg` 通过 `mac-project search` 请求 `cvm-search-v3` 沙箱，遍历时排除受保护文件，显式路径和符号链接仍受 Mac 策略限制。命中正文和偏移量不做字符串替换。
-- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。v1.5.0 把[日志脱敏](operations.md#bash-返回脱敏)放到 Mac 端。受限入口将同目录的过滤代码交给沙箱内的进程守护程序。它只处理 `mac-run` 发起的命令，分别读取标准输出和标准错误，保留退出码。守护程序按行或完整 JSON 处理日志。多行 JSON 最多等待 1 秒，下一行明显不属于当前记录时立即继续。命令内部和写盘的数据不变。CLI 内部的 Git、rg 和 SFTP 仍按各自协议传输。
+- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。v1.5.0 把[日志脱敏](operations.md#bash-返回脱敏)放到 Mac 端。受限入口将同目录的过滤代码交给沙箱内的进程守护程序。它只处理 `mac-run` 发起的命令，分别读取标准输出和标准错误，保留退出码。守护程序分别维护两路输出的状态。先区分文件正文、Git 元数据和日志。处理日志时先识别完整 JSON，再从可见文本定位各个敏感值，合并重叠范围后替换。终端颜色控制符不参与匹配。多行 JSON 最多等待 1 秒，下一行明显不属于当前记录时立即继续。命令内部和写盘的数据不变。CLI 内部的 Git、rg 和 SFTP 仍按各自协议传输。
+
+  设计参考了 [Magpie](https://github.com/yetone/magpie/blob/main/README.zh-CN.md) 在本地替换敏感值的思路、[Presidio](https://github.com/microsoft/presidio/blob/main/presidio-anonymizer/presidio_anonymizer/core/engine_base.py) 按位置处理文本的方式，以及 [Gitleaks](https://github.com/gitleaks/gitleaks/blob/master/README.md#configuration) 的关键词预筛选。实现只用 Python 标准库，无需安装这些项目，也不保存替换前后的映射。
 - VPS 上的 `PostToolUse` 只处理成功事件里 SSH 自身产生的复用提示路径和临时授权值。Mac 回传无需等待返回 Hook。没有新增 SSH 往返、后台服务或模型代理。此处理不防范能够自行构造回连请求的 VPS 账号，目录访问仍由 Mac 沙箱约束。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。

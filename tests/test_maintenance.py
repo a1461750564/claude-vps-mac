@@ -681,6 +681,21 @@ class Commands(Temporary):
         self.assertIn('脱敏', lines[4])
         self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[5:]))
 
+    def test_deep_result_tracks_admin_files_and_ssh_probe_outside_manifests(self):
+        sources = [self.root / 'scripts' / name for name in ('mac/project_gate.py', 'mac/output_filter.py', 'cvm_checks.py')]
+        (self.root / 'scripts/mac').mkdir(parents=True)
+        for path in sources:
+            path.write_bytes(b'initial')
+        with mock.patch.object(cvm, 'ROOT', self.root):
+            args = (('alias', '100.64.1.5', 'key'), {}, {}, 'peer', ENV)
+            original = cvm.deployment_id(*args)
+            for path in sources:
+                with self.subTest(source=path.name):
+                    path.write_bytes(b'updated')
+                    self.assertNotEqual(original, cvm.deployment_id(*args))
+                    path.write_bytes(b'initial')
+                    self.assertEqual(original, cvm.deployment_id(*args))
+
     def test_file_tool_limits_require_supported_cli_and_no_global_restrictions(self):
         permissions = {}
         self.assertIs(checks.check_file_tools({'permissions': permissions}, '2.1.314 (Claude Code)'), False)
@@ -794,6 +809,8 @@ class Commands(Temporary):
         self.assertIn('属主和属组脱敏', self.output.getvalue())
         self.assertIn('SSH 提示路径', self.output.getvalue())
         self.assertIn('复合命令的标准输出和标准错误', self.output.getvalue())
+        self.assertIn('多字段与彩色日志', self.output.getvalue())
+        self.assertIn('残缺记录后收到完整日志和 READY', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
@@ -945,8 +962,9 @@ class Commands(Temporary):
         self.assertEqual([item[1] for item in samples[:2]], [0, 17])
         for n in range(len(samples)):
             for field in ('returncode', 'stdout', 'stderr'):
-                results = [subprocess.CompletedProcess([], *args[1:]) for args in samples]
-                setattr(results[n], field, 3 if field == 'returncode' else 'synthetic-leak')
+                results = [subprocess.CompletedProcess([], code, out.encode(), err.encode())
+                           for _, code, out, err in samples]
+                setattr(results[n], field, 3 if field == 'returncode' else b'synthetic-leak')
                 with self.subTest(n=n, field=field), mock.patch.object(
                         checks.subprocess, 'run', side_effect=results) as run, self.assertRaisesRegex(
                             ValueError, 'Mac 回传样例 ' + str(n + 1)) as caught:
@@ -954,10 +972,36 @@ class Commands(Temporary):
                 self.assertNotIn('synthetic-leak', str(caught.exception))
                 self.assertEqual(run.call_args.args[0], [checks.RUN, samples[n][0]])
 
+    def test_deep_runtime_fixtures_on_both_streams_and_nonzero_exit(self):
+        samples = list(checks.output_samples('UTC'))
+        for cmd, _, stdout, stderr in samples[:2]:
+            self.assertEqual(stdout, stderr)
+            for raw, safe in checks.runtime_samples():
+                with self.subTest(raw=raw):
+                    # The probe prints twice. Parse its shell literals without executing commands.
+                    self.assertEqual(sum(raw in word for word in shlex.split(cmd)), 2)
+                    self.assertIn(safe, stdout)
+                    if raw != safe:
+                        self.assertNotIn(raw, stdout)
+        commands = {cmd: (code, stdout, stderr) for cmd, code, stdout, stderr in samples}
+        self.assertIn('"token":"fake_token"', commands['cat cvm-raw.json cvm-raw.txt; echo done'][1])
+        self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
+                         (1, '1c1\n< const token = "literal";\n---\n> const token = "example";\n', ''))
+        self.assertIn('  Author: [name] <[email]>', samples[-1][2])
+        self.assertIn(' +0000\n', samples[-1][2])
+
+    def test_deep_output_failure_does_not_print_data_or_timed_out_command(self):
+        with mock.patch.object(checks.subprocess, 'run', side_effect=subprocess.TimeoutExpired(
+                ['synthetic-command'], 25, output=b'synthetic-leak')), self.assertRaisesRegex(
+                    ValueError, 'Mac 回传样例 1 超时') as caught:
+            checks.check_mac_output({}, 'UTC')
+        self.assertNotIn('synthetic', str(caught.exception))
+
     def test_deep_requires_live_ready_and_clean_exit(self):
         popen = subprocess.Popen
         for command in ('exit 0', 'echo synthetic-leak; exit 1', 'echo synthetic-leak; ' * 4 + 'read line',
-                        "printf 'build [queued\\nerror: Unexpected token {\\nREADY\\n'; read line; exit 2"):
+                        "printf 'build [queued\\nerror: Unexpected token {\\n[redacted: incomplete output]\\n"
+                        "{\"token\":\"[redacted]\",\"amount\":10}\\nREADY\\n'; read line; exit 2"):
             def local(argv, **options):
                 self.assertEqual(argv[0], checks.RUN)
                 return popen(['/bin/bash', '-c', command], **options)

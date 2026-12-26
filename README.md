@@ -98,11 +98,11 @@ scripts/cvm status
 
 **v1.5.0 开发版**沿用 v1.4.1 的 Mac 沙箱。免确认会话里的命令和子进程也不能读写受保护的凭据文件。项目需要配置时，请准备[不含密钥的开发参数](docs/setup-mac.md#凭据文件)。普通 Mac 终端不受影响。
 
-**命令成功或失败，Mac 都先处理输出再发给 VPS。** 例如，程序打印 `worker Cookie: session=fake` 后报错退出，Claude 收到的是 `worker Cookie: [redacted]` 和原退出码。命令内部的管道、重定向和 `tee` 写出的文件不变。
+**命令成功或失败，Mac 都先处理输出再发给 VPS。** 例如构建报错时，`user=demo logged in token=fake order=17` 会显示为 `user=[redacted] logged in token=[redacted] order=17`。报错原因、订单号和退出码保留。彩色日志、多行对象和常见 Git 提交头也会处理。
 
-运行 `cat data.json; pwd` 时，文件内容保留原文，项目路径显示为 `[project]`。`git log` 和其他命令一起执行时，标准提交头会隐藏姓名、邮箱，时间按 VPS 时区显示。常见报错里的项目路径也会被替换。
+**查代码时保留原文。** `git status --short; cat data.json`、`diff` 和 Git 补丁会保留文件内容。命令内部的管道、重定向和 `tee` 写出的文件不变。
 
-单独读取普通文件、查看补丁和原生文件工具仍保留原文。把源码和日志混在一条命令里时，内容相似的行可能误判。不要把真实密钥写进代码或测试日志。[覆盖范围和例外](docs/operations.md#bash-返回脱敏)
+**查日志要注意入口。** 用 Bash 单独 `cat app.log` 会经过过滤。原生 Read 会读到文件原文，包括日志里的真实密钥。源码与日志混排也可能误判。请只用虚构值验收。[覆盖范围和例外](docs/operations.md#bash-返回脱敏)
 
 ## 升级到 v1.3.1
 
