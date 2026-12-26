@@ -433,6 +433,13 @@ def runtime_samples():
         ('Config { token: "fict-1", retry: 3 }', 'Config { token: "[redacted]", retry: 3 }'),
         ('Config { password: Some("fict-1"), retry: 3 }', 'Config { password: Some("[redacted]"), retry: 3 }'),
         ('初始密码为fict-1，订单号：ORD-1', '初始密码为[redacted]，订单号：ORD-1'),
+        ('MASTER_KEY=fict-1 --deploy-key fict-1 tenantKey=fict-1',
+         'MASTER_KEY=[redacted] --deploy-key [redacted] tenantKey=[redacted]'),
+        ('{"SERVICE_ROLE_KEY":"fict-1","pass":12,"fail":0}', '{"SERVICE_ROLE_KEY":"[redacted]","pass":12,"fail":0}'),
+        ('# pass 12\nPASS src/demo.test.js\npass=10 fail=2', '# pass 12\nPASS src/demo.test.js\npass=10 fail=2'),
+        ("SyntaxError: Unexpected token '}' at line 7", "SyntaxError: Unexpected token '}' at line 7"),
+        ('jwt: enabled auth 200 jwt=fict-1', 'jwt: enabled auth 200 jwt=[redacted]'),
+        ('primary_key=id cache_key: orders:page:2', 'primary_key=id cache_key: orders:page:2'),
         ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
 
@@ -456,7 +463,7 @@ git -c core.hooksPath=/dev/null update-ref HEAD "$commit"
 """
 
 
-def output_samples(zone):
+def output_samples():
     """Synthetic values only. Compare mac-run streams without any result hook."""
     mixed = ('start\nresponse: {"ip":"203.0.113.7","city":"Sample","timezone":"Test/Zone",'
              '"items":[{"access_token":"synthetic"}]}\n'
@@ -541,17 +548,27 @@ def output_samples(zone):
         epoch = str(int(stamp.timestamp()))
         commands.append("GIT_AUTHOR_NAME=Sample GIT_AUTHOR_EMAIL=test@example.invalid GIT_AUTHOR_DATE='"
                         + epoch + " +0800' git var GIT_AUTHOR_IDENT")
-        expected += '[name] <[email]> ' + epoch + stamp.astimezone(ZoneInfo(zone)).strftime(' %z\n')
+        expected += '[name] <[email]> ' + epoch + ' +0000\n'
     yield ' && '.join(commands), 0, expected, ''
     # Use the actual Git formatter with an environment script and a directory
     # guard. The token-like subject must survive byte-for-byte.
     yield ("cd cvm-history || exit 8; . ./genv.sh; test -d .git || exit 8; "
            "git log -1 --format='%an%x09%s%x09%ai' >&2; exit 17", 17, '',
-           '[name]\tBuild token=fict-1\t' + git_stamp.astimezone(ZoneInfo(zone)).strftime('%Y-%m-%d %H:%M:%S %z\n'))
+           '[name]\tBuild token=fict-1\t' + git_stamp.strftime('%Y-%m-%d %H:%M:%S %z\n'))
+    # Capture a value without rewriting it. Only the final display may change.
+    yield ("cat \"$(printf a.py)\"; echo password=fict-1; cd cvm-history || exit 8; "
+           ". ./genv.sh; test -d .git || exit 8; "
+           "test -n \"$(git branch --show-current)\" || exit 9; "
+           "for rev in HEAD; do git log --format='%an|%ai|%s' -1 \"$rev\" | head -1; done; "
+           "git branch --format='%(committername)|%(committerdate:iso)' >&2; exit 17",
+           17, python_file + 'password=[redacted]\n[name]|2026-07-15 08:00:00 +0000|Build token=fict-1\n',
+           '[name]|2026-07-15 08:00:00 +0000\n')
+    yield ("cd cvm-history || exit 8; . ./genv.sh; test -d .git || exit 8; "
+           "git log --format='%an' | sort | uniq -c | sed 's/^ *//'", 0, '1 [name]\n', '')
     # Replay other deterministic headers without reading the user's history.
     header = 'commit abcdef123\nAuthor: Sample <test@example.invalid>\nDate:   ' + epoch + ' +0800\n\n'
     converted = header.replace('Sample <test@example.invalid>', '[name] <[email]>').replace(
-        '+0800', stamp.astimezone(ZoneInfo(zone)).strftime('%z'))
+        '+0800', '+0000')
 
     def graph(text):
         return '* ' + text.rstrip('\n').replace('\n', '\n  ') + '\n\n'
@@ -572,8 +589,8 @@ def output_samples(zone):
            0, 'user.name=[name]\n[name] (1):\n      Build release\nhistory\n' + converted + graph(converted) + amend(converted), converted)
 
 
-def check_mac_output(env, zone):
-    for index, (cmd, status, stdout, stderr) in enumerate(output_samples(zone), 1):
+def check_mac_output(env):
+    for index, (cmd, status, stdout, stderr) in enumerate(output_samples(), 1):
         try:
             result = subprocess.run([RUN, cmd], env=env, stdin=subprocess.DEVNULL,
                                     capture_output=True, timeout=25)
@@ -674,7 +691,7 @@ def exercise(project, session, peer, token, environment, hook_commands):
         timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
     privacy['protected_files'] = True
-    check_mac_output(env, environment['TZ'])
+    check_mac_output(env)
     check_live_output(env)
     privacy['mac_output'] = True
     privacy['redaction'] = True

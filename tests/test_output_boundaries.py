@@ -94,6 +94,123 @@ class DisplayBoundary(unittest.TestCase):
         self.assertEqual(self.displayed(cmd), (b'password=[redacted] [name] feat: add svc\n' + original +
                                                b'abcdef1 token=[redacted]\n', b''))
 
+    def test_git_substitution_branches_loops_and_paging(self):
+        query = "git log -1 --format='%an|%ad|%s'"
+        page = "git log --format='%h %an %s' | head -3"
+        for cmd in ('echo "on $(git branch --show-current)"; ' + query,
+                    'if test "$(git rev-parse --is-inside-work-tree)" = true; then ' + query + '; fi',
+                    'for i in 1 2; do ' + query + '; done', query + ' | head -n 1',
+                    'echo "BR=$(git branch --show-current)"; for rev in HEAD HEAD; do '
+                    'git log --format="%h %an %s" -1 "$rev"; done',
+                    'if true; then ' + page + '; fi', page, page + ' | tail -n1', page + ' | cat',
+                    'echo "$(' + query + ')"', 'echo "$(printf "%s" "$(git branch --show-current)")"; ' + query):
+            for end, rc in (('', 0), ('; exit 17', 17)):
+                command = ('{ ' + cmd + '; } >&2' if rc else cmd) + end
+                raw = self.invoke(command, rc)
+                want = tuple(part.replace(b'Fictional Developer', b'[name]').replace(
+                    b'Mon Feb 3 04:05:06 2031 +0930', b'Sun Feb 2 18:35:06 2031 +0000') for part in raw)
+                with self.subTest(command=command):
+                    self.assertEqual(self.displayed(command, rc), want)
+
+    def test_git_count_preserves_groups_and_never_marks_stored_bytes(self):
+        with tempfile.TemporaryDirectory(dir=self.root) as temp:
+            prefix = 'cd ../../' + Path(temp).name + ' || exit 9; '
+            self.invoke(prefix + 'git init -q --template= && git commit -qm one --allow-empty && '
+                        'git commit -qm two --allow-empty && '
+                        'GIT_AUTHOR_NAME="Second Fictional" git commit -qm three --allow-empty')
+            log = "git log --format='%an'"
+            for pipe in (' | sort | uniq -c', ' | sort | uniq -c | sort -nr', ' | sort | uniq -c >&2'):
+                cmd = prefix + log + pipe
+                raw = self.invoke(cmd)
+                self.assertEqual(sum(len(s.splitlines()) for s in raw), 2)
+                self.assertEqual(self.displayed(cmd), tuple(s.replace(b'Fictional Developer', b'[name]').replace(
+                    b'Second Fictional', b'[name]') for s in raw))
+            cmd = (prefix + 'echo "BR=$(git branch --show-current)"; ' + log +
+                   " | sort | uniq -c; echo NEXT; git log -1 --format='%h %an %s'")
+            self.assertEqual(self.displayed(cmd)[0], self.invoke(cmd)[0].replace(
+                b'Fictional Developer', b'[name]').replace(b'Second Fictional', b'[name]'))
+            self.assertNotIn(b'Fictional', self.displayed(prefix + 'printf prefix; ' + log + ' | sort | uniq -c')[0])
+            for suffix in (' | head -3 > saved', ' | head -3 | tee saved',
+                           ' | sort | uniq -c > saved', ' | cat > saved'):
+                command = prefix + log + suffix
+                self.assertEqual(policy.OutputFilter(command, ENV).display_command(), command)
+                self.assertNotIn(b'Fictional', self.displayed(command)[0])
+                self.assertIn(b'Fictional Developer', (Path(temp) / 'saved').read_bytes())
+
+    def test_ref_formats_and_reflog_preserve_subject_and_ref(self):
+        fmt = ("'%(refname:short)|%(objectname:short)|%(authorname)|%(authoremail)|%(authordate:iso)|"
+               "%(committername)|%(committeremail:trim)|%(committerdate:iso-strict)|%(contents:subject)'")
+        for cmd in ('git for-each-ref --format=' + fmt + ' refs/heads',
+                    'git branch --format=' + fmt + ' | head -n 1',
+                    "git branch --format='%(author) %(creator) %(subject)'",
+                    "git reflog -1 --format='%h %gn <%ge> %gs %gd %ai'",
+                    "git reflog --date=iso --format='%gD %gn %gd %gs'",
+                    "git reflog show --format='%gn|%ge|%ai|%s' -1"):
+            with self.subTest(cmd=cmd):
+                raw = self.invoke(cmd)[0]
+                self.assertIn(b'feat: add svc', raw)
+                want = raw.replace(b'Fictional Developer', b'[name]').replace(b'Imaginary Committer', b'[name]')
+                want = want.replace(b'demo@example.invalid', b'[email]').replace(b'commit@example.invalid', b'[email]')
+                want = want.replace(b'04:05:06 +0930', b'18:35:06 +0000').replace(b'2031-02-03 ', b'2031-02-02 ')
+                want = want.replace(b'07:08:09+05:45', b'01:23:09+00:00').replace(b'07:08:09 +0545', b'01:23:09 +0000')
+                want = want.replace(b' +0930', b' +0000').replace(b' +0545', b' +0000')
+                self.assertEqual(self.displayed(cmd), (want, b''))
+
+    def test_unrecognized_git_consumers_do_not_release_identity(self):
+        for cmd in ("x=$(git log -1 --format='%an'); printf '%s\\n' \"$x\"",
+                    "git log --format='%an|%ad|%s' | awk '{print $0}'",
+                    "git log --format='%an|%ad|%s' | awk '{print $0, $0}'",
+                    "echo $(git log --format='%an|%ad|%s'; git log --format='%an|%ad|%s')",
+                    "git branch --format='%(authorname)' | sed -n '1p'",
+                    "f='%an %ad'; git log --format=\"$f\" | head -1",
+                    "echo prep; git reflog --format='%gn %gi %ci' | cat",
+                    "git log --format='%an' | awk '{print}' >&2",
+                    "cmd=git; $cmd log --format='%an %ai'"):
+            with self.subTest(cmd=cmd):
+                data = b''.join(self.displayed(cmd))
+                self.assertTrue(data.strip())
+                self.assertNotRegex(data, rb'Fictional|Imaginary|0930|0545')
+
+    def test_unmarked_dates_do_not_suppress_email_filter(self):
+        for cmd in ("git log --format='%ae|%ai|%ci|%s' | sort", "git reflog --date=iso --format='%gd %gs' | sort"):
+            data = self.displayed(cmd)[0]
+            self.assertIn(b'feat: add svc', data)
+            self.assertIn(b'01:23:09 +0000', data)
+            self.assertNotRegex(data, rb'example.invalid|0930|0545')
+        stamp = '2031-02-03 04:05:06 +0930'
+        converted = '2031-02-02 18:35:06 +0000'
+        for fmt, expected in (('%s|%ai', stamp + '|' + converted), ('%ai|%s', converted + '|' + stamp)):
+            stream = policy.OutputFilter("git log --format='" + fmt + "' | sort", ENV).stream(1)
+            self.assertEqual(stream.feed((stamp + '|' + stamp).encode(), eof=True), expected.encode())
+
+    def test_ref_pipe_does_not_make_metadata_into_file_text(self):
+        for pipe in ('cat', 'sort'):
+            cmd = "git branch --format='%(committername)' | " + pipe + '; cat a.py'
+            data = self.displayed(cmd)[0]
+            self.assertNotIn(b'Imaginary Committer', data)
+            self.assertTrue(data.endswith((self.repo / 'a.py').read_bytes()))
+
+    def test_substitution_and_adjacent_redirection_leave_file_reads_intact(self):
+        for before in ('echo "on $(git branch --show-current)"', 'v=$(printf "$(printf ok)")',
+                       'v=$(echo "before; cat a.py; after")', 'echo ok > copy; echo again >> copy'):
+            cmd = before + "; cat a.py; sed -n '3p' a.py; git show HEAD:svc.py; echo password=fiction"
+            self.assertEqual(self.displayed(cmd)[0], self.invoke(cmd)[0].replace(b'password=fiction', b'password=[redacted]'))
+        for cmd in ('s=$(cat a.py); echo "$s"', 'echo "$(printf password=fiction)"',
+                    "echo $(printf 'password=fiction'); cat app.log",
+                    'echo password=fiction > copy; cat ./copy',
+                    'echo password=fiction >> copy; cat copy',
+                    'echo password=fiction > "copy"; cat copy',
+                    'echo password=fiction > copy; for f in copy; do cat "$f"; done'):
+            self.assertNotRegex(self.displayed(cmd)[0], rb'fict_password_782|fiction|fixture')
+
+    def test_literal_filename_substitutions_only(self):
+        for reader in ('cat "$(printf svc.py)"', """sed -n '1,2p' "$(printf '%s' svc.py)" """,
+                       'git show "HEAD:$(printf svc.py)"', 'git show "HEAD:svc.py"'):
+            cmd = 'echo "BR=$(git branch --show-current)"; ' + reader + '; echo password=fiction'
+            self.assertEqual(self.displayed(cmd)[0], self.invoke(cmd)[0].replace(b'password=fiction', b'password=[redacted]'))
+        for arg in ('$(printf app.log)', '$(echo app.log)', '$(printf %s app.log)'):
+            self.assertNotIn(b'fixture', self.displayed('cat "' + arg + '"; echo ok')[0])
+
     def test_f01_preserve_only_displayed_files(self):
         for cmd in ('for f in a.py b.txt; do echo "## $f"; cat "$f"; done',
                     'for f in a.py b.txt; do echo "## $f"; cat -n "$f"; done',
@@ -188,6 +305,42 @@ private String password;
 "password": { "type": "string", "minLength": 12 }
 function login(user: string, password: string): Promise<Token>
 error TS2322: Type '{ token: string; user: User; }' is not assignable to type 'Session'.""")
+
+    def test_arbitrary_key_prefixes_and_nonsecret_references(self):
+        keys = ('MASTER_KEY DEPLOY_KEY APP_KEY SERVICE_ROLE_KEY AES_KEY ssh_key cloudSyncKey '
+                'blobSigningKey XMLKey mobile-key keyboardKey app.service.key shipperKEY MASTERKEY tenantkey').split()
+        self.compare(json.dumps(dict.fromkeys(keys, 'fiction_782')))
+        self.compare('\n'.join(f'\033[32m{k}\033[0m{sep}"fiction_782" retry=1'
+                               for k in keys for sep in ('=', ': ', '：', ' ')))
+        self.compare('--master-key fiction_782 --console-key=fiction_782 --rotate-key "fiction_782"')
+        self.compare('primary_key=id sort_key=created_at foreign_key=order_id partition_key: user_id '
+                     'cache_key: orders:page:2 key=42 KEY_COUNT=5 public_key_path=./id.pub monkey=fruit')
+        self.compare('{"sortKey":"created_at","foreign_key":"order_id","cache_key":"orders:page:2","key":42}')
+        self.compare('cache_key=fiction_782 primary_key=fiction_782')
+        self.compare('cache_key=slot.87 cacheKey: ledger.items.832 column_key: item_id')
+        self.compare('{"cacheKey":"catalog/view/299","count":3}')
+
+    def test_diagnostic_words_do_not_exempt_credentials(self):
+        self.compare("""ℹ pass 2
+# pass 12
+pass=10 fail=2
+{"pass":12,"fail":0}
+PASS src/a.test.js
+auth 200
+jwt: enabled
+SyntaxError: Unexpected token '}' at line 7
+Invalid token at position 14
+Password updated for order 12
+Password updated successfully
+Password updated SMTP_PASS=fiction_782 id=303
+Unexpected token end
+password must be at least 8 characters
+PASS src/main.test.ts SMTP_PASS=fiction_782
+ℹ pass 12 jwt=fiction_782
+auth 401 password is fiction_782
+pass=fiction_782 fail=2
+{"pass":"fiction_782","fail":0}
+password is fiction_782 jwt=fiction_782""")
 
     def test_f20_explicit_credentials(self):
         self.compare("""CREATE USER demo IDENTIFIED BY 'fiction_782';

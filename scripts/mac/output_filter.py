@@ -230,6 +230,8 @@ def producer(args, *, nested=False):
             if any(re.search(r'(?i)\.(?:extraheader|password|token|secret|helper)$', arg) for arg in args):
                 return 'private'
             return 'config'
+        if sub == 'branch' and any(arg.startswith('--format') for arg in args):
+            return 'trace'  # Custom rows can include identities, even alongside a file viewer.
         if sub in ('remote', 'rev-parse', 'worktree', 'status', 'branch', 'ls-files'):
             return 'paths'
     if name in ('realpath', 'readlink', 'ls', 'stat') and any(
@@ -540,32 +542,20 @@ def output_kind(command, *, nested=False):
 
 
 class GitDates:
-    """Localize Git display metadata only. Resolve the VPS zone once per result."""
+    """Only Git display metadata uses a fixed offset. Never consult host defaults."""
     days = 'Mon Tue Wed Thu Fri Sat Sun'.split()
     months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
 
-    def __init__(self, environ, command):
-        self.target_zone = environ.get('TZ')
-        self.zone = None
+    def __init__(self, command=''):
         self.epochs = {}
         # Custom subjects and bodies can themselves look like a Date: header.
-        # Only consume an explicit timestamp prefix in a mixed subject format.
         self.subject = re.search(r'%[sbBf]', command)
-        self.prefix = re.search(r'(%[hH] )?%[ac][dDiI] %s\b', command) if self.subject else None
-
-    def target(self):
-        if self.zone is None:
-            from zoneinfo import ZoneInfo
-            try:
-                self.zone = ZoneInfo(self.target_zone)
-            except (KeyError, OSError, TypeError, ValueError):
-                self.zone = False
-        if not self.zone:
-            raise ValueError('invalid VPS zone')
-        return self.zone
+        fields = list(re.finditer(r'%[ac][dDiI]|%g[dD]', command))
+        self.date_fields = len(fields)
+        self.dates_last = bool(self.subject and fields and self.subject.start() < fields[0].start())
 
     def local(self, value):
-        from datetime import datetime
+        from datetime import datetime, timezone
         # Avoid locale-dependent strptime. Git uses English weekday/month names.
         fields = value.split()
         if len(fields) == 6:
@@ -575,12 +565,15 @@ class GitDates:
                 _, month, day, clock, year, offset = fields
             value = f'{year}-{self.months.index(month)+1:02}-{int(day):02}T{clock}{offset}'
         elif fields[0].isdigit():
-            return datetime.fromtimestamp(int(fields[0]), self.target())
+            return datetime.fromtimestamp(int(fields[0]), timezone.utc)
         else:
             value = value[:10] + 'T' + value[11:].replace(' ', '')
         if value[-3] != ':':
             value = value[:-2] + ':' + value[-2:]
-        return datetime.fromisoformat(value).astimezone(self.target())
+        stamp = datetime.fromisoformat(value)
+        if stamp.tzinfo is None:
+            raise ValueError('offset missing')
+        return stamp.astimezone(timezone.utc)
 
     def convert(self, value):
         try:
@@ -606,13 +599,21 @@ class GitDates:
     def history(self, line):
         if not ('+' in line or '-' in line):
             return line
-        if self.subject and not self.prefix:
+        if self.date_fields:
+            # A consumer (sort, tee) must see the original Git bytes.
+            # Limit conversion to the requested fields, not subject text.
+            matches = list(re.finditer(self.stamp, line))
+            if len(matches) > self.date_fields and self.subject:
+                matches = matches[-self.date_fields:] if self.dates_last else matches[:self.date_fields]
+            chunks, cursor = [], 0
+            for match in matches:
+                chunks.extend((line[cursor:match.start()], self.convert(match[0])))
+                cursor = match.end()
+            return ''.join(chunks) + line[cursor:]
+        if self.subject:
             return line
         lead = r'(?:(?:AuthorDate|CommitDate|Date):[ \t]+)?'
         tail = r'[ \t\r\n]*'
-        if self.prefix:
-            lead = r'[a-f0-9]{4,64} ' if self.prefix[1] else ''
-            tail = r' [^\n]*\n?'
         match = re.fullmatch('(' + lead + ')(' + self.stamp + ')(' + tail + ')', line)
         if match:
             return match[1] + self.convert(match[2]) + match[3]
@@ -676,15 +677,19 @@ def address(value):
 # Cache bounded, repeated field names only. No log records or field values.
 @lru_cache(maxsize=256)
 def field_mask(name, network):
-    name = KEY_NAMES.get(name, name).rsplit('.', 1)[-1]
+    qualified = KEY_NAMES.get(name, name)
+    name = qualified.rsplit('.', 1)[-1]
     if name.endswith(('密码', '口令', '令牌', '密钥', '授权码')):
         return '[redacted]'
     if name == 'PWD':
         return 'pwd'
     # Split both sides of acronyms (dbJWT, SMTPPassword). Only a complete
-    # terminal word counts: bypass, token_count and cache_key are ordinary data.
+    # terminal word counts: bypass and token_count are ordinary data.
     key = re.sub(r'([A-Z])([A-Z][a-z])', r'\1_\2', name)
     key = re.sub(r'([a-z0-9])([A-Z])', r'\1_\2', key).lower().replace('-', '_')
+    if (key == 'key' and '.' in qualified) or len(key) > 3 and key.endswith('key'):
+        # Ordinary column/cache references are checked against their values.
+        return '[redacted]'
     if key in ('pgpassword', 'sid', 'login_user') or re.search(
                  r'(?:^|_)(?:token|jwt|auth|pass|pwd|password|passwd|secret|(?:auth|authorization)_?code|'
                  r'(?:api|private|access|encryption|signing|secret|auth|cipher|crypto|encrypted)_?key|'
@@ -709,6 +714,25 @@ def field_mask(name, network):
         return '[location]'
     if key in ('origin', 'query', 'address', 'cwd', 'home', 'pwd', 'tmpdir', 'path', 'url'):
         return key
+
+
+def ordinary_value(name, value):
+    """Do not exempt all values of an overloaded field, e.g. pass or cache_key."""
+    if name.lower() == 'pass':
+        return type(value) is int and value >= 0
+    if not isinstance(value, str) or not name.lower().endswith('key'):
+        return False
+    role = name.lower().replace('-', '_').replace('.', '_')
+    if role in ('cache_key', 'cachekey'):
+        return bool(re.fullmatch(r'[\w-]+(?:[.:/][\w-]+)+', value))
+    if role.replace('_', '') in ('primarykey', 'sortkey', 'foreignkey', 'partitionkey', 'columnkey'):
+        return bool(re.fullmatch(r'[a-z][a-z_]{0,62}', value))
+    if not role.endswith('_key') and not re.search(r'[a-z0-9]K|[A-Z]Key$', name) and not name.isupper():
+        # A lower-case suffix alone (e.g. "monkey") needs a credential-shaped
+        # value. Keep the earlier explicit, undelimited key families strict.
+        if not re.search(r'(?:api|private|access|encryption|signing|secret|auth|cipher|crypto|encrypted)key$', role):
+            return bool(re.fullmatch(r'[a-zA-Z]{1,8}', value))
+    return False
 
 
 def masked_string(key, value, environ):
@@ -799,7 +823,7 @@ def structured(text, environ, decoder, state, depth=0):
                 continue
             value, end = decoder.raw_decode(text, start)
             if rule.startswith('['):
-                if value is None or isinstance(value, bool) or value == '':
+                if value is None or isinstance(value, bool) or value == '' or ordinary_value(name, value):
                     continue
                 shown = rule
             elif isinstance(value, str):
@@ -843,6 +867,8 @@ def python_record(text, environ, decoder, state):
                 if not isinstance(key, ast.Constant) or not isinstance(key.value, str):
                     return None
                 shown = field_mask(key.value, network)
+                if shown == '[redacted]' and isinstance(value, ast.Constant) and ordinary_value(key.value, value.value):
+                    continue
                 if not shown:
                     if key.value.lower() not in ('code', 'example', 'sample', 'source'):
                         pending.append(value)
@@ -1220,9 +1246,13 @@ def field_spans(line, spans):
             continue
         left, right = item.span(item.lastindex)
         raw = line[left:right]
-        if not raw:
+        if not raw or shown == '[redacted]' and ordinary_value(key, raw):
             continue
         if item.lastindex == 3:
+            if name == 'pass' and raw.isdecimal() and re.search(r'(?i)\bfail(?:ed)?\s*[:=]\s*\d+', line):
+                continue
+            if name == 'jwt' and ':' in match[0] and raw.lower() in ('enabled', 'disabled'):
+                continue
             if match[0][-1].isspace() and re.match(r'(?:status|retry|retries|order|order_id|elapsed|ok)=', raw):
                 continue
             if (raw in STATUS_TEXT or line.startswith(('created successfully', 'not found'), left)
@@ -1504,6 +1534,27 @@ def has_space_key(lower):
     return '\t' in lower or ' ' in lower and any(word in lower for word in SPACE_HINTS)
 
 
+def diagnostic_label(line, field, name, raw):
+    """Only exempt a status phrase, never another credential later on the line."""
+    if len(field[0].split()) != 1:  # "password is ..." explicitly supplies a value
+        return False
+    label = name.lower()
+    if label == 'pass':
+        return (raw.isdecimal() or name == 'PASS' and
+                bool(re.fullmatch(r'(?:[\w.@+-]+/)*[\w.-]+\.(?:[cm]?[jt]sx?|py|go|rb|rs|java)', raw)))
+    if label == 'auth':
+        return bool(re.fullmatch('[1-5][0-9]{2}', raw))
+    if label == 'token':
+        before = line[max(0, field.start() - 16):field.start()].lower().rstrip()
+        return (before.endswith('unexpected') and (raw == 'end' or len(raw) == 1 and not raw.isalnum()) or
+                before.endswith(('invalid', 'unexpected')) and raw == 'at' and
+                bool(re.match(r'\s+(?:position|line|column)\s+\d+', line[field.end(field.lastindex):])))
+    if label == 'password':
+        return bool(re.match(r'(?i)(?:updated(?:\s+|$)|must\s+(?:be|contain|have|match)\b)',
+                             line[field.start(field.lastindex):]))
+    return False
+
+
 def diagnostic_spans(line, spans, lower):
     if 'identified' in lower or 'insert' in lower:
         sql_spans(line, spans)
@@ -1535,7 +1586,8 @@ def diagnostic_spans(line, spans, lower):
                     name.lower() != 'bearer' and field_mask(name, False) not in ('[redacted]', 'identity')):
                 continue
             raw = field[field.lastindex]
-            if (raw in STATUS_TEXT or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
+            if (raw in STATUS_TEXT or ordinary_value(name, raw) or diagnostic_label(line, field, name, raw)
+                    or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
                     or field.lastindex == 3 and raw.lower() in ('as', 'from', 'null', 'desc', 'asc')
                     and re.compile(r'\b(?:select|order by)\b').search(lower, 0, field.start())
                     or raw.startswith(('ORD-', '--')) or raw in ('=', 'authentication', 'failed')
@@ -1703,7 +1755,7 @@ def display_text(text, environ, kind, command='', *, records=True, state=None):
     if kind in ('history', 'blame', 'config'):
         dates = state.get('dates')
         if dates is None:
-            dates = GitDates(environ, command)
+            dates = GitDates(command)
             state['dates'] = dates
     paths = path_matcher(environ, text, state)
     mail = re.compile(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+')
@@ -1805,6 +1857,47 @@ GIT_FIELDS = (b'Author:', b'Commit:', b'Committer:', b'Tagger:', b'Date:', b'Aut
               b'author ', b'committer ', b'tagger ')
 
 
+def shell_surface(cmd):
+    """Hide $(...) without moving offsets. Never edit inside captured shell data."""
+    if '$(' not in cmd:
+        return cmd
+    masks, stack, quote = [], [], ''
+    i = 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == '\\' and quote != "'":
+            i += 2
+            continue
+        if quote != "'" and cmd.startswith('$(', i):
+            stack.append((i, quote))
+            quote = ''
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = ''
+        elif c in ("'", '"'):
+            quote = c
+        elif c == '#' and (i == 0 or cmd[i-1] in ' \t\n;|&('):
+            i = cmd.find('\n', i)
+            if i < 0:
+                break
+            continue
+        elif stack and c == ')':
+            start, quote = stack.pop()
+            if not stack:
+                masks.append((start, i+1))
+        elif stack and (c == '(' or cmd.startswith(('case ', 'case\n'), i)):
+            return None
+        i += 1
+    if quote or stack:
+        return None
+    result = list(cmd)
+    for start, end in masks:
+        result[start:end] = '\0' * (end - start)
+    return ''.join(result)
+
+
 def simple_parts(cmd):
     """Source offsets for foreground statements. Never re-quote shell arguments."""
     start = 0
@@ -1813,7 +1906,8 @@ def simple_parts(cmd):
             continue
         part = cmd[start:sep.start()]
         if part.strip():
-            yield start, part
+            prefix = re.match(r'\s*(?:(?:then|else|elif|do|if|while|until|!|\{)[ \t]+)*', part)
+            yield start + prefix.end(), part[prefix.end():]
         start = sep.end()
 
 
@@ -1824,6 +1918,8 @@ def viewer(part, loop):
     """Only literal file reads, never stdin, substitutions or arbitrary programs."""
     if loop and re.fullmatch(r'(?:cat(?: +-n)?|nl +-ba) +"\$' + re.escape(loop) + '"', part):
         return True
+    if part.startswith(('git ', '/usr/bin/git ')):
+        part = re.sub(r"""( show )(['"])([\w~^./-]+:[\w./+-]+)\2$""", r'\1\3', part)
     path = r"""(?!['"]?-)(?:[\w./+-]+|'[\w./+ -]+'|"[\w./+ -]+")"""
     if not re.fullmatch(
             r'(?:(?:/bin/)?cat(?: +-[nb]+)?|(?:/usr/bin/)?nl(?: +-b[at])?'
@@ -1833,14 +1929,33 @@ def viewer(part, loop):
     return not re.search(r"""(?:^|[\s:'"])(?:-|/dev/\S+)(?:$|[\s'"])|[.](?:log|jsonl)(?:$|[\s'"])""", part, re.I)
 
 
-def mark_readers(cmd):
+def mark_readers(cmd, surface):
     """Separate final stdout of file viewers using Bash builtins, never a new process."""
     reads, loop = [], None
-    for offset, part in simple_parts(cmd):
+    generated = set()
+    for offset, part in simple_parts(surface):
         stripped = part.strip()
+        pos = offset + part.index(stripped)
+        if '\0' in stripped and re.match(r'(?:/(?:usr/)?bin/)?(?:cat|nl|sed|git) ', stripped):
+            # A literal filename printed by a shell builtin is knowable
+            # without evaluating a substitution. Only classify, never edit it.
+            original = cmd[pos:pos+len(stripped)]
+            stripped = re.sub(r"""\$\((?:echo|printf(?: +['"]?%s['"]?)?) +(['"]?)([\w./+][\w./+-]*)\1\)""",
+                              r'\2', original)
+            if '$(' in stripped:
+                stripped = part.strip()
         syntax = re.sub(QUOTED_OR_ESCAPED, '', stripped)
-        if re.search(r'[&<>]|(?:^|\s)(?:trap|set +-.*x)\b', syntax.replace('2>/dev/null', '').replace('>&2', '')):
+        if re.search(r'[&<]|(?:^|\s)(?:trap|set +-.*x)\b', syntax.replace('2>/dev/null', '').replace('>&2', '')):
             return cmd, None
+        # Reading back a redirected diagnostic is still displaying program
+        # output. Treat unknown targets conservatively, including in loops.
+        redirects = re.sub(QUOTED_OR_ESCAPED, '\0', stripped).replace('>&2', '') if '>' in syntax else ''
+        if '>' in redirects:
+            targets = re.findall(r'>>?\s*([\w./+-]+)(?=\s|$)', redirects)
+            if loop or len(targets) != len(re.findall('>>?', redirects)):
+                return cmd, None
+            generated.update(os.path.basename(path) for path in targets if path != '/dev/null')
+            continue
         if stripped.startswith('for '):
             header = re.fullmatch(r'for +([A-Za-z_]\w*) +in +([\w./+-]+(?: +[\w./+-]+)*)', stripped)
             if loop or not header or not viewer('cat ' + header[2], None):
@@ -1849,13 +1964,14 @@ def mark_readers(cmd):
         elif stripped == 'done':
             loop = None
         else:
-            if stripped.startswith('do '):
-                stripped = stripped[3:].lstrip()
             if loop and re.search(r'\b' + re.escape(loop) + r'\+?=', stripped):
                 loop = None
+            if generated and (loop or any(os.path.basename(path) in generated
+                                          for path in re.findall(r'[\w./+-]+', stripped))):
+                continue
             if viewer(stripped, loop):
-                reads.append(offset + part.index(stripped))
-            elif '|' in stripped:
+                reads.append(pos)
+            elif '|' in stripped and '\0' not in part:
                 # Mark the last reader, never the producer feeding the pipe.
                 source, _, end = stripped.partition('|')
                 if viewer(source.strip(), loop) and re.fullmatch(SED_RANGE, end.lstrip()):
@@ -1874,6 +1990,56 @@ def mark_readers(cmd):
     return prelude + cmd, b'\036' + nonce.encode()
 
 
+# git-log uses %xNN, while for-each-ref and branch use %NN. Only an
+# explicitly selected field is metadata: never search the subject for dates.
+GIT_FIELD = r'%%|%[ac][nNeEdDiI]|%g[nNeEdD]'
+REF_FIELD = r'%%|%\(\*?(author|committer|tagger|creator)(name|email|date)?(:[\w,-]+)?\)'
+FORMAT = r"""--(?:format|pretty)(?:=|[ \t]+)(?:t?format:)?('[^'\n]+'|"[^"\n]+"|[^\s;|>&)]+)"""
+GIT_DISPLAY = (
+    r'(?:command +)?(?:/usr/bin/)?git(?: +(?:--no-pager|-C +(?:[\w./+-]+|"[^"\n]+"|\x27[^\x27\n]+\x27)))* +'
+    r'(?P<sub>log|show +-s|reflog(?: +show)?|for-each-ref|branch)'
+    r'(?P<before>(?: +[\w./~^:=,@+-]+)*) +(?P<option>' + FORMAT + ')'
+    r'(?P<after>(?: +[\w./~^:=,@+-]+)*)'
+    r'(?P<pipe>(?: *\| *(?:(?:/usr/bin/)?(?:head|tail)(?: +-(?:n *)?\d+)?|(?:/bin/)?cat))*)'
+    r'(?: +1?>&2)?\s*')
+
+
+def git_format(fmt, refs, tag):
+    """Mark only single-record templates. An unrecognized identity fails closed."""
+    if refs:
+        rest = re.sub(REF_FIELD, '', fmt)
+        if '%' in re.sub(r'%(?:[2-7][a-fA-F0-9]|09|\(contents:subject\)|\((?:refname|objectname|HEAD|subject|upstream|'
+                         r'objecttype|parent|tree|symref)(?::(?:short(?:=\d+)?|subject|track))?\))', '', rest):
+            return None
+
+        def ref(m):
+            if m[0] == '%%':
+                return m[0]
+            if m[2] == 'name':
+                return '%5bname%5d'
+            if m[2] == 'email':
+                return '%5bemail%5d' if 'trim' in (m[3] or '') else '<%5bemail%5d>'
+            return tag + m[0] + tag
+
+        return re.sub(REF_FIELD, ref, fmt)
+    if '%' in re.sub(r'%(?:[ac][nNeEdDiIrts]|g[nNeEdDsS]|[hHsdDfpPtT]|x(?:09|[2-7][a-fA-F0-9])|%)', '', fmt):
+        return None
+
+    def field(match):
+        code = match[0]
+        if code == '%%':
+            return code
+        if code[2] in 'nNeE':
+            return '%x5b' + ('name' if code[2] in 'nN' else 'email') + '%x5d'
+        return tag + code + tag
+
+    return re.sub(GIT_FIELD, field, fmt)
+
+
+def sensitive_format(fmt):
+    return re.search(r'%(?:[acg][nNeEdD]|[ac][iI]|\(\*?(?:author|committer|tagger|creator))', fmt)
+
+
 class OutputFilter:
     """A command can select a metadata formatter, never opt out on parse failure."""
     def __init__(self, command, environ):
@@ -1886,15 +2052,25 @@ class OutputFilter:
         # A shell variable or function can separate git from a subcommand.
         # Command words are hints only; require a matching record on the wire.
         self.git_headers = bool(re.search(
-            r'(?:^|[\s;|&=$"\x27/])(?:git|log|show|whatchanged|reflog|blame|shortlog|format-patch|cat-file|commit)\b',
+            r'(?:^|[\s;|&=$("\x27/])(?:git|log|show|whatchanged|reflog|blame|shortlog|format-patch|cat-file|commit)\b',
             command))
-        self.history = self.git_headers and re.search(r'(?<![\w.])(?:log|show|whatchanged|reflog)\b', command)
+        self.history = self.git_headers and re.search(
+            r'(?<![\w.])(?:log|show|whatchanged|reflog|for-each-ref|branch)\b', command)
         self.pretty = self.history and re.search(
             r"""%[hH](?: +|%x09|[\t|])%([ac])[nN]( +<%[ac][eE]>)?(?:( +|%x09|[\t|])(%[ac][dDiI]|%s))?(?=['"\s;|&]|$)""", command)
         # A pipeline must receive the original bytes. At its output only
         # accept a delimited name/email/date/subject with a verifiable date.
-        self.pipe_history = self.history and re.search(
-            r"""--(?:format|pretty)=['"]%[ac][nN]\|%[ac][eE]\|%[ac][dDiI]\|%s['"]\s*\|""", command)
+        self.unmarked = {}
+        if self.history and ('--format' in command or '--pretty' in command):
+            for option in re.finditer(FORMAT, command):
+                fmt = option[1]
+                if sensitive_format(fmt) or not fmt.startswith("'") and ('$' in fmt or '\x60' in fmt):
+                    self.unmarked[option.start()] = fmt
+        if self.unmarked and kind == 'history' and any('$' in fmt or '\x60' in fmt for fmt in self.unmarked.values()):
+            kind = 'named-history'
+        self.pipe_history = bool(self.unmarked) and re.search(
+            r"""--(?:format|pretty)=['"]%[acg][nN]\|(?:%[acg][eE]\|)?%[ac][dDiI]\|%s['"]""", command)
+        self.count_names = bool(self.unmarked) and re.search(r'\|\s*(?:/usr/bin/)?uniq\s+(?:-c|--count)\b', command)
         self.filtered_patch = kind == 'file-metadata' and self.history and re.search(
             r'\|\s*(?:grep|rg|tail|sort)\b', command)
         self.git_tag = self.file_tag = None
@@ -1928,26 +2104,40 @@ class OutputFilter:
         files = self.stdout in RUNTIME_KINDS and re.search(r'\b(?:cat|nl|sed|show)\s', cmd)
         if not (files or git) or len(cmd) > 16384:
             return cmd
-        if any(token in cmd for token in ('<<', '$(', '\x60', '<(', '>(', '&>', '|&')):
+        if any(token in cmd for token in ('<<', '\x60', '<(', '>(', '&>', '|&', '$\x27', '\x5c\n')):
+            return cmd
+        surface = shell_surface(cmd)
+        if surface is None:
             return cmd
         # Unbalanced constructs can make a command-looking string data.
-        plain = re.sub(QUOTED_OR_ESCAPED, '', cmd)
+        plain = re.sub(QUOTED_OR_ESCAPED, '', surface)
         if re.search(r"""['"()\\]|(?:^|[\s;])(?:exec|function|eval)\b""", plain):
             return cmd
         # A redirect or pipe on a whole group also consumes its inner
         # commands. Never insert display markers into that data path.
-        if re.search(r'(?:^|[;\s])(?:done|fi|esac|})[ \t]*(?:\d*>|[|&](?![|&]))', plain):
+        targets = re.sub(r'(?<!\S)1?>&2(?=\s*(?:[;\n]|$))', '', plain)
+        if re.search(r'(?:^|[;\s])(?:done|fi|esac|})[ \t]*(?:\d*>|[|&](?![|&]))', targets):
             return cmd
         if git:
-            cmd = self.mark_git(cmd)
+            cmd = self.mark_git(cmd, surface)
         if files:
-            cmd, self.file_tag = mark_readers(cmd)
+            cmd, self.file_tag = mark_readers(cmd, shell_surface(cmd) if self.git_tag else surface)
         return cmd
 
-    def mark_git(self, cmd):
+    def mark_git(self, cmd, surface):
         tag = os.urandom(8).hex() + ':'
         edits = []
-        for offset, part in simple_parts(cmd):
+        marked_formats = set()
+        revision = None
+        for offset, part in simple_parts(surface):
+            if part.startswith('for '):
+                header = re.fullmatch(r'for +([A-Za-z_]\w*) +in(?: +[\w./][\w./~^+-]*)+', part.rstrip())
+                revision = header[1] if header and not re.search(r'\b' + header[1] + r'\+?=', surface) else None
+            elif part.rstrip() == 'done':
+                revision = None
+            elif revision and part.startswith(('git ', '/usr/bin/git ')):
+                # Validate the loop bounds, retaining the original argument and offsets.
+                part = re.sub(r'(?<= )"\$' + revision + r'"(?=\s|$)', lambda m: 'X' * len(m[0]), part)
             # Protect only the actual oneline subjects. A log that happens
             # to start with a hexadecimal identifier is still a log.
             if '--oneline' in part and '--format' not in part and '--pretty' not in part:
@@ -1958,47 +2148,50 @@ class OutputFilter:
                     edits.append((offset + oneline.start(1), offset + oneline.end(1),
                                   "--format='" + tag + "%h %s" + tag + "'"))
                 continue
-            direct = re.fullmatch(
-                r'\s*(?:/usr/bin/)?git(?: +-C +[\w./-]+)* +(?:log|show +-s)'
-                r'(?: +(?:-\d+|--max-count=\d+|--all|--no-merges|--reverse|--date=[\w-]+))*'
-                r' +--(?:format|pretty)=(?:t?format:)?'
-                r"""(?P<fmt>'[^'\n]+'|"[^"$\n]+"|[%\w.-]+)"""
-                r'(?: +(?:-\d+|--max-count=\d+|--date=[\w-]+|HEAD[\w~^.-]*))*(?: +1?>&2)?\s*', part)
+            direct = re.fullmatch(GIT_DISPLAY, part)
             if not direct:
                 continue
-            fmt = direct['fmt']
+            options = direct['before'] + direct['after']
+            if any(arg.startswith('-') and not re.fullmatch(
+                    r'-\d+|-n\d*|-a|-r|--(?:max-count=\d+|count=\d+|all|no-merges|reverse|date=[\w-]+|'
+                    r'sort=-?[\w:]+|list|no-color|no-decorate|walk-reflogs)', arg) for arg in options.split()):
+                continue
+            item = re.fullmatch(FORMAT, direct['option'])
+            fmt = item[1]
+            if not sensitive_format(fmt) or '\0' in fmt or fmt.startswith('"') and ('$' in fmt or '\\' in fmt):
+                continue
+            if (direct['pipe'] and self.stdout == 'named-history' and self.pipe_history
+                    and self.pipe_history[0] == direct['option']
+                    and re.search(r'%[acg][eE]', fmt)):
+                continue  # Already unambiguous, no need for field markers.
             quoted = fmt.startswith(("'", '"'))
             if quoted:
                 fmt = fmt[1:-1]
-            pos = offset + direct.start('fmt') + quoted
+            elif not re.fullmatch(r'[%\w.:,+-]+', fmt):
+                continue
+            start = offset + direct.start('option')
+            pos = start + item.start(1) + quoted
             prefix = re.match('t?format:', fmt)
             if prefix:
                 pos += prefix.end()
                 fmt = fmt[prefix.end():]
-            if not re.search(r'%[ac][nNeEdDiI]', fmt) or '%' in re.sub(
-                    r'%(?:[ac][nNeEdDiIr]|[hHsdD]|x(?:09|[2-7][a-fA-F0-9])|%)', '', fmt):
-                continue
-
-            def field(match):
-                code = match[0]
-                if code[1] not in 'ac':
-                    return code
-                if code[2] in 'nNeE':
-                    return '%x5b' + ('name' if code[2] in 'nN' else 'email') + '%x5d'
-                return tag + code + tag
-
-            edits.append((pos, pos + len(fmt), tag + re.sub(r'%%|%[ac][nNeEdDiI]', field, fmt) + tag))
+            marked = git_format(fmt, direct['sub'] in ('branch', 'for-each-ref'), tag)
+            if marked is not None:
+                edits.append((pos, pos + len(fmt), tag + marked + tag))
+                marked_formats.add(start)
         if edits and sum(len(marked) for _, _, marked in edits) <= 32768:
             self.git_tag = tag.encode()
+            for pos in marked_formats:
+                self.unmarked.pop(pos, None)
             for start, end, marked in reversed(edits):
                 cmd = cmd[:start] + marked + cmd[end:]
         return cmd
 
     def stream(self, fd):
         stream = OutputStream(self, self.stdout if fd == 1 else self.stderr)
+        if self.file_tag and (fd == 1 or '>&2' in self.command):
+            return ViewerStream(self, stream)
         if fd == 1:
-            if self.file_tag:
-                return ViewerStream(self, stream)
             stream.intro = self.intro
         return stream
 
@@ -2034,7 +2227,7 @@ class ViewerStream:
             result.extend(chunk if self.reading else self.stream.feed(chunk, eof=eof or not last))
             if not last:
                 if self.reading:
-                    self.stream = OutputStream(self.policy, self.policy.stdout)
+                    self.stream = OutputStream(self.policy, self.stream.kind)
                 self.reading = not self.reading
         return bytes(result)
 
@@ -2070,8 +2263,21 @@ class OutputStream:
         self.lane = b''
         self.diff_rows = 0
         self.diff = kind == 'trace' and re.search(r'(?:^|[;&|]\s*)(?:/usr/bin/)?diff\s', policy.command)
-        self.mixed_git = policy.git_headers and (bool(policy.git_tag or policy.pretty or policy.pipe_history) or kind not in (
+        self.mixed_git = policy.git_headers and (bool(policy.git_tag or policy.pretty or policy.pipe_history
+                                                    or policy.count_names) or kind not in (
             'show', 'history', 'named-history', 'blame'))
+        self.opaque_identity = (kind in RUNTIME_KINDS or kind == 'paths') and bool(policy.unmarked)
+        self.headings = set()
+        self.branch_labels = ()
+        if self.opaque_identity:
+            for match in re.finditer(r"""(?:^|[;\n])\s*echo +(['"]?)([#\w. -]{1,80}?)\1(?=\s*(?:[;\n]|1?>&2|$))""",
+                                     policy.command):
+                self.headings.add(match[2].encode())
+            # A branch status line has a literal label and a single ref, not
+            # arbitrary text captured by the surrounding substitution.
+            self.branch_labels = tuple(m[1].encode() for m in re.finditer(
+                r'(?:^|[;\n])\s*echo +"([\w.-]{1,32}[ :=]+)\$\(git branch --show-current\)"(?=\s*(?:[;\n]|$))',
+                policy.command))
         self.path_query = kind == 'file-metadata' and re.search(
             r'\b(?:realpath|readlink|ls|which|dirname|du|stat|rev-parse|worktree)\b', policy.command)
         self.pwd = kind == 'file-metadata' and re.search(r'\bpwd\b', policy.command)
@@ -2129,7 +2335,7 @@ class OutputStream:
                 date = re.search(re.escape(sep) + '(' + GitDates.stamp + ')$', value)
                 if date:
                     if 'dates' not in self.git:
-                        self.git['dates'] = GitDates(self.policy.environ, '')
+                        self.git['dates'] = GitDates()
                     shown += sep + self.git['dates'].convert(date[1])
         return shown + end
 
@@ -2165,20 +2371,38 @@ class OutputStream:
             tail = fields.pop()
             for i in range(2, len(fields), 2):
                 if 'dates' not in self.git:
-                    self.git['dates'] = GitDates(self.policy.environ, '')
-                fields[i] = self.git['dates'].history(fields[i].decode('utf-8', 'surrogateescape')).encode(
-                    'utf-8', 'surrogateescape')
+                    self.git['dates'] = GitDates()
+                value = fields[i].decode('utf-8', 'surrogateescape')
+                identity = re.fullmatch(r'.* <[^<>]*> (\d+ [+-]\d{4})', value)
+                selector = re.fullmatch(r'(.*@\{)(' + GitDates.stamp + r')\}', value)
+                if identity:
+                    value = '[name] <[email]> ' + self.git['dates'].convert(identity[1])
+                elif selector:
+                    value = selector[1] + self.git['dates'].convert(selector[2]) + '}'
+                elif re.fullmatch(GitDates.stamp, value):
+                    value = self.git['dates'].convert(value)
+                elif re.search(OFFSET + '$', value):
+                    value = '[date]'
+                fields[i] = value.encode('utf-8', 'surrogateescape')
             if tail.strip():
                 shown = self.git_line(tail)
                 tail = self.render(tail) if shown is None else shown
             return b''.join(fields) + tail
-        if self.policy.pipe_history and plain.count(b'|') >= 3:
-            author, email, stamp, subject = plain.split(b'|', 3)
-            stamp = stamp.decode('utf-8', 'surrogateescape')
-            if author and b'@' in email and re.fullmatch(GitDates.stamp, stamp):
+        if self.policy.unmarked and self.policy.count_names:
+            row = re.fullmatch(rb'([ \t]*\d+[ \t]+)\S[^\r\n]*([\r\n]*)', plain)
+            if row:
+                return row[1] + b'[name]' + row[2]
+        if self.policy.unmarked and self.policy.pipe_history and b'|' in plain:
+            row = re.fullmatch(r'[^|]+\|(?:([^|]*@[^|]*)\|)?(' + GitDates.stamp + r')\|(.*)',
+                               plain.decode('utf-8', 'surrogateescape'), re.DOTALL)
+            if row:
+                # Unquoted shell capture can flatten several commits into
+                # one line. The next name and the previous title then touch.
+                if re.search(r'\|' + GitDates.stamp + r'\|', row[3]):
+                    return b'[identity]' + plain[len(plain.rstrip(b'\r\n')):]
                 if 'dates' not in self.git:
-                    self.git['dates'] = GitDates(self.policy.environ, '')
-                return b'[name]|[email]|' + self.git['dates'].convert(stamp).encode() + b'|' + subject
+                    self.git['dates'] = GitDates()
+                return '[name]|' + ('[email]|' if row[1] else '') + self.git['dates'].convert(row[2]) + '|' + row[3]
         if ' - %' in cmd and b' - ' in plain and re.search(r'%[hH] - %[ac][nN], %[ac]r : %s', cmd):
             # A downstream filter can change relative dates. Inspect only the
             # final row and keep the producer and its pipe byte-for-byte intact.
@@ -2274,13 +2498,20 @@ class OutputStream:
             self.header = None
         if 'blame' in cmd and re.match(rb'^\^?[a-f0-9]{4,64} +\(', plain):
             return display_text(plain.decode('utf-8', 'surrogateescape'), self.policy.environ, 'blame', state=self.git)
-        if self.policy.pretty and (not tag or '|' in cmd):
+        if self.policy.pretty and self.policy.unmarked:
             pretty = self.git_pretty(plain)
             if pretty is not None:
                 return prefix.decode() + pretty
         if 'shortlog' in cmd and re.match(rb'^[ \t]*\d+\t\S', plain):
             name = plain.decode('utf-8', 'surrogateescape')
             return re.sub(r'<[^>]*>', '<[email]>', git_identity(name, 'shortlog'))
+        if self.opaque_identity and plain.strip() and bytes(plain.rstrip(b'\r\n')) not in self.headings:
+            for label in self.branch_labels:
+                if plain.startswith(label) and re.fullmatch(rb'[\w./-]+[\r\n]*', plain[len(label):]):
+                    return None
+            # A transform or a captured variable may have discarded every
+            # delimiter. Guessing a name's word count can expose its suffix.
+            return b'[identity]' + plain[len(plain.rstrip(b'\r\n')):]
         return None
 
     def metadata(self, text):

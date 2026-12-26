@@ -1148,7 +1148,7 @@ printf keep > "$TMPDIR/marker"
             with mock.patch.object(checks.subprocess, 'run', side_effect=local_transport):
                 checks.check_tool_environment({}, dict(TZ='America/Los_Angeles', LANG='en_US.UTF-8',
                                                        LC_ALL='en_US.UTF-8', LANGUAGE='en_US:en'))
-                checks.check_mac_output({}, 'America/Los_Angeles')
+                checks.check_mac_output({})
             with mock.patch.object(checks.subprocess, 'Popen',
                                    side_effect=lambda *a, **kw: local_transport(*a, start=original_popen, **kw)):
                 checks.check_live_output({})

@@ -962,7 +962,7 @@ class Commands(Temporary):
             checks.check_result_hook(env, wrong_stage)
 
     def test_deep_requires_mac_output_before_post_hook_on_both_streams(self):
-        samples = list(checks.output_samples('UTC'))
+        samples = list(checks.output_samples())
         self.assertEqual([item[1] for item in samples[:2]], [0, 17])
         for n in range(len(samples)):
             for field in ('returncode', 'stdout', 'stderr'):
@@ -972,12 +972,12 @@ class Commands(Temporary):
                 with self.subTest(n=n, field=field), mock.patch.object(
                         checks.subprocess, 'run', side_effect=results) as run, self.assertRaisesRegex(
                             ValueError, 'Mac 回传样例 ' + str(n + 1)) as caught:
-                    checks.check_mac_output({}, 'UTC')
+                    checks.check_mac_output({})
                 self.assertNotIn('synthetic-leak', str(caught.exception))
                 self.assertEqual(run.call_args.args[0], [checks.RUN, samples[n][0]])
 
     def test_deep_runtime_fixtures_on_both_streams_and_nonzero_exit(self):
-        samples = list(checks.output_samples('UTC'))
+        samples = list(checks.output_samples())
         for cmd, _, stdout, stderr in samples[:2]:
             self.assertEqual(stdout, stderr)
             for raw, safe in checks.runtime_samples():
@@ -1001,7 +1001,9 @@ class Commands(Temporary):
                          "CREATE USER '[redacted]' IDENTIFIED BY '[redacted]';", "(id,password) VALUES (17,'[redacted]');",
                          '[password] => [redacted]', '["password"]=> string(6) "[redacted]"',
                          'Config { token: "[redacted]", retry: 3 }', 'password: Some("[redacted]")',
-                         '初始密码为[redacted]，订单号：ORD-1'):
+                         '初始密码为[redacted]，订单号：ORD-1', '--deploy-key [redacted] tenantKey=[redacted]',
+                         '{"SERVICE_ROLE_KEY":"[redacted]","pass":12,"fail":0}', 'PASS src/demo.test.js',
+                         "SyntaxError: Unexpected token '}' at line 7", 'jwt: enabled auth 200 jwt=[redacted]'):
             self.assertIn(expected, samples[0][2])
         self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
                          (1, '1c1\n< const token = "literal";\n---\n> const token = "example";\n', ''))
@@ -1014,7 +1016,7 @@ class Commands(Temporary):
         self.assertTrue(samples[-1][2].endswith(' +0000\n'))
 
     def test_deep_mixed_reader_matches_original_file_bytes_with_headings(self):
-        samples = list(checks.output_samples('UTC'))
+        samples = list(checks.output_samples())
         create = next(cmd for cmd, *_ in samples if '> a.py' in cmd)
         read, _, stdout, stderr = next(s for s in samples if s[0].startswith('echo "== a"; cat a.py; echo ---; cat b.txt'))
         self.assertTrue(stdout.startswith('== a\ndef login(user: str, password: str) -> bool:\n'))
@@ -1033,11 +1035,17 @@ class Commands(Temporary):
         self.assertEqual(result.stdout, shown.replace('[redacted]', 'fict-1').encode())
 
     def test_deep_custom_git_log_reads_only_the_generated_history(self):
-        samples = list(checks.output_samples('America/Los_Angeles'))
+        samples = list(checks.output_samples())
         create = next(cmd for cmd, *_ in samples if 'mkdir cvm-history' in cmd)
         read, code, out, err = next(s for s in samples if s[0].startswith('cd cvm-history ||'))
         self.assertIn('. ./genv.sh; test -d .git || exit 8;', read)
-        self.assertEqual((code, out, err), (17, '', '[name]\tBuild token=fict-1\t2026-07-15 01:00:00 -0700\n'))
+        self.assertEqual((code, out, err), (17, '', '[name]\tBuild token=fict-1\t2026-07-15 08:00:00 +0000\n'))
+        mixed, code, out, err = next(s for s in samples if '$(git branch --show-current)' in s[0])
+        self.assertIn('git branch --format', mixed)
+        self.assertEqual((code, err), (17, '[name]|2026-07-15 08:00:00 +0000\n'))
+        self.assertIn('password = "fict-1"\npassword=[redacted]\n[name]|', out)
+        self.assertIn('|Build token=fict-1', out)
+        self.assertEqual(next(s[1:] for s in samples if 'sort | uniq -c' in s[0]), (0, '1 [name]\n', ''))
         # A stale caller's Git setup must not redirect the fixture elsewhere.
         outside = self.root / 'elsewhere'
         env = dict(PATH=os.environ['PATH'], HOME=str(self.root), GIT_DIR=str(outside),
@@ -1057,7 +1065,7 @@ class Commands(Temporary):
         self.assertFalse(outside.exists())
 
     def test_deep_history_replay_requires_no_git_executable_or_repository(self):
-        cmd = list(checks.output_samples('UTC'))[-1][0]
+        cmd = list(checks.output_samples())[-1][0]
         result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', cmd],
                                 cwd=self.root, env={'PATH': str(self.root / 'missing')},
                                 text=True, capture_output=True, check=True)
@@ -1069,7 +1077,7 @@ class Commands(Temporary):
         with mock.patch.object(checks.subprocess, 'run', side_effect=subprocess.TimeoutExpired(
                 ['synthetic-command'], 25, output=b'synthetic-leak')), self.assertRaisesRegex(
                     ValueError, 'Mac 回传样例 1 超时') as caught:
-            checks.check_mac_output({}, 'UTC')
+            checks.check_mac_output({})
         self.assertNotIn('synthetic', str(caught.exception))
 
     def test_deep_requires_live_ready_and_clean_exit(self):

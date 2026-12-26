@@ -282,7 +282,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 }
 ```
 
-**提交时间**　命令显示和执行共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。VPS 从普通用户的 `~/.claude/settings.json` 读取时区。v1.5.0 由 Mac 过滤器按每次提交的时刻换算 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
+**提交时间**　[这里配置的 `env.TZ`](#固定-claude-会话环境)影响命令环境和新提交的默认时间。v1.5.0 的 Mac 过滤器对能识别的 Git 日期单独使用固定时区显示，不读取设备时区，不改提交记录。保留现有设置即可，升级后按[隐私隔离检查](operations.md#隐私隔离检查)复验。
 
 **Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
 

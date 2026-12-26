@@ -322,50 +322,50 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('git log --format=%ae | sort -u', self.mail)[0], '[email]')
         self.assertIsNone(self.filtered(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
 
-    def test_git_dates_follow_vps_zone_for_each_commit(self):
+    def test_git_dates_use_fixed_offset_regardless_of_tool_zone(self):
         self.zone('America/Los_Angeles')
         samples = [
-            ('Date:   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Sun Dec 20 23:18:55 2026 -0800'),
-            ('AuthorDate: 2026-07-02 10:00:00 +0800', 'AuthorDate: 2026-07-01 19:00:00 -0700'),
-            ('CommitDate: 2026-03-08T10:00:00+00:00', 'CommitDate: 2026-03-08T03:00:00-07:00'),
-            ('2026-03-08T09:59:59+00:00', '2026-03-08T01:59:59-08:00'),
-            ('2026-01-01 09:45:00 +0545', '2025-12-31 20:00:00 -0800'),
-            ('Mon, 21 Dec 2026 15:18:55 +0800', 'Sun, 20 Dec 2026 23:18:55 -0800'),
-            ('1797837535 +0800', '1797837535 -0800'),
-            ('\033[1mDate:\033[m   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Sun Dec 20 23:18:55 2026 -0800'),
+            ('Date:   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Mon Dec 21 07:18:55 2026 +0000'),
+            ('AuthorDate: 2026-07-02 10:00:00 +0800', 'AuthorDate: 2026-07-02 02:00:00 +0000'),
+            ('CommitDate: 2026-03-08T10:00:00+00:00', 'CommitDate: 2026-03-08T10:00:00+00:00'),
+            ('2026-03-08T09:59:59+00:00', '2026-03-08T09:59:59+00:00'),
+            ('2026-01-01 09:45:00 +0545', '2026-01-01 04:00:00 +0000'),
+            ('Mon, 21 Dec 2026 15:18:55 +0800', 'Mon, 21 Dec 2026 07:18:55 +0000'),
+            ('1797837535 +0800', '1797837535 +0000'),
+            ('\033[1mDate:\033[m   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Mon Dec 21 07:18:55 2026 +0000'),
         ]
         data, expected = ['\r\n'.join(part) + '\r\n' for part in zip(*samples)]
         with mock.patch('builtins.open', wraps=open) as read:
             self.assertEqual(self.displayed('git log --format=fuller', data)[0], expected)
             self.assertEqual(sum(str(call.args[0]) == str(self.settings) for call in read.call_args_list), 0)
         self.zone('Asia/Kathmandu')
-        self.assertEqual(self.displayed('git log -1 --format=%ai', samples[4][0].replace('+0545', '+0000'))[0],
-                         '2026-01-01 15:30:00 +0545')
+        self.assertEqual(self.displayed('git log -1 --format=%ai', samples[4][0])[0],
+                         '2026-01-01 04:00:00 +0000')
         self.assertEqual(self.displayed('git log --pretty=raw', 'author Tester <x@y.test> 1797837535 +0800')[0],
-                         'author [name] <[email]> 1797837535 +0545')
+                         'author [name] <[email]> 1797837535 +0000')
 
-    def test_missing_zone_masks_only_dates_and_keeps_other_redactions(self):
+    def test_missing_zone_never_uses_the_device_default(self):
         raw = self.author + '\nDate:   Mon Dec 21 15:18:55 2026 +0800\n'
         for invalid in (None, 3, '../invalid', 'Missing/Zone'):
             self.zone(invalid)
-            self.assertEqual(self.displayed('git log -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
+            self.assertEqual(self.displayed('git log -1', raw)[0], self.masked_author + '\nDate:   Mon Dec 21 07:18:55 2026 +0000\n')
         for command in ('cat data', 'git show HEAD:sample', 'git diff', 'git log -1 #vps'):
             self.assertIsNone(self.filtered(self.event(command, raw), self.env))
 
-        self.assertEqual(self.displayed('git log -p | tail -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
+        self.assertEqual(self.displayed('git log -p | tail -1', raw)[0], self.masked_author + '\nDate:   Mon Dec 21 07:18:55 2026 +0000\n')
 
     def test_blame_offsets_keep_source_and_unix_seconds(self):
         self.zone('America/Los_Angeles')
         stamp = '2026-12-21 15:18:55 +0800'
         data = '^abc1234 (Tester  ' + stamp + ' 1) ' + stamp + '\n'
         self.assertEqual(self.displayed('git blame sample.py', data)[0],
-                         '^abc1234 ([name]  2026-12-20 23:18:55 -0800 1) ' + stamp + '\n')
+                         '^abc1234 ([name]  2026-12-21 07:18:55 +0000 1) ' + stamp + '\n')
         email = data.replace('Tester', '<' + self.mail + '>')
         self.assertEqual(self.displayed('git blame -e sample.py', email)[0],
-                         '^abc1234 (<[email]>  2026-12-20 23:18:55 -0800 1) ' + stamp + '\n')
+                         '^abc1234 (<[email]>  2026-12-21 07:18:55 +0000 1) ' + stamp + '\n')
         data = 'author-time 1797837535\nauthor-tz +0800\ncommitter-time 1797837535\ncommitter-tz +0800\n\t' + stamp
         self.assertEqual(self.displayed('git blame --porcelain sample.py', data)[0],
-                         data.replace('-tz +0800', '-tz -0800'))
+                         data.replace('-tz +0800', '-tz +0000'))
 
     def test_preserve_commit_message_and_patch_including_secret_lookalikes(self):
         source = '    ' + self.author + '\ndiff --git a/a b/a\n--- a/a\n+++ b/a\n@@ -1 +1 @@\n+' + self.sample
@@ -408,7 +408,7 @@ class BashResult(unittest.TestCase):
             raw = run('/bin/bash', '-c', cmd)
             self.assertEqual(raw.count(sample), 3)
             shown = self.displayed(cmd, raw.decode())[0].encode()
-            self.assertEqual(shown, raw.replace(sample, b'Date:   Sun Dec 20 23:18:55 2026 -0800', 1)
+            self.assertEqual(shown, raw.replace(sample, b'Date:   Mon Dec 21 07:18:55 2026 +0000', 1)
                              .replace(self.author.encode(), self.masked_author.encode(), 1))
             self.assertEqual(Path(folder, 'result.patch').read_bytes(), raw)
             self.assertEqual(run('git', 'cat-file', 'commit', commit), original)
@@ -420,13 +420,13 @@ class BashResult(unittest.TestCase):
                 data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
                 command = decide("git log -1 --format='" + fmt + "' " + commit)['command']
                 result = self.displayed(command, data)[0]
-                self.assertIn('23:18:55', result)
+                self.assertIn('07:18:55', result)
                 self.assertTrue(result.endswith(sample.decode() + '\n'))
             for fmt in ('%ai', '%aI', '%ci', '%cI', '%aD', '%ad'):
                 data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
                 result = self.displayed('git log -1 --format=' + fmt + ' ' + commit, data)[0]
-                self.assertIn('23:18:55', result)
-                self.assertIn('-0800', result.replace(':', ''))
+                self.assertIn('07:18:55', result)
+                self.assertIn('+0000', result.replace(':', ''))
 
     def test_actual_git_output_and_redirect_stay_byte_exact(self):
         with tempfile.TemporaryDirectory() as folder:

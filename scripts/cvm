@@ -556,7 +556,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    Shell 前缀、中文口令和嵌套路径脱敏，认证头后的状态码保留')
         print('OK    TSV、倒序和多行 YAML、转义 JSON 中的凭据脱敏，空值、版本号和耗时保留')
         print('OK    带前缀和减号的字段、SQL、PHP、Rust 和中文日志的凭据已脱敏，源码保持原文')
-        print('OK    临时仓库 git log 自定义格式的作者已隐藏，标题保留，时间按 VPS 时区显示')
+        print('OK    密钥字段已隐藏，测试通过数、测试文件名和语法错误提示保留')
+        print('OK    临时仓库 git log 自定义格式、管道和分支输出已隐藏署名，标题保留，时间按固定时区显示')
         print('OK    混合读文件与 diff 原文保留，诊断字段和包版本保留，残缺记录和未闭合私钥头后收到 READY')
         for stage, count in (('PreToolUse', 6), ('PostToolUse', 3), ('parallel', 3)):
             samples = result['hook_ms'][stage]
