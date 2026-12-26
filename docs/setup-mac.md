@@ -62,6 +62,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 | --- | --- |
 | 独立程序，如 Moli | `~/.local/bin`、`~/.npm-global/bin`、`~/.bun/bin`、`~/.cargo/bin`、`~/go/bin` 内的 macOS 二进制程序及指向同目录程序的链接 |
 | npm 全局命令 | 前缀为 `~/.local`、`~/.npm-global` 或终端 PATH 中选中的常规 nvm、fnm 版本。支持链接到该前缀下 `lib/node_modules` 的包，包括 `@scope`。原有 Node 优先 |
+| EnvKit 的 Node | 仅当以上位置和固定路径都没有 Node、npm、npx 时，按本机 EnvKit 选择的 `services/nodejs/版本号` 识别这三条命令。只增加 Node 的文件信息和 npm 包的只读权限。不会把 EnvKit 配置或整个服务目录交给项目 |
 | pipx、uv 工具 | 常见的 `~/.local/bin` 入口链接。pipx 使用 `~/Library/Application Support/pipx/venvs`、`~/.local/pipx/venvs` 或 `~/.local/share/pipx/venvs`，uv 使用 `~/.local/share/uv/tools` |
 
 独立程序只增加查看文件基本信息的权限。脚本需要读取自身及依赖，命令沙箱按安装布局开放对应 npm 包，或 Python 入口、虚拟环境配置、库和所需的 uv 解释器目录。它们只读，[指定凭据文件](#凭据文件)仍受保护。项目命令能读取这些已开放的包文件，只用可信工具，不把私人配置写进安装包。工具沿用项目沙箱和网络权限。工具可用不代表它能访问个人浏览器资料或登录状态。

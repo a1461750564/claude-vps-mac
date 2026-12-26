@@ -260,7 +260,48 @@ def tool_access(folder, target, home):
     return None
 
 
-def discover_tools(home):
+def envkit_node(home, project):
+    """Recognize only the selected Node distribution, never EnvKit's general PATH."""
+    marker = home / 'Library/Application Support/envkit.datadir'
+    try:
+        if not trusted(marker, executable=False) or marker.stat().st_size > 4096:
+            return {}
+        root = Path(marker.read_text().strip())
+        if not root.is_absolute() or not trusted(root, directory=True):
+            return {}
+        config = root / 'config.toml'
+        if (not trusted(config, executable=False) or config.stat().st_size > 1024 * 1024
+                or any(p.is_relative_to(project) for p in (marker, config))):
+            return {}
+        # Match the standard EnvKit layout without evaluating a shell or TOML expressions.
+        section = re.split(r'(?m)^\[services\.nodejs\][ \t]*$', config.read_text())
+        if len(section) != 2:
+            return {}
+        block = re.split(r'(?m)^[ \t]*\[', section[1], 1)[0]
+        [binary] = re.findall(r'(?m)^binary[ \t]*=[ \t]*"([^"\n]+)"[ \t]*$', block)
+        node = Path(binary)
+        prefix = node.parent.parent
+        if (prefix.parent != root / 'services/nodejs' or node != prefix / 'bin/node'
+                or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', prefix.name)
+                or project.is_relative_to(prefix) or prefix.is_relative_to(project)
+                or not all(trusted(p, directory=True) for p in (
+                    root / 'services', prefix.parent, prefix, prefix / 'bin', prefix / 'lib'))):
+            return {}
+        found = {}
+        for name in ('node', 'npm', 'npx'):
+            target = (prefix / 'bin' / name).resolve(strict=True)
+            if target != (node if name == 'node' else prefix / 'lib/node_modules/npm/bin' / (name + '-cli.js')):
+                return {}
+            access = tool_access(node.parent, target, prefix)
+            if not access:
+                return {}
+            found[name] = (target, access)
+        return found
+    except (OSError, RuntimeError, ValueError):
+        return {}
+
+
+def discover_tools(home, project=None):
     """Run once per live project, in the local launcher only. No tool is executed."""
     tools = {}
     for folder in tool_bins(home):
@@ -287,6 +328,10 @@ def discover_tools(home):
                 continue  # Broken links and incomplete installs do not break other tools.
             if access:
                 tools[path.name] = (target, access)
+    # Do not mix distributions or change an existing command's precedence.
+    if project is not None and not any(name in tools or shutil.which(name, path=BASE_PATH)
+                                       for name in ('node', 'npm', 'npx')):
+        tools.update(envkit_node(home, project))
     return tools
 
 
@@ -454,7 +499,7 @@ def grant(project, state=STATE, *, temporary=False):
         prepare_workspace(work, '[user]\n' if disposable else signature)
         if tools is None:
             sample = disposable and re.fullmatch('cvm-check-[0-9a-f]{32}', root.name)
-            tools = prepare_tools(work, discover_tools(HOME), sample=sample)
+            tools = prepare_tools(work, discover_tools(HOME, root), sample=sample)
         if not temporary:
             write_private(work / 'project', str(root))
         path = state / (secrets.token_hex(16) + '.lease')

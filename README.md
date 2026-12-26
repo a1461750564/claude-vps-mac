@@ -83,7 +83,7 @@ scripts/cvm status
 
 **验证执行位置**　让 Claude 用 Bash 运行 `uname -s`，应返回 `Darwin`。需要在 VPS 执行时，在命令末尾加 `#vps`。例如 `uname -s #vps` 应返回 `Linux`。
 
-**本机工具（开发版）**　已经装在 Mac 上的 Moli 等命令，可以直接让 Claude 运行 `moli --version`。启动器自动识别[支持的安装方式](docs/setup-mac.md#本机开发工具)，无需复制工具或开放整个主目录。当前稳定版 v1.3.1 尚未包含这项改动。
+**本机工具（开发版）**　已经装在 Mac 上的 Moli 等命令，可以直接让 Claude 运行 `moli --version`。启动器自动识别[支持的安装方式](docs/setup-mac.md#本机开发工具)，无需复制工具或开放整个主目录。找不到 Node 工具链时，也会检查 EnvKit 当前选用的 Node、npm 和 npx。当前稳定版 v1.3.1 尚未包含这项改动。
 
 **断线与退出**　Mosh 短暂断网时保留终端窗口，等网络恢复。正常退出用 `/exit`。同一目录的多个窗口共享授权和挂载，最后一个本地启动器退出后，Mac 收回授权。重新进入原目录，用 `claude -c` 续聊。
 

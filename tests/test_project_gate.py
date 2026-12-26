@@ -95,6 +95,45 @@ class Gate(unittest.TestCase):
             with mock.patch.dict(os.environ, PATH=str(folder)):
                 self.assertEqual(gate.discover_tools(home), {})
 
+    def test_envkit_selects_only_the_configured_distribution(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(gate, 'BASE_PATH', '/usr/bin:/bin'):
+            root = Path(tmp).resolve()
+            home, data = root / 'login', root / 'tools and services'
+            marker = home / 'Library/Application Support/envkit.datadir'
+            marker.parent.mkdir(parents=True)
+            marker.write_text(str(data))
+            prefix = data / 'services/nodejs/24.1.0'
+            package = prefix / 'lib/node_modules/npm'
+            (package / 'bin').mkdir(parents=True)
+            (package / 'package.json').write_text('{}')
+            folder = prefix / 'bin'
+            folder.mkdir()
+            for name in ('node', 'extra'):
+                (folder / name).write_bytes(b'\xcf\xfa\xed\xfe')
+                (folder / name).chmod(0o755)
+            for name in ('npm', 'npx'):
+                program = package / 'bin' / (name + '-cli.js')
+                program.write_text('#!/usr/bin/env node\n')
+                program.chmod(0o755)
+                (folder / name).symlink_to(program)
+            config = data / 'config.toml'
+            config.write_text('[services.nodejs]\nbinary = "' + str(folder / 'node') + '"\n[other]\nbinary = "ignore"')
+            project = root / 'project'
+            tools = gate.discover_tools(home, project)
+            self.assertEqual(set(tools), {'node', 'npm', 'npx'})
+            self.assertEqual(tools['node'][1], {'metadata': [folder / 'node']})
+            self.assertEqual(tools['npx'][1], {'package': [package]})
+            for overlap in (data, home, prefix, package):
+                self.assertEqual(gate.discover_tools(home, overlap), {})
+            with mock.patch.object(gate, 'BASE_PATH', str(folder)):
+                self.assertEqual(gate.discover_tools(home, project), {})
+            config.chmod(0o666)
+            self.assertEqual(gate.discover_tools(home, project), {})
+            config.chmod(0o600)
+            (folder / 'npm').unlink()
+            (folder / 'npm').symlink_to(folder / 'extra')
+            self.assertEqual(gate.discover_tools(home, project), {})
+
     def test_tool_directory_never_overwrites_other_files(self):
         with tempfile.TemporaryDirectory() as tmp:
             work = Path(tmp).resolve()
@@ -678,7 +717,7 @@ fi
         return out
 
     def node_fixture(self):
-        """Exercise the supported npm prefix with the runner's Node when brew is not linked."""
+        """Use a disposable EnvKit layout when brew is not linked."""
         if all(shutil.which(name, path=gate.BASE_PATH) for name in ('node', 'npm', 'npx')):
             return
         # No host PATH, install, personal config or additional sandbox grants.
@@ -688,9 +727,14 @@ fi
         self.assertEqual(package.name, 'npm')
         self.assertEqual(json.loads((package / 'package.json').read_text())['name'], 'npm')
         self.assertEqual(Path(npx).resolve().parent, Path(npm).resolve().parent)
-        prefix = self.login / '.npm-global'
+        data = self.outer / 'EnvKit sample'
+        prefix = data / 'services/nodejs/24.0.0'
         tools = prefix / 'bin'
         tools.mkdir(parents=True)
+        marker = self.login / 'Library/Application Support/envkit.datadir'
+        marker.parent.mkdir(parents=True)
+        marker.write_text(str(data))
+        (data / 'config.toml').write_text('[services.nodejs]\nbinary = "' + str(tools / 'node') + '"\n')
         shutil.copyfile(node, tools / 'node')
         (tools / 'node').chmod(0o755)
         dest = prefix / 'lib/node_modules/npm'
@@ -716,6 +760,10 @@ test "$(npm config get cache)" = "$XDG_CACHE_HOME/npm"
 npx --offline --no-install cvm-example
 """)
             self.assertIn(b'local-package', output.splitlines())
+            config = self.outer / 'EnvKit sample/config.toml'
+            if config.exists():
+                self.assertEqual(self.routed(token, 'if cat ' + shlex.quote(str(config))
+                                             + ' 2>/dev/null; then exit 1; fi; echo isolated'), b'isolated\n')
 
     def test_real_binary_alias_private_neighbors_and_isolated_path(self):
         folder = self.login / '.local/bin'

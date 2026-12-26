@@ -61,7 +61,7 @@ python3 -W error::ResourceWarning -m unittest discover -s tests -v
 
 在 Mac 项目会话里运行时，模拟 VPS 的测试使用临时 HOME、独立环境变量和临时配置文件。若能创建 `.env.example`，却没有权限创建 `.env`，依赖该样本的 4 项测试会明确跳过。请在普通 Mac 终端运行完整测试，在沙箱外准备虚构凭据，再让受限进程尝试打开。不要为测试放开沙箱权限，也不要使用项目真实凭据。实际 `doctor --deep` 仍要求样本存在，检查失败会报错。
 
-在允许启动 `sandbox-exec` 的 Mac 上，确认沙箱固定路径内有 Git、rg 和支持 venv、pip 的 Python 3。运行测试的终端还要能找到 Node、npm 和 npx。如果固定路径中缺少这些命令，三个 Node 测试会从测试进程的 PATH 获取 Node 和标准 npm 包，放进临时用户的 `.npm-global`，用已有工具发现机制运行，结束后清理。它不会安装宿主工具或更改真实 PATH。再运行以下命令加测受限进程和 SFTP。它在当前仓库内新建临时测试目录，使用模拟 SSH 请求和本机 SFTP 服务端的标准输入输出，仅使用本机回环 TCP 和临时 Unix 套接字，不连接真实 SSH、Docker、ssh-agent、外部主机或 VPS。
+在允许启动 `sandbox-exec` 的 Mac 上，确认沙箱固定路径内有 Git、rg 和支持 venv、pip 的 Python 3。运行测试的终端还要能找到 Node、npm 和 npx。如果固定路径中缺少这些命令，三个 Node 测试会从测试进程的 PATH 获取 Node 和标准 npm 包，放进临时的 EnvKit 目录结构，验证工具发现和配置隔离，结束后清理。它不会安装宿主工具或更改真实 PATH。再运行以下命令加测受限进程和 SFTP。它在当前仓库内新建临时测试目录，使用模拟 SSH 请求和本机 SFTP 服务端的标准输入输出，仅使用本机回环 TCP 和临时 Unix 套接字，不连接真实 SSH、Docker、ssh-agent、外部主机或 VPS。
 
 ```bash
 CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests
@@ -101,6 +101,7 @@ CVM_TEST_NAMESPACE=1 python3 -B -m unittest discover -s tests -p 'test_claude_ma
 - 固定随机种子生成 64 组输入，每组混排 9 段记录。两个通道分别比较整块、逐字节和随机切分的结果，共 384 次字节比对。每次都和预先写好的预期值比较，覆盖 UTF-8、ANSI 颜色、换行和无末尾换行。
 - [真实 Mac 沙箱](../tests/test_project_gate.py)检查直接显示 Git 标题、管道与重定向写盘的差异。启动端和工具沙箱的权限没有变化。本地测试用临时进程代替 SSH，执行新版深检的 13 组回传检查，另测进程仍在运行时能否收到就绪提示。直接比较返回 Hook 之前的字节和退出码。
 - 启用 `CVM_TEST_SANDBOX=1` 和 `CVM_TEST_MOLI=1` 后，系统 Python 跑完 478 项，通过 476 项，跳过公网访问和 Linux 挂载命名空间。Python 3.14.10 另跑 128 项输出、Git 和路由测试，全部通过。Moli 完成离线点击。三个 Node 测试使用临时工具目录，不能据此判断日常会话能否找到 EnvKit 里的 Node。
+- 补充 EnvKit 兼容后，同一环境复跑 479 项，通过 477 项，仍跳过以上两项。虚构目录验证了版本选择、原有工具优先、配置不可读、链接目标和权限检查。部署时仍需在本机重新打开项目，检查实际的 `node --version`、`npm --version` 和 `npx --version`。
 - 独立黑盒验收最终通过 58/58 组，覆盖 Bash、Monitor、成功与失败、两个输出通道、分块和临时 Git 仓库。复测时发现 `git log -1 --format=%h%x09%an%x09%s >&2; exit 17` 省略引号会丢失标题。修复后，标准输出为空，标准错误保留提交号、制表符、`[name]` 和标题，退出码仍为 17。两个临时项目已清理，测试文件原文核对一致。
 - 这轮只在本机测试。未验证真实 SSH、VPS 上的 `doctor --deep`、Claude 新会话或原生 Read。原生 Read、提交说明中的签名及混合输出的限制见[运行手册](operations.md#bash-返回脱敏)。
 
