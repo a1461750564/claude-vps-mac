@@ -328,6 +328,8 @@ def file_dump(code):
 def producer(args, *, nested=False):
     """Only opt in producers whose output has a known metadata format."""
     start = next((i for i, arg in enumerate(args) if not ASSIGNMENT.match(arg)), len(args))
+    if start == len(args):
+        return None  # Literal variable assignments have no stdout.
     if args[start:start + 2] in (['command', '-v'], ['command', '-V']):
         return 'paths'
     pos = command_index(args, start)
@@ -339,7 +341,11 @@ def producer(args, *, nested=False):
     args = args[pos + 1:]
     if args == ['--version'] and name in TOOLCHAIN:
         return 'paths'
-    if name in ('cd', 'true', 'false'):
+    if name in ('cd', 'true', 'false', 'test', '['):
+        return None
+    if name in ('rm', 'rmdir', 'touch') and all(not a.startswith('-') or re.fullmatch('-[rfR]+', a) for a in args):
+        return None
+    if name == 'set' and re.fullmatch(r'-(?:[eu]+|[eu]*o pipefail|[eu]+ -o pipefail)', ' '.join(args)):
         return None
     if name == 'mkdir' and all(a == '-p' or not a.startswith('-') for a in args):
         return None
@@ -435,7 +441,7 @@ def producer(args, *, nested=False):
         return 'frames'
     if (name in ('make', 'cmake', 'xcodebuild', 'pytest', 'tox', 'tsc', 'vite', 'vitest', 'jest')
             or name in ('npm', 'pnpm', 'yarn', 'bun', 'go', 'cargo', 'swift')
-            and any(arg in ('test', 'build', 'check', 'lint', 'typecheck') for arg in args[:2])):
+            and any(arg in ('start', 'dev', 'test', 'build', 'check', 'lint', 'typecheck') for arg in args[:2])):
         return 'diagnostic'
     return 'source'
 
@@ -467,11 +473,13 @@ def output_kind(command, *, nested=False):
             r'\s*(?:ls\s+-[A-Za-z]*l[A-Za-z]*|stat|readlink|realpath)\s+"?\$\((?:command -v|which) [\w.+-]+\)"?\s*',
             command):
         return 'paths'
-    if '$(' in command or '`' in command:
-        return 'source'
-    # tokens() only sees the command lines. Keep file dumps and arbitrary
-    # shell heredocs out of the runtime data path.
     if '<<' in command and file_dump(command):
+        return 'source'
+    if '$(' in command:
+        # A temporary directory assignment produces no display text. Never
+        # make this assumption for arbitrary substitutions or file reads.
+        command = re.sub(r'(?m)^[ \t]*[A-Za-z_]\w*=\$\(mktemp(?:[ \t]+-d)?(?:[ \t]+[\w./-]+)?\)[ \t]*$', '', command)
+    if '$(' in command or '`' in command:
         return 'source'
     words = tokens(command)
     if re.fullmatch(r'\s*command -v [\w.+-]+\s*\|\|\s*(?:true|echo [\w. -]+)\s*', command):
@@ -548,6 +556,10 @@ def output_kind(command, *, nested=False):
         if kind:
             kinds.add(kind)
     if 'message' in kinds:
+        if kinds == {'message'}:
+            return 'frames'
+        if kinds == {'message', 'paths'} and listing:
+            return 'records-and-listing'
         if not listing and not kinds.intersection(('frames', 'http', 'log', 'diagnostic')):
             return 'source'
         kinds.discard('message')
@@ -721,8 +733,12 @@ def field_mask(name, network):
     if key in ('mac', 'mac_address', 'hostname', 'host_name', 'computername', 'computer_name',
                'serialnumber', 'serial_number', 'hostuuid', 'host_uuid', 'username', 'user_name',
                'realname', 'real_name', 'timezone', 'time_zone', 'apple_locale', 'apple_languages',
+               'tz', 'lang', 'language', 'lc_all', 'lc_time', 'lc_messages', 'logname',
                'applelocale', 'applelanguages', 'locale', 'email'):
         return '[email]' if key == 'email' else '[redacted]'
+    if key in ('user', 'host'):
+        # Preserve nested business objects and visit their fields separately.
+        return 'identity'
     if network and key in ('city', 'country', 'country_code', 'region', 'regionname', 'loc', 'location',
                            'latitude', 'longitude', 'lat', 'lon', 'postal', 'zip', 'isp', 'org', 'asn'):
         return '[location]'
@@ -731,6 +747,8 @@ def field_mask(name, network):
 
 
 def masked_string(key, value, environ):
+    if key == 'identity':
+        return '[redacted]'
     return address(value) if key in ('origin', 'query', 'address') else display_text(value, environ, 'paths')
 
 
@@ -818,7 +836,7 @@ def runtime_records(text, environ, kind):
         return None
 
     def gap(s):
-        if not s.strip() or kind in ('frames', 'records'):
+        if not s.strip():
             return s
         return display_text(s, environ, kind, records=False)
 
@@ -826,8 +844,8 @@ def runtime_records(text, environ, kind):
     boundary = re.compile(r'[ \t]*(?:\r?\n|$)')
     record = re.compile(
         r'(?im)^[ \t]*(?:\[[\w .:+-]{1,72}\][ \t]*)?'
-        r'(?:(?:info|debug|error|warn(?:ing)?)\b[:：]?[ \t]+)?'
-        r'(?:(?:response|result|payload|data|响应|结果)[ \t]*[:：][ \t]*)?'
+        r'(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?'
+        r'(?:(?:response|result|payload|data|profile|metadata|identity|json|env|context|日志|环境|响应|结果)[ \t]*[:：][ \t]*)?'
         r'(?P<start>[\[{])')
     start, pieces = 0, []
     for match in record.finditer(text):
@@ -857,6 +875,87 @@ LIST_ROW = (r'([ \t]*[bcdlps-][rwxStTs-]{9}[@+.]?[ \t]+\d+[ \t]+)'
             r'\S+([ \t]+)\S+(?=[ \t]+\d)')
 
 
+def log_filter(environ):
+    """Whole log records only. Never substitute inside arbitrary text or source literals."""
+    # Match an entire sequence of log fields. A line with syntax such as a
+    # call, a declaration, a diff marker or a partial quotation stays intact.
+    label = re.compile(r'(?i)^(?:\[[\w .:+-]{1,72}\][ \t]*)?(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?')
+    pair = re.compile(r'''(?i)(ip address|time zone|user name|host name|[a-z_][\w.-]{0,63})[ \t]*[=:：][ \t]*'''
+                      r'''("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^ \t,;'"(){}\[\]]+)(?:[,;][ \t]*|[ \t]+|$)''')
+    next_field = re.compile(r'[,;][ \t]*|[ \t](?=[\w.-]{1,64}[ \t]*[=:：])')
+    date = re.compile(r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
+                      r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
+
+    def clean(line):
+        if not line:
+            return line
+        pos = label.match(line).end()
+        value = line[pos:]
+        row = re.match(LIST_ROW, value)
+        if row:
+            if '/' in value:
+                return line[:pos] + display_text(value, environ, 'paths')
+            return line[:pos] + row[1] + '[owner]' + row[2] + '[group]' + value[row.end():]
+        if line[0].isspace() or not any(c in value for c in '.:=@/：'):
+            return line
+        if value.startswith(('/Users/', '/private/var/folders/')):
+            return line[:pos] + display_text(value, environ, 'paths')
+        if ':' in value:
+            stamp = date.match(value)
+            if stamp:
+                return line[:pos] + stamp[1] + '[timezone]' + stamp[3]
+        if '@' in value and re.fullmatch(r'[\w.+-]+@[\w.-]+', value):
+            return line[:pos] + '[email]'
+        if value and value[0] in '0123456789abcdefABCDEF:' and address(value) != value:
+            return line[:pos] + '[ip]'
+        # These headers may contain spaces, commas and embedded assignments.
+        header = re.match(r'(?i)((?:[<>] )?(?:authorization|proxy-authorization|set-cookie|cookie):[ \t]*)\S', value)
+        if header:
+            return line[:pos] + header[1] + '[redacted]'
+        if not any(mark in value for mark in ('=', ':', '：')) and not pos:
+            return line
+        network = re.search(r'(?i)(?:^|[\s,;])(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip)[ \t]*[:=：]', value)
+        prefix = pos
+        start, parts = 0, []
+        while pos < len(line):
+            item = pair.match(line, pos)
+            if not item:
+                # A marked log message may contain free text between values.
+                # Use the existing diagnostic filter without re-entering this parser.
+                if (prefix and re.search(r'(?i)\b(?:info|debug|trace|error|warn(?:ing)?)\b', line[:prefix])
+                        and not any(c in value for c in '''"'{}()''')):
+                    return display_text(line, environ, 'log', records=False, fields=False)
+                return line
+            pos = item.end()
+            key, raw = item.groups()
+            # An isolated shell assignment may be a literal code/config line.
+            if item.start() == 0 and pos == len(line) and '=' in line[:item.start(2)]:
+                if raw[0] in "'\"" or re.search(r'\s=', line[:item.start(2)]) or re.fullmatch(
+                        r'[A-Z][A-Z0-9_]*_(?:TOKEN|KEY|SECRET|PASSWORD)', key) and (
+                        key not in ('ACCESS_TOKEN', 'REFRESH_TOKEN', 'API_KEY', 'PRIVATE_KEY', 'ACCESS_KEY')):
+                    return line
+            shown = field_mask(key.replace(' ', '_'), network)
+            if not shown:
+                continue
+            quote = raw[0] if raw[0] in "'\"" else ''
+            if not shown.startswith('['):
+                shown = masked_string(shown, raw[1:-1] if quote else raw, environ)
+            parts.extend((line[start:item.start(2)], quote + shown + quote))
+            start = item.end(2)
+            if shown == '[location]' and not quote and pos < len(line) and not pair.match(line, pos):
+                # A multi-word city can be followed by ordinary fields.
+                end = next_field.search(line, pos)
+                start = end.start() if end else len(line)
+                pos = end.end() if end else len(line)
+        return ''.join(parts) + line[start:] if parts else line
+
+    def filter_line(line):
+        body = line.rstrip('\r\n')
+        return clean(body) + line[len(body):]
+
+    return filter_line
+
+
 def leading_listing(text):
     """An ls followed by a source reader has no delimiter. Stop at the first non-listing line."""
     header = re.match(r'[ \t]*total[ \t]+\d+[ \t]*\r?\n', text)
@@ -872,7 +971,7 @@ def leading_listing(text):
     return ''.join(masked) + text[pos:]
 
 
-def display_text(text, environ, kind, command='', *, records=True):
+def display_text(text, environ, kind, command='', *, records=True, fields=True):
     """Filter only display metadata. Never feed a replacement back into the shell."""
     if not text:
         return text
@@ -894,10 +993,16 @@ def display_text(text, environ, kind, command='', *, records=True):
         filtered = runtime_records(text, environ, kind)
         if filtered is not None:
             return filtered
-    if kind == 'records':
-        return text
-    if kind == 'records-and-listing':
-        return re.sub('^' + LIST_ROW, r'\1[owner]\2[group]', text, flags=re.MULTILINE)
+    clean = None
+    if fields and kind in ('frames', 'records', 'records-and-listing', 'trace', 'log', 'diagnostic', 'http'):
+        if kind == 'records-and-listing' or any(
+                mark in text for mark in ('=', ':', '@', '/Users/', '/private/var/folders/', '：', '.')):
+            clean = log_filter(environ)
+    if kind in ('frames', 'records', 'records-and-listing'):
+        if clean:
+            text = ''.join(map(clean, text.splitlines(keepends=True)))
+        if kind in ('records', 'records-and-listing'):
+            return text
     if kind in ('frames', 'http'):
         value = text.strip()
         if address(value) != value:
@@ -951,6 +1056,9 @@ def display_text(text, environ, kind, command='', *, records=True):
     patch = False
     hunk = 0
     for line in text.splitlines(keepends=True):
+        filtered = clean(line) if clean else line
+        is_record = filtered != line
+        line = filtered
         if kind in ('paths', 'environment', 'diagnostic', 'trace'):
             line = re.sub(r'/Users/[^/\r\n]+/\.local/state/claude-mac/projects/v2-[0-9a-f]{64}/tools(?=[/:\s]|$)',
                           '[tools]', line)
@@ -1001,14 +1109,15 @@ def display_text(text, environ, kind, command='', *, records=True):
             continue
         if kind == 'config':
             line = re.sub(r'(?i)(\.(?:extraheader|password|token|secret|helper)[= \t]+)[^\r\n]+', r'\1[redacted]', line)
-        cleaned = secret.sub(r'\1[redacted]', line)
-        if kind == 'diagnostic' and cleaned == line and not diagnostic.match(line):
+        cleaned = line if is_record else secret.sub(r'\1[redacted]', line)
+        if kind == 'diagnostic' and not is_record and cleaned == line and not diagnostic.match(line):
             lines.append(line)
             continue
         if '@' in cleaned:
             cleaned = credential.sub(r'\1[redacted]@', cleaned)
         if kind in ('trace', 'http', 'diagnostic', 'log'):
-            cleaned = inline.sub(r'\1[redacted]', cleaned)
+            if not is_record:
+                cleaned = inline.sub(r'\1[redacted]', cleaned)
             cleaned = re.sub(r'(?i)\bBearer[ \t]+[^\s,;]+', 'Bearer [redacted]', cleaned)
             if '@' in cleaned:
                 cleaned = mail.sub('[email]', cleaned)

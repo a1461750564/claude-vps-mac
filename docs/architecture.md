@@ -68,7 +68,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。Mac 的 SFTP 和搜索通道共用[凭据文件规则](setup-mac.md#凭据文件)。`mac-rg` 通过 `mac-project search` 请求 `cvm-search-v3` 沙箱，遍历时排除受保护文件，显式路径和符号链接仍受 Mac 策略限制。命中正文和偏移量不做字符串替换。
-- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。Mac 进程守护在原有断连监听中处理部分工具的标准错误，成功返回再由 VPS 的 Hook 按类型脱敏。不会为日常工具新建一次 SSH 请求或启动常驻服务。
+- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。Mac 进程守护处理部分工具的标准错误，成功返回再由 VPS 的 Hook 处理结构化数据、键值日志和清单。日常命令不增加 SSH 往返或常驻服务。
 - VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。它根据 CLI 事件识别命令来源和文本类型。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。

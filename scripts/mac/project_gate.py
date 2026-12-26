@@ -549,10 +549,9 @@ SFTP = r"""
     "com.apple.system.opendirectoryd.libinfo" "com.apple.system.opendirectoryd.membership"))
 (allow file-read* file-map-executable (literal "/usr/libexec/sftp-server"))
 """
-# Keep credentials out of file projections and installed tool packages.
-# Programs in TOOLS can still consume their own project configuration.
+# Enforce the same names for every transport, including shell descendants.
 PROTECTED = r'(regex #"/([.]env([.]local|[.](development|production|test|staging)([.]local)?)?|[.]npmrc|[.]pypirc|id_rsa|id_ed25519|id_ecdsa|id_dsa)$")'
-FILES = f'(deny file-read-data file-write* {PROTECTED})\n'
+FILES = f'(deny file-read-data file-write* file-link file-map-executable process-exec {PROTECTED})\n'
 
 # system.sb grants metadata access to the localtime link. Keep the shared
 # zoneinfo database readable for TZ and deny the host's choice in both profiles.
@@ -584,11 +583,12 @@ def sandbox(root, work, command, *, sftp=False, search=False, tools=None):
                     policy += f'(allow file-read-metadata (path-ancestors (param "{key}")))\n'
                 rules.append(f'({match} (param "{key}"))')
             paths = ' '.join(rules)
-            if group == 'package':
-                paths = f'(require-all (require-any {paths}) (require-not {PROTECTED}))'
             policy += f'(allow {rights} {paths})\n'
-    if sftp or search:
-        policy += FILES
+    policy += FILES
+    if not (sftp or search):
+        # Optional dotenv/npm config must look absent on open. Keep metadata
+        # for Git and listings, and never turn a denied write into a success.
+        policy += f'(deny file-read-data (with errno ENOENT) (require-all (subpath (param "PROJECT")) {PROTECTED}))\n'
     if search:
         policy += '(deny file-read-data (literal (param "GITCONFIG")))\n'
     return [*argv, '-p', policy, *command]

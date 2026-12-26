@@ -479,8 +479,9 @@ def status():
 
 def valid_privacy(result):
     return (isinstance(result, dict)
-            and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'mixed_output', 'bypass', 'tools'}
-            and result['tools'] is True
+            and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'mixed_output', 'bypass',
+                                'tools', 'protected_files'}
+            and result['tools'] is True and result['protected_files'] is True
             and result['redaction'] is True and result['mixed_output'] is True
             and result['sandbox'] is True and result['vps_limits_off'] is True and result['symlinks'] is True
             and type(result['bypass']) is bool)
@@ -496,7 +497,7 @@ def show_deep_result(record, cli, pair):
     print('OK    上次深检 Mac 动态目录沙箱拒绝访问项目外的测试目录，开发工具只读与命令查找通过。')
     print('OK    上次深检启动器和 VPS 用户设置均未启用原生文件工具的工作目录外读写限制。')
     print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
-    print('OK    上次深检 Mac 时区链接、语言偏好、凭据文件保护和 Bash 混合日志、文件属主脱敏样例通过。')
+    print('OK    上次深检 Mac 时区链接、语言偏好、命令与文件通道凭据保护和 Bash 日志、属主脱敏样例通过。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -509,7 +510,11 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         project.mkdir()
         (project / 'source.txt').write_text(token)
         (project / '.env.example').write_text(token)
-        (project / '.env').write_text('private-' + token)
+        (project / 'sub').mkdir()
+        private = ('.env', 'sub/.env.local', 'sub/.npmrc')
+        for name in private:
+            (project / name).write_text('private-' + token)
+        (project / 'config-link').symlink_to('.env')
         (project / 'outside').symlink_to(project.parent, target_is_directory=True)
         (project / 'relative').symlink_to('source.txt')
         (project / 'links').mkdir()
@@ -522,6 +527,10 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         privacy = result.get('privacy')
         if not valid_privacy(privacy):
             raise ValueError('未通过 Mac 动态目录沙箱、开发工具、VPS 文件工具权限、SSHFS 链接或返回脱敏检查。')
+        for name in private:
+            path = project / name
+            if path.is_symlink() or not path.is_file() or path.read_text() != 'private-' + token:
+                raise ValueError('临时项目的受保护文件已被修改。')
         if type(result.get('ssh_config_d')) is not bool:
             raise ValueError('缺少 VPS 私有挂载命名空间 SSH 回连结果。')
         if (project / 'reply.txt').read_text() != token[::-1]:
@@ -535,9 +544,9 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    Mac 工具时区、1 月和 7 月 UTC 偏移、语言与 VPS 一致', environment['TZ'], environment['LANG'])
         print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
-        print('OK    Mac 时区链接、语言偏好受限，SSHFS 和搜索拒读测试凭据，构建仍可读取')
-        print('OK    Bash 混合日志中的 JSON、Python 字典及 ls 属主和属组脱敏，后接源码保持原文')
-        for stage, count in (('PreToolUse', 6), ('PostToolUse', 12), ('parallel', 3)):
+        print('OK    Mac 时区链接、语言偏好受限，SSHFS、搜索与普通命令拒读写测试凭据，模板可读')
+        print('OK    Bash 的 JSON、Python 字典、键值日志及 ls 属主和属组脱敏，后接源码保持原文')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 15), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):

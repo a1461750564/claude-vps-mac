@@ -583,6 +583,75 @@ class BashResult(unittest.TestCase):
         text = 'response: ' + raw + '\r\ndone\n'
         self.assertEqual(self.displayed('python3 api.py', text)[0], text.replace(raw, want))
 
+    def test_same_runtime_data_through_real_shell_and_hook(self):
+        raw = {'username': 'test', 'hostname': 'box.invalid', 'email': 'x@y.invalid',
+               'ip': '203.0.113.7', 'timezone': 'Sample/Zone', 'access_token': 'fake', 'ok': True}
+        want = {k: {'email': '[email]', 'ip': '[ip]', 'ok': True}.get(k, '[redacted]') for k in raw}
+        for label in ('', 'response: ', '[INFO] profile: '):
+            message = label + json.dumps(raw)
+            for cmd in (r"printf '%s\n' " + shlex.quote(message), 'echo ' + shlex.quote(message),
+                        "set -euo pipefail\npython3 -I -B - <<'PY'\nprint(" + repr(message) + ')\nPY'):
+                with self.subTest(cmd=cmd):
+                    executable = ['/bin/bash', '--noprofile', '--norc', '-c', cmd]
+                    text = subprocess.check_output(executable, env={'PATH': '/usr/bin:/bin'}, text=True)
+                    self.assertEqual(text, message + '\n')
+                    for original in (cmd, decide(cmd)['command']):
+                        self.assertEqual(self.displayed(original, text)[0], label + json.dumps(want) + '\n')
+
+    def test_identity_objects_keep_business_data_and_marked_logs_mask_addresses(self):
+        raw = {'user': {'id': 12, 'email': 'dev@example.invalid'}, 'host': {'ok': True},
+               'actor': {'user': 'demo', 'host': 'box.invalid'}}
+        want = {'user': {'id': 12, 'email': '[email]'}, 'host': {'ok': True},
+                'actor': {'user': '[redacted]', 'host': '[redacted]'}}
+        for command in ('printf "%s" sample', 'python3 api.py'):
+            for encode in (repr, json.dumps):
+                text = '[INFO] connected from 203.0.113.7 as dev@example.invalid\n' + encode(raw)
+                expected = '[INFO] connected from [ip] as [email]\n' + encode(want)
+                self.assertEqual(self.displayed(command, text)[0], expected)
+
+    def test_runtime_fields_dates_and_paths_between_records(self):
+        raw = ('start\n[INFO] username=demo hostname=box.invalid email=demo@example.invalid '
+               'ip=203.0.113.7 timezone=Sample/Zone access_token="demo text" ok=true\r\n'
+               'profile: {"LANG":"xx_YY","timeZone":"Example/Zone","code":"email=x"}\n'
+               'hostname: machine.invalid\nemail: demo@example.invalid\nip: 2001:db8::1\n'
+               'timezone=Test/Zone\naccess_token=demo\n/Users/demo/project\n'
+               'Sat Jan  1 00:00:00 XYZ 2000\n{"ok":true}\nend')
+        want = ('start\n[INFO] username=[redacted] hostname=[redacted] email=[email] '
+                'ip=[ip] timezone=[redacted] access_token="[redacted]" ok=true\r\n'
+                'profile: {"LANG":"[redacted]","timeZone":"[redacted]","code":"email=x"}\n'
+                'hostname: [redacted]\nemail: [email]\nip: [ip]\n'
+                'timezone=[redacted]\naccess_token=[redacted]\n~/project\n'
+                'Sat Jan  1 00:00:00 [timezone] 2000\n{"ok":true}\nend')
+        for command in ('python3 api.py', 'node sample.js', 'printf "%s" demo', 'npm run dev', 'npm start',
+                        'set -e\npython3 api.py', 'cat worker.log', 'npm test'):
+            with self.subTest(command=command):
+                self.assertEqual(self.displayed(command, raw, raw), (want, want))
+
+    def test_runtime_records_keep_code_and_shell_data(self):
+        code = ('const test = {"email":"x@test.invalid"};\nusername = "demo"\nuser = current_user\n'
+                'access_token="literal"\nprint("hostname=demo")\n+ip=203.0.113.7\n'
+                '  File "literal.py", line 3\n    access_token=literal\n')
+        for cmd in ('python3 demo.py', 'printf "%s" example', 'echo example'):
+            self.assertIsNone(hook.result_output(self.event(cmd, code), self.env))
+        text = 'hostname=demo ip=203.0.113.7\n/Users/demo/project\n{"token":"sample"}\n'
+        for cmd in ('cat config.py', 'set -e\ncat config.py', 'git diff', 'rg name .',
+                    'set -eu\npython3 api.py\ncat example.py', 'printf "%s" "$(cat config.py)"'):
+            self.assertIsNone(hook.result_output(self.event(cmd, text, text), self.env))
+
+    def test_fields_with_delimiters_and_location_keep_neighboring_values(self):
+        data = ('trace: username=demo,host=sample;email=x@y.invalid ok=true\n'
+                'IP address: 203.0.113.4, City: Sample City, ok: 1\n'
+                'ip=203.0.113.5 city=Test City token=sample count=2\n'
+                'Time zone: Test/Zone\nLC_ALL=xx_YY\n')
+        want = ('trace: username=[redacted],host=[redacted];email=[email] ok=true\n'
+                'IP address: [ip], City: [location], ok: 1\n'
+                'ip=[ip] city=[location] token=[redacted] count=2\n'
+                'Time zone: [redacted]\nLC_ALL=[redacted]\n')
+        for cmd in ('printf "%s" sample', 'python3 sample.py', 'cat demo.log', 'npm run build'):
+            self.assertEqual(self.displayed(cmd, data)[0], want)
+        log = 'username=demo trace=http://test:secret@example.invalid'
+        self.assertEqual(self.displayed('cat demo.log', log)[0], 'username=[redacted] trace=http://[redacted]@example.invalid')
+
     def test_setup_heredoc_and_runtime_record_keep_separate_roles(self):
         sample = '{"email":"x@y.test","token":"one","token":"two"}'
         for first in ("cat > demo.py <<'PY'", 'cat <<PY > demo.py'):
@@ -605,6 +674,9 @@ class BashResult(unittest.TestCase):
                '-rw-r--r--@ 1 user_a group_b 1.2K Jan 12 12:00 a b.py\n')
         want = raw.replace('user_a', '[owner]').replace('group_b', '[group]')
         for cmd in ('ls -la', 'mkdir -p demo && ls -la demo', 'cd demo && /bin/ls -lah',
+                    'set -e\nls -la', 'set -eu -o pipefail\nfolder=demo\nls -la "$folder"',
+                    'set -euo pipefail\nd=$(mktemp -d)\nls -la "$d"',
+                    'set -eu\nmkdir demo\ntouch demo/sample.py\nls -la demo\nrm -rf demo',
                     'env LC_ALL=C ls -l demo', 'ls -la | head -n 3', 'ls -la | cat',
                     'mkdir -p demo\ncat > demo/a <<EOF\nok\nEOF\nls -la demo'):
             with self.subTest(cmd=cmd):
@@ -615,6 +687,11 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('pwd; ls -la; cat demo.py', self.project + '\n' + raw + code)[0],
                          '[project]\n' + want + code)
         record = '{"ip":"203.0.113.7"}\n'
+        plain = '-rw-r--r-- 1 demo staff 8 Jan 12 12:00 README\n'
+        masked = plain.replace('demo staff', '[owner] [group]')
+        self.assertEqual(self.displayed('printf "%s" sample\nls -l', record + plain)[0],
+                         '{"ip":"[ip]"}\n' + masked)
+        self.assertEqual(self.displayed('ls -l && python3 api.py', plain + 'ok')[0], masked + 'ok')
         self.assertEqual(self.displayed('ls -la && python3 api.py', raw + record)[0], want + '{"ip":"[ip]"}\n')
         self.assertEqual(self.displayed('python3 - <<PY\nprint(1)\nPY\nls -la', record + raw)[0],
                          '{"ip":"[ip]"}\n' + want)

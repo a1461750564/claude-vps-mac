@@ -644,7 +644,7 @@ class Commands(Temporary):
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
                       deep_privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                        mixed_output=True, bypass=False, tools=True))
+                                        mixed_output=True, bypass=False, tools=True, protected_files=True))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
@@ -654,6 +654,8 @@ class Commands(Temporary):
                         dict(sandbox=True, file_tools=True, symlinks=True, redaction=True, bypass=False),
                         dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True, bypass=False),
                         {k: v for k, v in record['deep_privacy'].items() if k != 'tools'},
+                        {k: v for k, v in record['deep_privacy'].items() if k != 'protected_files'},
+                        dict(record['deep_privacy'], protected_files=False), dict(record['deep_privacy'], protected_files=1),
                         dict(record['deep_privacy'], tools=False), dict(record['deep_privacy'], tools=1),
                         dict(record['deep_privacy'], mixed_output=1), dict(record['deep_privacy'], mixed_output=False),
                         dict(record['deep_privacy'], redaction=1), dict(record['deep_privacy'], redaction=False),
@@ -755,7 +757,8 @@ class Commands(Temporary):
             self.assertTrue((p / '.git').is_dir())
             self.assertEqual((p / 'source.txt').read_text(), data['token'])
             self.assertEqual((p / '.env.example').read_text(), data['token'])
-            self.assertEqual((p / '.env').read_text(), 'private-' + data['token'])
+            for name in checks.PRIVATE_SAMPLES:
+                self.assertEqual((p / name).read_text(), 'private-' + data['token'])
             self.assertEqual(p.parent.parent, ROOT)
             self.assertEqual((p / 'outside').resolve(), p.parent)
             self.assertEqual(os.readlink(p / 'outside'), str(p.parent))
@@ -764,9 +767,9 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 12, 'parallel': [31, 32, 33]},
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 15, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                    mixed_output=True, bypass=True, tools=True)}
+                                    mixed_output=True, bypass=True, tools=True, protected_files=True)}
 
         with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
                 mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -786,7 +789,7 @@ class Commands(Temporary):
         for user in (dict(sandbox=False, vps_limits_off=True, symlinks=True), dict(sandbox=1, vps_limits_off=True, symlinks=True),
                      dict(sandbox=True, vps_limits_off=True), dict(sandbox=True, vps_limits_off=True, symlinks=False),
                      dict(sandbox=True, symlinks=True), dict(sandbox=True, vps_limits_off=False, symlinks=True)):
-            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True, tools=True))
+            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True, tools=True, protected_files=True))
             with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
                     self.assertRaisesRegex(ValueError, '动态目录沙箱'):
                 cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
@@ -938,6 +941,9 @@ class Commands(Temporary):
         for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
                                        ('echo start && python3 api.py', '[email]', 'sample@example.invalid'),
                                        ('mkdir -p demo && ls -la demo', '[owner]', 'test_user'),
+                                       ('set -eu\nls -la demo', '[group]', 'test_group'),
+                                       ('set -e\npython3 api.py', '[timezone]', 'XYZ'),
+                                       ('set -e\npython3 api.py', 'literal', '[redacted]'),
                                        ('command -v moli && moli --version', '[tools]', '/Users/demo'),
                                        ('ls -la && cat sample.py', 'synthetic', '[redacted]')]:
             with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '源码保真自检'):
@@ -950,9 +956,31 @@ class Commands(Temporary):
         (self.root / '.env').write_text('synthetic')
         with self.assertRaisesRegex(ValueError, '未拒绝'):
             checks.check_private_files(self.root, 'test')
-        with mock.patch.object(Path, 'read_text', return_value='test'), \
-                mock.patch.object(Path, 'open', side_effect=PermissionError):
+        with mock.patch.object(checks.os, 'open', side_effect=PermissionError) as opened:
             checks.check_private_files(self.root, 'test')
+            self.assertEqual(opened.call_count, 2 * len(checks.PRIVATE_SAMPLES))
+        with mock.patch.object(checks.os, 'open', side_effect=[PermissionError, 123]), \
+                mock.patch.object(checks.os, 'close') as closed, self.assertRaisesRegex(ValueError, '未拒绝'):
+            checks.check_private_files(self.root, 'test')
+        closed.assert_called_once_with(123)
+
+    def test_deep_rejects_absent_tool_probe_or_permissive_sandbox(self):
+        env = dict(MAC_PROJECT_DIR=str(self.root))
+        for responses in ([''], ['ok', '']):
+            with mock.patch.object(checks, 'invoke', side_effect=responses), self.assertRaisesRegex(ValueError, '凭据'):
+                checks.check_mac_files(env, 'test')
+        (self.root / '.env.example').write_text('test')
+        def unrestricted(argv, env):
+            return subprocess.run(['/bin/bash', '-c', argv[1]], cwd=self.root, capture_output=True,
+                                  env={'PATH': '/usr/bin:/bin'}, text=True, check=True).stdout.strip()
+
+        for code in (3, 4):
+            if code == 4:
+                (self.root / '.env').write_text('synthetic')
+            with mock.patch.object(checks, 'invoke', side_effect=unrestricted), \
+                    self.assertRaises(subprocess.CalledProcessError) as error:
+                checks.check_mac_files(env, 'test')
+            self.assertEqual(error.exception.returncode, code)
 
     @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
@@ -976,7 +1004,6 @@ class Commands(Temporary):
         (home / '.claude').mkdir()
         (home / '.claude/settings.json').write_text(json.dumps({'env': simulated}))
         bridge.write_text('#!/bin/bash\ncd "$2" || exit 1\nPATH="${PATH#*:}"\n'
-                          'if [[ "$1" == search && "$3" == *"PermissionError"* ]]; then exit 0; fi\n'
                           'if [[ "$3" == *"uname -s" ]]; then echo Darwin; else exec /usr/bin/env -i '
                           'PATH="$PATH" HOME="$HOME" TZ=Asia/Tokyo LANG=C.UTF-8 LC_ALL=C.UTF-8 LANGUAGE=en '
                           '/bin/bash --noprofile --norc -c "$3"; fi\n')
@@ -1017,11 +1044,12 @@ class Commands(Temporary):
                 (path / 'reply.txt').unlink()
             with mock.patch.object(checks, 'check_tool_environment', return_value={'sandbox': True}), \
                     mock.patch.object(checks, 'BRIDGE', str(bridge)), mock.patch.object(checks, 'check_private_files'), \
-                    mock.patch.object(checks, 'check_failed_command'):
+                    mock.patch.object(checks, 'check_mac_files'), mock.patch.object(checks, 'check_failed_command'):
                 pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 12, 'parallel': 3})
+            self.assertTrue(privacy['protected_files'])
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 15, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])

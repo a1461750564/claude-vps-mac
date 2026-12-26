@@ -1071,15 +1071,39 @@ done
 echo ok
 """), b'ok\n')
 
-    def test_sensitive_files_visible_to_build_but_not_sftp_or_search(self):
+    def test_sensitive_files_closed_to_tools_children_sftp_and_search(self):
         (self.root / 'sub').mkdir()
-        hidden = ['.env', 'sub/.env.local', 'sub/.env.production', '.npmrc', '.pypirc', 'id_ed25519']
+        hidden = ['.env', 'sub/.env.local', 'sub/.env.production', '.npmrc', 'sub/.npmrc', '.pypirc', 'id_ed25519']
         allowed = ['.env.template', 'sub/.env.example', 'data.json', 'id_ed25519.pub']
         for name in hidden + allowed:
             (self.root / name).write_text('synthetic')
+        # An executable with a protected name never becomes a tool.
+        shutil.copy('/usr/bin/true', self.root / '.env.staging')
         (self.root / 'alias').symlink_to('.env')
         with gate.grant(self.root, self.state) as token:
-            self.assertEqual(self.routed(token, 'cat .env'), b'synthetic')
+            self.assertEqual(self.routed(token, """
+if cat .env || (cd sub && cat .env.local) || cat alias || ./.env.staging; then exit 4; fi
+python3 -IB - <<'PY'
+import os, pathlib, sys
+for name in %r:
+    try: pathlib.Path(name).read_bytes()
+    except FileNotFoundError: pass
+    else: raise AssertionError(name)
+    try: pathlib.Path(name).write_text("replacement")
+    except (PermissionError, FileNotFoundError): pass
+    else: raise AssertionError(name)
+for operation in (lambda: os.link('.env', 'copy'), lambda: os.rename('.env', 'moved'),
+                  lambda: os.remove('.npmrc'), lambda: pathlib.Path('sub/.env.test').touch()):
+    try: operation()
+    except (PermissionError, FileNotFoundError): pass
+    else: raise AssertionError('protected mutation succeeded')
+for name in %r:
+    assert pathlib.Path(name).read_text() == 'synthetic'
+print('ok')
+PY
+""" % (hidden + ['alias'], allowed)), b'ok\n')
+            for name in hidden:
+                self.assertEqual((self.root / name).read_text(), 'synthetic')
             search = gate.sandbox(self.root, self.work, [sys.executable, '-IB', '-c', """
 import sys
 for path in sys.argv[1:]:
@@ -1104,6 +1128,37 @@ for path in sys.argv[1:]:
                     self.assertEqual(reply[5:9], struct.pack('>I', 3), name)
             server.communicate(timeout=5)
 
+    def test_project_start_build_and_test_can_use_safe_configuration(self):
+        for name in ('.env', '.env.local', '.env.test', '.npmrc'):
+            (self.root / name).write_text('CVM_SAMPLE=private\n')
+        (self.root / '.env.example').write_text('CVM_SAMPLE=development\n')
+        (self.root / 'package.json').write_text(json.dumps({
+            'name': 'test-only', 'private': True,
+            'scripts': {step: 'node app.js ' + step for step in ('start', 'build', 'test')}}))
+        (self.root / 'app.js').write_text("""
+const fs = require('fs')
+for (const file of ['.env', '.env.local', '.env.test', '.npmrc']) {
+  try { fs.readFileSync(file); process.exit(4) }
+  catch (e) { if (e.code !== 'ENOENT') throw e }
+}
+if (process.env.CVM_SAMPLE !== 'development') process.exit(5)
+fs.writeFileSync(process.argv[2] + '.txt', 'ok')
+""")
+        with gate.grant(self.root, self.state) as token:
+            self.routed(token, """
+set -a
+. ./.env.example
+set +a
+npm --offline start
+npm --offline run build
+npm --offline test
+git init --quiet --template=
+git add -f package.json
+git status --short >/dev/null
+""")
+        for step in ('start', 'build', 'test'):
+            self.assertEqual((self.root / (step + '.txt')).read_text(), 'ok')
+
     def test_actual_search_walk_and_failed_command_probe(self):
         with gate.grant(self.root, self.state) as token:
             (self.root / '.env').write_text('marker private')
@@ -1119,12 +1174,23 @@ for path in sys.argv[1:]:
             original_run = subprocess.run
 
             def local_transport(argv, **kwargs):
-                _, script = mac_run.plan(str(self.root), '/mount', '/mount', argv[1])
-                request = ['cvm-tool-v2', self.account.pw_name, self.account.pw_dir, str(self.root),
+                if argv[0] == checks.RUN:
+                    _, script = mac_run.plan(str(self.root), '/mount', '/mount', argv[1])
+                    action = 'cvm-tool-v2'
+                else:
+                    self.assertEqual(argv[:3], [checks.BRIDGE, 'search', str(self.root)])
+                    action, script = 'cvm-search-v3', argv[3]
+                request = [action, self.account.pw_name, self.account.pw_dir, str(self.root),
                            bridge.VERIFY + bridge.GUARD, str(self.root), script, *args]
+                kwargs['env'] = self.env
                 return original_run(gate.plan(request, self.account, self.root, self.work), cwd=self.root, **kwargs)
 
+            (self.root / 'sub').mkdir()
+            (self.root / 'sub/.env.local').write_text('synthetic')
+            (self.root / 'sub/.npmrc').write_text('synthetic')
+            (self.root / 'config-link').symlink_to('.env')
             with mock.patch.object(checks.subprocess, 'run', side_effect=local_transport):
+                checks.check_mac_files({'MAC_PROJECT_DIR': str(self.root)}, 'marker public')
                 checks.check_failed_command(self.env)
 
 

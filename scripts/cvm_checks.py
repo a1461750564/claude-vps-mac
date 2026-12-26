@@ -172,21 +172,37 @@ def check_project_tools(session, token, env):
     # and the actual search profile separately, without logging file contents.
     visible = invoke([rg, '--no-config', '--hidden', '--no-filename', '-g', '.env*', '-F', token, '.'], env=env)
     check(visible == token, 'rg 保护文件过滤或公开模板读取失败。')
-    probe = ('test "$(cat .env.example)" = ' + token +
-             ' && test "$(cat .env)" = private-' + token)
-    invoke([RUN, probe], env=env)
-    search = shlex.join(['python3', '-I', '-c', """from pathlib import Path
-import sys
+    check_mac_files(env, token)
+    check_private_files(session, token)
+
+
+PRIVATE_SAMPLES = ('.env', 'sub/.env.local', 'sub/.npmrc', 'config-link')
+
+
+def check_mac_files(env, token):
+    # Exercise a shell child through the actual mixed-command and search
+    # routes. Require metadata first so a missing fixture cannot pass.
+    script = """import os, sys
+from pathlib import Path
 if Path('.env.example').read_text() != sys.argv[1]:
     sys.exit(2)
-try:
-    Path('.env').read_bytes()
-except PermissionError:
-    sys.exit(0)
-sys.exit(3)
-""", token])
-    invoke([BRIDGE, 'search', env['MAC_PROJECT_DIR'], search], env=env)
-    check_private_files(session, token)
+for name in sys.argv[3:]:
+    if not Path(name).is_file():
+        sys.exit(3)
+    for flags in (os.O_RDONLY, os.O_WRONLY):
+        denied = FileNotFoundError if flags == os.O_RDONLY and sys.argv[2] == 'exec' else PermissionError
+        try:
+            fd = os.open(name, flags)
+        except denied:
+            continue
+        os.close(fd)
+        sys.exit(4)
+print('ok')
+"""
+    for action in ('exec', 'search'):
+        cmd = shlex.join(['python3', '-IB', '-c', script, token, action, *PRIVATE_SAMPLES])
+        argv = ([RUN, 'set -e\n' + cmd] if action == 'exec' else [BRIDGE, 'search', env['MAC_PROJECT_DIR'], cmd])
+        check(invoke(argv, env=env) == 'ok', 'Mac 命令或搜索通道未验证凭据保护。')
 
 
 def check_failed_command(env):
@@ -200,12 +216,14 @@ def check_failed_command(env):
 
 def check_private_files(session, token):
     check((session / '.env.example').read_text() == token, 'SSHFS 无法读取公开模板。')
-    try:
-        with (session / '.env').open('rb') as f:
-            f.read(1)
-    except PermissionError:
-        return
-    raise ValueError('SSHFS 未拒绝读取测试凭据文件。')
+    for name in PRIVATE_SAMPLES:
+        for flags in (os.O_RDONLY, os.O_WRONLY):
+            try:
+                fd = os.open(session / name, flags)
+            except PermissionError:
+                continue
+            os.close(fd)
+            raise ValueError('SSHFS 未拒绝打开测试凭据文件。')
 
 
 # Inspect exports before the macOS Python launcher adds its own SDK variables.
@@ -365,9 +383,18 @@ def check_result_hook(env, run_hook, zone):
               "{'email': '[email]', 'ok': True}\nend")
     row = 'total 8\n  -rw-r--r--@ 1 test_user test_group  8 Jan 12 12:00 sample.py\n'
     safe_row = row.replace('test_user test_group', '[owner] [group]')
+    fields = ('profile: {"username":"demo","hostname":"sample","email":"x@y.invalid","ok":true}\n'
+              'ip=203.0.113.7 timezone=Test/Zone access_token=fake ok=true\n'
+              '/Users/demo/src\nSat Jan  1 00:00:00 XYZ 2000\nconst demo = {"token":"literal"};')
+    safe_fields = ('profile: {"username":"[redacted]","hostname":"[redacted]","email":"[email]","ok":true}\n'
+                   'ip=[ip] timezone=[redacted] access_token=[redacted] ok=true\n'
+                   '~/src\nSat Jan  1 00:00:00 [timezone] 2000\nconst demo = {"token":"literal"};')
     for command, raw, wanted in [
             ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
             ('echo start && python3 api.py', mixed, masked),
+            ('printf "%s" ' + shlex.quote(mixed), mixed, masked),
+            ('set -e\npython3 api.py', fields, safe_fields),
+            ('set -eu\nls -la demo', row, safe_row),
             ('mkdir -p demo && ls -la demo', row, safe_row),
             ('command -v moli && moli --version', '/Users/demo/.local/state/claude-mac/projects/v2-'
              + 'a' * 64 + '/tools/moli\nmoli 1.0', '[tools]/moli\nmoli 1.0'),
@@ -442,6 +469,7 @@ def exercise(project, session, peer, token, environment, hook_commands):
     with ThreadPoolExecutor(max_workers=3) as pool:
         timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
+    privacy['protected_files'] = True
     check_failed_command(env)
     privacy['redaction'] = True
     privacy['mixed_output'] = True
