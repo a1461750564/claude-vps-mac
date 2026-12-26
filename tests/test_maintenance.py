@@ -768,7 +768,7 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 16, 'parallel': [31, 32, 33]},
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 19, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
                                     mixed_output=True, bypass=True, tools=True, protected_files=True)}
 
@@ -782,6 +782,7 @@ class Commands(Temporary):
         self.assertIn('PostToolUse', self.output.getvalue())
         self.assertIn('属主和属组脱敏', self.output.getvalue())
         self.assertIn('SSH 提示路径', self.output.getvalue())
+        self.assertIn('复合命令的标准输出和标准错误', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
@@ -934,13 +935,14 @@ class Commands(Temporary):
 
         def simulate(event):
             result = hook.result_output(event, env)
-            if not result:
-                return ''
             if shlex.split(event['tool_input']['command'])[1] == command:
+                if not result:
+                    result = {'hookSpecificOutput': {'hookEventName': 'PostToolUse',
+                                                     'updatedToolOutput': event['tool_response'].copy()}}
                 output = result['hookSpecificOutput']['updatedToolOutput']
                 for stream in ('stdout', 'stderr'):
                     output[stream] = output[stream].replace(before, after)
-            return json.dumps(result)
+            return json.dumps(result) if result else ''
 
         for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
                                        ('echo start && python3 api.py', '[email]', 'sample@example.invalid'),
@@ -959,6 +961,17 @@ class Commands(Temporary):
         command = 'cat sample.txt'
         for before, after in [('[ssh-path]', '/home/demo/.ssh/cvm-test'), ('synthetic', '[redacted]')]:
             with self.subTest(field=before), self.assertRaisesRegex(ValueError, 'SSH 连接提示'):
+                checks.check_result_hook(env, simulate, 'UTC')
+
+        loop = 'for n in a; do (python3 api.py); done'
+        function = 'emit() { if true; then printf %s sample; fi; }; { emit; } 1>&2'
+        for command, before, after in [(loop, 'Cookie: [redacted]', 'Cookie: session=synthetic'),
+                                       (loop, '[timezone]', 'TST +0900'),
+                                       (function, 'Authorization: [redacted]', 'Authorization: Bearer synthetic'),
+                                       (function, '[ssh-path]', '/home/demo/.ssh/cvm-test'),
+                                       (function, '"ok":true', '"ok":false'),
+                                       ('if true; then cat sample.py; fi', 'session=synthetic', '[redacted]')]:
+            with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '复合命令'):
                 checks.check_result_hook(env, simulate, 'UTC')
 
     @mock.patch.object(checks, 'PRIVATE_SAMPLES', ('probe.txt',))
@@ -1064,7 +1077,7 @@ class Commands(Temporary):
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
             self.assertTrue(privacy['protected_files'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 16, 'parallel': 3})
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 19, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])

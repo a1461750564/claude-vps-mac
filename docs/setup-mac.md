@@ -72,7 +72,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 
 v1.3.0 的 SFTP 和搜索沙箱按文件名限制数据读取和写入，覆盖项目内各级目录。包含 `.env`、`.env.local`、`.env.development`、`.env.production`、`.env.test`、`.env.staging` 及后四项的 `.local` 后缀、`.npmrc`、`.pypirc`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。文件名仍可能出现在目录列表和 Git 状态中。`.env.example`、`.env.template` 和 `.pub` 文件照常可读。
 
-**v1.4.1 和 v1.4.2 开发版**　Mac 沙箱对回连命令、子进程、搜索和 SFTP 统一限制读写。即使 Claude 处于免确认模式，构建脚本也不能读取这些文件。日常 Mac 终端和编辑器不受影响。稳定版 v1.3.1 和 v1.4.0 开发版中的普通项目脚本仍可读取这些文件。
+**从 v1.4.1 起的 开发版**　Mac 沙箱对回连命令、子进程、搜索和 SFTP 统一限制读写。即使 Claude 处于免确认模式，构建脚本也不能读取这些文件。日常 Mac 终端和编辑器不受影响。稳定版 v1.3.1 和 v1.4.0 开发版中的普通项目脚本仍可读取这些文件。
 
 **启动、构建与测试**
 

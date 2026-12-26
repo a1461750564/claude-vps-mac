@@ -31,6 +31,7 @@ LITERAL_PUNCTUATION = str.maketrans({char: '\0%d' % index for index, char in enu
 # After these words the next word is a command; after the closing ones it is not.
 OPENS = {'then', 'do', 'else', 'elif', 'if', 'while', 'until', '!', '{'}
 CLOSES = {'done', 'fi', 'esac', '}', 'for', 'case', 'select', 'function'}
+CONTROL_WORDS = OPENS | {'fi', 'done', 'esac', '}'}
 SHELLS = {'sh', 'bash', 'zsh', 'dash', 'ksh'}
 INTERPRETERS = SHELLS | {'python', 'python3', 'node', 'perl', 'ruby'}
 # Project toolchains must run on the Mac; next to a VPS-only program they are refused.
@@ -98,14 +99,18 @@ def logical_lines(command):
     yield command[start:]
 
 
-def tokens(command):
+def tokens(command, *, display=False):
     """Tokenize each logical line once, including multiline quoted arguments."""
     if re.fullmatch(r'[a-zA-Z0-9_./ -]+', command):
         return [*command.split(), ';']
     import shlex
     result = []
     for line in logical_lines(without_heredoc_bodies(command)):
-        lexer = shlex.shlex(protect_punctuation(line), posix=True, punctuation_chars=True)
+        line = protect_punctuation(line)
+        if display and '>' in line:
+            # Keep file arguments distinct: "cat 1 >&2" reads a file, "cat 1>&2" does not.
+            line = re.sub(r'(?<![^\s;)(|&])[12]?>[ \t]*(?:&[12]|/dev/null)(?=$|[\s;)&|])', ' ', line)
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
         result.extend(lexer)
         result.append(';')
@@ -341,7 +346,9 @@ def producer(args, *, nested=False):
     args = args[pos + 1:]
     if args == ['--version'] and name in TOOLCHAIN:
         return 'paths'
-    if name in ('cd', 'true', 'false', 'test', '['):
+    if name in ('cd', 'true', 'false', 'test', '[', ':', 'break', 'continue', 'return', 'sleep'):
+        return None
+    if name in ('local', 'export') and args and all(ASSIGNMENT.match(a) for a in args):
         return None
     if name in ('rm', 'rmdir', 'touch') and all(not a.startswith('-') or re.fullmatch('-[rfR]+', a) for a in args):
         return None
@@ -453,6 +460,85 @@ def variable_kind(names):
     return 'paths'
 
 
+def output_words(command):
+    """Remove shell control syntax only at command boundaries, keeping all possible writers.
+
+    Never execute or expand the command. Unrecognized words still reach producer(),
+    so a source reader in any branch keeps its original output.
+    """
+    words = tokens(command, display=True)
+    if not any(w in OPENS or w in CLOSES or '(' in w or ')' in w for w in words):
+        return words, False
+    # shlex groups adjacent operators, e.g. ');' and '()'. Quoted operators
+    # are already protected by tokens(). Keep redirects attached to their targets.
+    parts = []
+    for word in words:
+        if word and word[0] in PUNCTUATION and re.fullmatch(r'[();&|<>]+', word):
+            parts.extend(re.findall(r'&&|\|\||\|&|;;|[<>]+&?|.', word))
+        else:
+            parts.append(word)
+    result, functions = [], set()
+    i, start = 0, True
+    while i < len(parts):
+        w = parts[i]
+        i += 1
+        if w == ';;' or start and w == 'case':
+            # Skip one case label, including alternatives, never the arm body.
+            if w == 'case':
+                i += 1  # selector
+                while i < len(parts) and parts[i] == ';':
+                    i += 1
+                if parts[i:i + 1] != ['in']:
+                    raise ValueError('unrecognized case header')
+                i += 1
+            while i < len(parts) and parts[i] == ';':
+                i += 1
+            if parts[i:i + 1] != ['esac']:
+                i = parts.index(')', i) + 1
+            w = ';'
+        if start and w == 'for':
+            if parts[i:i + 2] != ['(', '(']:
+                i = parts.index(';', i)
+                continue
+            w = parts[i]
+            i += 1
+        if start and w == '(' and parts[i:i + 1] == ['(']:
+            end = parts.index(')', i + 1)
+            # shlex splits '<=' at '<'. Accept only simple numeric tests and
+            # counters, never collapse adjacent words such as '( ( cat file ) )'.
+            expr = ' '.join(parts[i + 1:end])
+            if (parts[end:end + 2] == [')', ')'] and not re.search(r'\w \w', expr)
+                    and re.fullmatch(r'(?:\w+=\d+;)?(?:\w+[<>!=]=?\w+;)?'
+                                     r'(?:\w+(?:[<>!=]=?\w+|\+\+|--|[+-]=\d+)?|(?:\+\+|--)\w+)',
+                                     expr.replace(' ', ''))):
+                i = end + 2
+                continue
+        if w in (';', '&&', '||', '|', '&', '|&', '(', ')'):
+            result.append(';' if w in ('(', ')') else w)
+            start = True
+        elif start and w in CONTROL_WORDS:
+            continue
+        elif start and w == '[[':
+            i = parts.index(']]', i) + 1
+        elif start and (w == 'function' or parts[i:i + 2] == ['(', ')']):
+            if w == 'function':
+                if i == len(parts):
+                    raise ValueError('missing function name')
+                w = parts[i]
+                i += 1
+            if not re.fullmatch(r'[a-zA-Z_][\w-]*', w):
+                raise ValueError('unsupported function name')
+            if parts[i:i + 2] == ['(', ')']:
+                i += 2
+            functions.add(w)  # Classify its body once, including nested readers.
+        else:
+            if start and w in functions:
+                w = ':'  # Arguments belong to the invocation, not another writer.
+            result.append(w)
+            start = False
+    return result, True
+
+
 def output_kind(command, *, nested=False):
     # Claude versions may report the original command or the PreToolUse rewrite.
     if len(command) > 16384:
@@ -479,9 +565,11 @@ def output_kind(command, *, nested=False):
         # A temporary directory assignment produces no display text. Never
         # make this assumption for arbitrary substitutions or file reads.
         command = re.sub(r'(?m)^[ \t]*[A-Za-z_]\w*=\$\(mktemp(?:[ \t]+-d)?(?:[ \t]+[\w./-]+)?\)[ \t]*$', '', command)
+    if '$((' in command:
+        command = re.sub(r'\$\(\(\s*[a-zA-Z_]\w*\s*[+-]\s*\d+\s*\)\)', '0', command)
     if '$(' in command or '`' in command:
         return 'source'
-    words = tokens(command)
+    words, compound = output_words(command)
     if re.fullmatch(r'\s*command -v [\w.+-]+\s*\|\|\s*(?:true|echo [\w. -]+)\s*', command):
         return 'paths'
     # Date/locale only join known identity queries. Do not classify arbitrary
@@ -545,6 +633,10 @@ def output_kind(command, *, nested=False):
                 for arg in args):
             kind = 'patch' if kind == 'history' else 'named-patch'
         if kind == 'source':
+            # A branch, loop or function might not have emitted the expected
+            # leading path/listing. Its first line could already be source.
+            if compound:
+                return kind
             if (words[:2] == ['command', '-v'] and len(words) >= 4 and words[3] == '&&'
                     and kinds == {'paths'} and not piped):
                 return 'leading-pwd'
@@ -558,8 +650,10 @@ def output_kind(command, *, nested=False):
     if 'message' in kinds:
         if kinds == {'message'}:
             return 'frames'
-        if kinds == {'message', 'paths'} and listing:
-            return 'records-and-listing'
+        if kinds == {'message', 'paths'}:
+            return 'records-and-listing' if listing else 'records'
+        if 'private' in kinds and kinds <= {'message', 'private', 'paths'}:
+            return 'private'
         if not listing and not kinds.intersection(('frames', 'http', 'log', 'diagnostic')):
             return 'source'
         kinds.discard('message')
@@ -832,6 +926,8 @@ def python_record(text, environ):
 
 OFFSET = r'[+-]\d\d:?\d\d'
 ZONE_NAME = r'[A-Za-z_]+(?:/[\w+-]+)+'
+NON_CODE = r'(?!(?:return|yield|throw|export|import|raise|assert|await|const|let|var|print|local|declare|set|echo|printf)\b)'
+LOG_PREFIX = NON_CODE + r'[\w\[][\w .:+@/,\[\]\t-]{0,190}[ \t]'
 SECRET_LABEL = (r'(?i)((?<![\w.-])(?:[\w.-]+[_.-])?(?:authorization|set-cookie|cookie|token|api[_-]?key|password|'
                 r'passwd|secret|private[_-]?key|access[_-]?key)\s*[:=][ \t]*)')
 INLINE_SECRET = SECRET_LABEL + r'[^\r\n]+'
@@ -844,9 +940,14 @@ def mask_timestamp(value):
         return value
     if re.fullmatch(r'(?:[A-Z]{2,6} +' + OFFSET + '|' + OFFSET + ' +' + ZONE_NAME + ')', value):
         return '[timezone]'
-    return re.sub(r'((?:\b|T)\d\d:\d\d:\d\d(?:[.,]\d+)?)( ?)(?:[A-Z]{2,6} +)?'
-                  + OFFSET + '(?: +' + ZONE_NAME + r')?(?=\s|$|\])',
-                  r'\1\2[timezone]', value)
+    value = re.sub(r'((?:\b|T)\d\d:\d\d:\d\d(?:[.,]\d+)?)( ?)(?:[A-Z]{2,6} +)?'
+                   + OFFSET + '(?: +' + ZONE_NAME + r')?(?=\s|$|\])',
+                   r'\1\2[timezone]', value)
+    # With prose, require a zone label before an abbreviation (USD +0900
+    # can be an amount), or a named zone after the numeric offset.
+    return re.sub(r'((?i:\b(?:time[ _-]?zone|zone|tz)[:：]?[ \t]+))[A-Z]{2,6} +' + OFFSET
+                  + r'(?: +' + ZONE_NAME + r')?(?=[\s,;.\]]|$)|(?<!\S)' + OFFSET + ' +' + ZONE_NAME
+                  + r'(?=[\s,;.\]]|$)', r'\1[timezone]', value)
 
 
 def runtime_records(text, environ, kind):
@@ -865,8 +966,7 @@ def runtime_records(text, environ, kind):
         r'(?m)^[ \t]*(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?'
         r'(?:Z|[+-]\d\d:?\d\d)?(?: +' + ZONE_NAME + r')?[ \t]+)?'
         r'(?:(?:\w{1,64}[ \t]+)?\[[\w .:+-]{1,72}\][ \t]*)?'
-        r'(?!(?:return|yield|throw|export|import|raise|assert|await|const|let|var|print)\b)'
-        r'(?:\w[\w.:： \t,+-]{0,190}[ \t:：])?'
+        + NON_CODE + r'(?:\w[\w.:： \t,+-]{0,190}[ \t:：])?'
         r'(?P<start>[\[{])')
     start, pieces = 0, []
     for match in record.finditer(text):
@@ -888,8 +988,8 @@ def runtime_records(text, environ, kind):
                 continue
             value = structured(text[pos:end], environ, decoder)
         prefix = text[match.start():pos]
+        prefix = mask_timestamp(prefix)
         if ':' in prefix:
-            prefix = mask_timestamp(prefix)
             # A credential header takes precedence over a JSON-looking value.
             secret = re.search(SECRET_LABEL, prefix)
             if secret:
@@ -970,7 +1070,9 @@ def log_filter(environ, text):
     # Match an entire sequence of log fields. A line with syntax such as a
     # call, a declaration, a diff marker or a partial quotation stays intact.
     label = re.compile(r'(?i)^(?:\[[\w .:+-]{1,72}\][ \t]*)?(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?')
-    pair = re.compile(r'''(?i)(ip address|time zone|user name|host name|[a-z_][\w.-]{0,63})[ \t]*[=:：][ \t]*'''
+    header = re.compile(r'(?i)(?<!\S)(?:[<>] )?(?:authorization|proxy-authorization|set-cookie|cookie):[ \t]*(?=\S)')
+    field_start = re.compile(r'(?i)(?<!\S)[a-z_][\w.-]{0,63}(?:[=：]|:(?![:/]))')
+    pair = re.compile(r'''(?i)(ip address|time zone|user name|host name|[a-z_][\w.-]{0,63})[ \t]*(?:[=：]|:(?!:))[ \t]*'''
                       r'''("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|[^ \t,;'"(){}\[\]]+)(?:[,;][ \t]*|[ \t]+|$)''')
     next_field = re.compile(r'[,;][ \t]*|[ \t](?=[\w.-]{1,64}[ \t]*[=:：])')
     date = re.compile(r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
@@ -993,10 +1095,11 @@ def log_filter(environ, text):
             if '/' in value:
                 return line[:pos] + display_text(value, environ, 'paths')
             return line[:pos] + row[1] + '[owner]' + row[2] + '[group]' + value[row.end():]
-        if line[0].isspace():
+        if (line[0].isspace() or line.startswith(('#', '//'))
+                or line.startswith(('+', '-')) and not re.match(OFFSET, line)):
             return line
         if ('+' in value or '-' in value) and re.search(OFFSET + r'\b', value) and not any(
-                c in value for c in '''"'{}=;()'''):
+                c in value for c in '''"'{};()''') and ('=' not in value or 'zone ' in value.lower()):
             value = mask_timestamp(value)
             line = line[:pos] + value
         if not any(c in value for c in ':=@/：') and (
@@ -1011,17 +1114,33 @@ def log_filter(environ, text):
         if value and value[0] in '0123456789abcdefABCDEF:' and address(value) != value:
             return line[:pos] + '[ip]'
         # These headers may contain spaces, commas and embedded assignments.
-        header = re.match(r'(?i)((?:[<>] )?(?:authorization|proxy-authorization|set-cookie|cookie):[ \t]*)\S', value)
-        if header:
-            return line[:pos] + header[1] + '[redacted]'
+        match = header.search(value) if ':' in value else None
+        if match and (not match.start() or re.fullmatch(LOG_PREFIX, value[:match.start()])):
+            before = prose(mask_timestamp(value[:match.start()]), redact_paths)
+            return line[:pos] + before + match[0] + '[redacted]'
         if not any(mark in value for mark in ('=', ':', '：')) and not pos:
             return prose(line, redact_paths)
         network = re.search(r'(?i)(?:^|[\s,;])(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip)[ \t]*[:=：]', value)
         prefix = pos
         start, parts = 0, []
         while pos < len(line):
+            if pos != prefix and ':' in value:
+                match = header.match(line, pos)
+                if match:
+                    return ''.join(parts) + line[start:match.end()] + '[redacted]'
             item = pair.match(line, pos)
             if not item:
+                # A short log prefix can precede the first field. Reuse
+                # the field parser so neighboring order numbers and flags survive.
+                if pos == prefix and ('=' in value or ': ' in value):
+                    field = field_start.search(value, 0, 256)
+                    if field and re.fullmatch(LOG_PREFIX, value[:field.start()]):
+                        pos += field.start()
+                        start = pos
+                        parts.append(prose(mask_timestamp(line[:pos]), redact_paths))
+                        continue
+                if parts and start > prefix:
+                    return ''.join(parts) + line[start:pos] + prose(line[pos:], redact_paths)
                 # A marked log message may contain free text between values.
                 # Use the existing diagnostic filter without re-entering this parser.
                 if (prefix and re.search(r'(?i)\b(?:info|debug|trace|error|warn(?:ing)?)\b', line[:prefix])
@@ -1260,6 +1379,8 @@ def result_output(event, environ):
         updated['stdout'] = display_text(stdout, environ, kind, tool['command'])
         if kind not in ('leading-pwd', 'pwd-listing', 'leading-listing'):
             diagnostic = 'trace' if kind == 'frames' else 'http' if kind == 'http' else 'diagnostic'
+            if kind in ('private', 'network', 'environment') and '>&2' in tool['command']:
+                diagnostic = kind
             updated['stderr'] = display_text(updated['stderr'], environ, diagnostic)
     token = environ.get('CVM_GRANT')
     if token:

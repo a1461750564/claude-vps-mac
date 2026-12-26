@@ -546,7 +546,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
         print('OK    Mac 时区链接、语言偏好受限，SSHFS、搜索与普通命令拒读写测试凭据，模板可读')
         print('OK    Bash 的带前缀 JSON、Python 字典、键值日志、句中地址、时区、SSH 提示路径和 ls 属主和属组脱敏，源码保持原文')
-        for stage, count in (('PreToolUse', 6), ('PostToolUse', 16), ('parallel', 3)):
+        print('OK    复合命令的标准输出和标准错误隐藏带前缀的认证头、Cookie 和时区，读文件保留原文')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 19), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):

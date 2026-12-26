@@ -425,6 +425,22 @@ def check_result_hook(env, run_hook, zone):
             'Bash 返回脱敏或源码保真自检失败，模拟命令 ' + command)
     response.update(stdout=mixed + '\n' + row)
     check(not simulate('git diff'), 'Bash 返回脱敏改写了补丁样例。')
+    headers = ('2026-01-01 12:00:00 INFO Authorization: Bearer synthetic\n'
+               'worker Cookie: session=synthetic\nserver zone TST +0900\nserver zone +09:00 Test/Zone\n')
+    safe_headers = ('2026-01-01 12:00:00 INFO Authorization: [redacted]\n'
+                    'worker Cookie: [redacted]\nserver zone [timezone]\nserver zone [timezone]\n')
+    raw = headers + warning + 'worker ' + fixture
+    safe = safe_headers + warning.replace(socket, '[ssh-path]') + 'worker {"ip":"[ip]","access_token":"[redacted]","ok":true}'
+    for command, stream in [('for n in a; do (python3 api.py); done', 'stdout'),
+                            ('emit() { if true; then printf %s sample; fi; }; { emit; } 1>&2', 'stderr')]:
+        response.update(stdout='', stderr='')
+        response[stream] = raw
+        output = simulate(command)
+        check(output and json.loads(output) == {'hookSpecificOutput': {
+            'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, **{stream: safe})}},
+            'Bash 复合命令、带前缀的请求头或时区脱敏自检失败，检查 ' + stream)
+    response.update(stdout=raw, stderr='')
+    check(not simulate('if true; then cat sample.py; fi'), 'Bash 复合命令改写了源码样例。')
 
 
 def exercise(project, session, peer, token, environment, hook_commands):

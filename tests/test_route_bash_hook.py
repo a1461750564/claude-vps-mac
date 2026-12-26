@@ -631,6 +631,107 @@ class BashResult(unittest.TestCase):
                 'Cookie: [redacted]\n~/file(1).txt\n')
         self.assertEqual(self.displayed('python3 demo.py', raw, raw), (want, want))
 
+    def test_real_compounds_keep_the_producers_result_in_either_stream(self):
+        record = ('worker {"username":"demo","email":"x@y.invalid","ip":"203.0.113.7",'
+                  '"access_token":"fake","order":17,"amount":99.80,"ok":true}\n'
+                  'ControlSocket /home/demo/.ssh/cvm-test already exists, disabling multiplexing\n'
+                  'worker Cookie: session=fake\nserver zone TST +0900\n')
+        masked = ('worker {"username":"[redacted]","email":"[email]","ip":"[ip]",'
+                  '"access_token":"[redacted]","order":17,"amount":99.80,"ok":true}\n'
+                  'ControlSocket [ssh-path] already exists, disabling multiplexing\n'
+                  'worker Cookie: [redacted]\nserver zone [timezone]\n')
+        emit = 'printf %s ' + shlex.quote(record)
+        for template in ('EMIT', '{ EMIT; }', '(EMIT)', 'true; { EMIT; }', 'EMIT | cat',
+                         '( { EMIT; } 2>/dev/null )', 'if command -v printf >/dev/null; then EMIT; fi',
+                         'for n in a; do EMIT; done', 'while true; do EMIT; break; done',
+                         'until false; do EMIT; break; done', 'if [ 1 = 1 ]; then EMIT; fi',
+                         'if false; then :; elif [[ a == a ]]; then EMIT; else :; fi',
+                         'sample() { EMIT; }; sample', 'function sample { EMIT; }; sample',
+                         'case a in a|b) EMIT;; *) :;; esac',
+                         'for ((n=0; n<1; n++)); do EMIT; done',
+                         'for ((n=0; n<=0; ++n)); do EMIT; done',
+                         'n=0; while ((n <= 0)); do EMIT; ((++n)); done',
+                         'n=0; while [ "$n" -lt 1 ]; do EMIT; n=$((n+1)); done',
+                         'set -e\nsample () {\n for n in a; do\n  if true; then (EMIT); fi\n done\n}\nsample',
+                         'true && ( { EMIT; } | cat )', 'bash -c ' + shlex.quote('{ ' + emit + '; }')):
+            for redirect in ('', ' 1>&2'):
+                cmd = template.replace('EMIT', emit) + redirect
+                with self.subTest(template=template, redirect=redirect):
+                    run = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', cmd],
+                                         env={'PATH': '/usr/bin:/bin'}, text=True, capture_output=True,
+                                         check=True, timeout=5)
+                    self.assertEqual((run.stdout, run.stderr), ('', record) if redirect else (record, ''))
+                    for original in (cmd, decide(cmd)['command']):
+                        self.assertEqual(self.displayed(original, run.stdout, run.stderr),
+                                         ('', masked) if redirect else (masked, ''))
+
+    def test_sensitive_headers_and_timezones_after_prose(self):
+        raw = ('2026-01-01 12:00:00 INFO Authorization: Bearer fake_token\r\n'
+               'request header Authorization: Bearer fake_token sent\nworker Cookie: session=fake_session; key=two\n'
+               'worker Set-Cookie: session=fake; Path=/\n[debug] client proxy-authorization: Basic fake\n'
+               'server zone TST +0900\nserver zone +09:00 Test/Zone\n'
+               'server zone TST -0430 after startup\nrequest from demo@example.invalid Authorization: Bearer fake\n'
+               'worker access_token=fake order=17 ok=true\n2026-01-01 12:00:00 INFO password: fake\n'
+               'worker username=demo ip=203.0.113.7 ok=true\nclient Authorization:Bearer fake\n'
+               'server zone TST +0900 worker {"token":"fake","amount":99.80}\n')
+        want = ('2026-01-01 12:00:00 INFO Authorization: [redacted]\r\n'
+                'request header Authorization: [redacted]\nworker Cookie: [redacted]\n'
+                'worker Set-Cookie: [redacted]\n[debug] client proxy-authorization: [redacted]\n'
+                'server zone [timezone]\nserver zone [timezone]\n'
+                'server zone [timezone] after startup\nrequest from [email] Authorization: [redacted]\n'
+                'worker access_token=[redacted] order=17 ok=true\n2026-01-01 12:00:00 INFO password: [redacted]\n'
+                'worker username=[redacted] ip=[ip] ok=true\nclient Authorization:[redacted]\n'
+                'server zone [timezone] worker {"token":"[redacted]","amount":99.80}\n')
+        for cmd in ('printf %s sample', 'python3 demo.py', 'node app.js', 'npm test', 'cat worker.log',
+                    '{ printf %s sample; }', 'for n in 1; do python3 demo.py; done', 'pwd; { printf x; }'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, raw, raw), (want, want))
+
+    def test_compounds_do_not_turn_source_or_unknown_output_into_logs(self):
+        raw = ('-rw-r--r-- 1 user group 25 Jan 12 12:00 a\nworker Cookie: session=fake\n'
+               'server zone TST +0900\nstdout {"password":"literal"}\n')
+        for cmd in ('{ cat demo.py; }', '(rg token src)', 'for x in a; do sed -n 1p demo.py; done',
+                    'if true; then git diff; fi', 'f() { cat sample.json; }; f',
+                    'case a in a) cat demo.py;; *) printf x;; esac', 'printf x | cat sample.py >&2',
+                    'printf x | cat 1 >&2', 'printf x | cat < demo.py', 'while read line; do echo "$line"; done < demo.py',
+                    'if false; then ls -la; else cat demo.py; fi', '{ python3 test.py; cat demo.py; }',
+                    'f() { pwd; }; cat demo.py', '( ( cat demo.py ) ); printf x',
+                    '{ cat <<EOF\n' + raw + 'EOF\n}', '{ printf "%s" "$(cat demo.py)"; }',
+                    'if true; then unknown; fi', '(python3 api.py) #vps'):
+            with self.subTest(cmd=cmd):
+                self.assertIsNone(hook.result_output(self.event(cmd, raw, raw), self.env))
+        code = ('const s = "worker Cookie: session=fake";\nprint("server zone TST +0900")\n'
+                'return "Authorization: Bearer literal"\n# server zone +09:00 Test/Zone\n'
+                '+request header Authorization: Bearer fake\n-logger Cookie: session=fake\n'
+                'export access_token=literal\nconst token="fake";\nlet password="literal";\n'
+                'echo access_token=literal\nprintf "worker Cookie: session=fake"\n'
+                'order USD +0900\nversion 1.2.3.4\n')
+        for cmd in ('(printf %s sample)', '{ node foo.js; }', 'python3 sample.py'):
+            self.assertIsNone(hook.result_output(self.event(cmd, code, code), self.env))
+
+    def test_explicit_identity_redirection_is_private_on_stderr(self):
+        for cmd in ('if true; then whoami; fi 1>&2', '{ hostname >&2; }', '(git config user.name) >&2',
+                    'f() { local tag=fake; printf "%s" "$tag"; }; f >&2'):
+            with self.subTest(command=cmd):
+                self.assertEqual(self.displayed(cmd, '', 'demo\n'), ('', '[redacted]\n'))
+        self.assertEqual(self.displayed('{ whoami; }', 'demo', 'warning\n'), ('[redacted]', 'warning\n'))
+        self.assertEqual(self.displayed('printf \'{"ok":"%s"}\' "$API_KEY"', '{"ok":"fake"}')[0], '[redacted]')
+
+    def test_tee_keeps_compound_output_intact_on_disk(self):
+        raw = 'worker Cookie: session=fake\nserver zone TST +0900\n'
+        cmd = '{ printf %s ' + shlex.quote(raw) + '; } | tee sample.py'
+        shown = 'worker Cookie: [redacted]\nserver zone [timezone]\n'
+        with tempfile.TemporaryDirectory() as root:
+            shell = ['/bin/bash', '--noprofile', '--norc', '-c']
+            for command, expected in [(cmd, shown), ('for f in sample.py; do cat "$f"; done', raw)]:
+                out = subprocess.check_output(shell + [command], cwd=root, env={'PATH': '/usr/bin:/bin'}, timeout=5)
+                self.assertEqual(out, raw.encode())
+                event = self.event(decide(command)['command'], out.decode())
+                result = hook.result_output(event, self.env)
+                actual = result['hookSpecificOutput']['updatedToolOutput'] if result else event['tool_response']
+                self.assertEqual(actual['stdout'], expected)
+            self.assertEqual(Path(root, 'sample.py').read_bytes(), raw.encode())
+
     def test_repeated_paths_build_one_matcher_and_preserve_project_suffixes(self):
         env = dict(self.env, MAC_PROJECT_DIR='/Users/demo/project')
         line = 'From /Users/demo/project/src in /Users/demo/bin\n'
@@ -864,6 +965,7 @@ class HookProcess(unittest.TestCase):
 
     def test_return_filter_does_not_change_permissions_or_shell_input(self):
         for cmd in ('mkdir -p demo && ls -la demo', 'echo start && python3 api.py | tee saved.log',
+                    'for n in a; do { printf "%s" "$n"; } 1>&2; done',
                     'command -v moli && moli --version'):
             for mode, decision in [('default', 'ask'), ('bypassPermissions', 'allow')]:
                 event = dict(tool_name='Bash', permission_mode=mode, tool_input=dict(command=cmd))
