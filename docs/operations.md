@@ -91,9 +91,9 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | 启动参数与环境 | 检查新建和 `-c` 续聊时默认只追加指定的一句，项目工作目录和会话绑定不含设备标签，自动 Git 快照已关闭。不会读取个人规则、账号邮箱或历史会话。 |
 | 本机信息 | Mac 命令沙箱中 `readlink` 和打开两处 `localtime` 均须返回权限错误。`defaults read -g` 不能返回 `AppleLanguages` 或 `AppleLocale`。只回传检查结论，不回传偏好值。 |
 | 凭据文件 | v1.4.1 开发版先在 Mac 临时项目创建带随机标记的 `.env`、`sub/.env.local`、`sub/.npmrc` 和指向 `.env` 的相对链接。普通命令的 Python 子进程、搜索沙箱和 SSHFS 均不能打开它们读写，且 `.env.example` 可读。缺文件、原始标记变化或免确认 `cat .env` 未提前拒绝均判失败。旧版深检允许普通程序读取测试配置。 |
-| Mac 回传 | v1.5.0 通过 `mac-run` 运行虚构样例，在返回 Hook 之前逐项核对标准输出、标准错误和退出码（0、17）。测试同一行多个字段、独立位置字段、彩色日志、多行对象、数组和转义 JSON、请求头、时区、SSH 提示、路径、属主和常见凭据。同时检查报错原因、包版本和业务字段是否保留。另用不存在的测试文件核对合并输出后的报错路径。无需查询真实 IP 或制造 SSH 冲突。 |
-| 源码与工具 | 在临时项目混合输出源码与日志。检查 `tee` 回显中的密码已隐藏，`cat` 读回的磁盘内容仍为原文。另检查读文件后运行 `pwd` 或 `echo done` 的结果、`diff` 原文、开发工具路径、普通和图形历史的模拟 Git 提交头、虚构 Git 署名和 1 月、7 月的时区换算。 |
-| 持续输出 | 在残缺记录后打印完整 JSON 和 `READY`，先核对下一条日志和就绪提示，再允许命令退出。 |
+| Mac 回传 | v1.5.0 通过 `mac-run` 运行虚构样例，在返回 Hook 之前逐项核对标准输出、标准错误和退出码（0、17）。测试同行多字段、Shell 前缀、彩色日志、中文口令与城市、CSV 令牌列、多行对象、嵌套路径、认证头和状态码、时区、SSH 提示、属主和常见凭据。同时检查报错原因、包版本和业务字段是否保留。另用不存在的测试文件核对合并输出后的报错路径。无需查询真实 IP 或制造 SSH 冲突。 |
+| 源码与工具 | 在临时项目混合输出源码与日志。检查 `tee` 回显中的密码已隐藏，`cat` 读回的磁盘内容仍为原文。另检查读文件后运行 `pwd`、用 `echo ---` 隔开两次读取的结果、`diff` 原文、开发工具路径、模拟的普通、图形和 `commit --amend` 提交头、虚构 Git 署名和 1 月、7 月的时区换算。 |
+| 持续输出 | 在残缺记录后打印完整 JSON，再输出未闭合的私钥头和 `READY`，先核对下一条日志和就绪提示，再允许命令退出。 |
 | VPS 返回 | 分别检查普通文件原文、SSH 复用提示中的路径和临时授权值。 |
 | Hook 耗时 | v1.5.0 在 VPS 分别记录六次 `PreToolUse`、三次 `PostToolUse` 和[三条并发调用前样例](#hook-耗时排查)的毫秒数。含进程启动和事件处理，不含 CLI 调度、Mac 命令或模型请求。只在深检显示，不记录命令原文。 |
 | 命令环境 | 核对项目专用 `HOME`、缓存、`TMPDIR` 的位置和可写性，以及 `PATH` 各项和顺序、独立 Git 配置、时区语言、Bash 自身和桥接变量。额外导出项会导致失败。 |
@@ -145,7 +145,9 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 覆盖 `git log`、`git show` 的标准日期头、`--format=fuller`、独占一行的 `%ai`、`%cI` 等带偏移时间、`%h %ai %s` 这样的前缀，以及默认 `git blame` 的归属时间。原始格式中的 Unix 秒数不变，只换算对应的偏移。没有时区的短日期不做推算。核对跨时区的提交建议用 `git log -1 --format=fuller --date=iso-strict`。
 
-**混合 Git 命令**　`echo latest; git log -1` 等组合按 `commit` 和提交编号识别标准提交头，隐藏署名并换算时间。还会检查 `git log --graph`、`git format-patch --stdout`、`git cat-file -p HEAD` 的提交头，以及混合命令中可识别的 `shortlog` 和 `blame` 署名。`git log --format='%h %an <%ae> %ai'` 保留提交编号。补丁正文和提交说明按原文查看。其他自定义格式、管道移除提交头或输出与文件内容混在一起时，可能漏掉署名或误判。
+**Git 署名与标题**　过滤器按 Git 输出的结构识别提交头。覆盖 `git commit --amend`、通过变量调用的 `git log`、`--graph`、`format-patch --stdout`、`cat-file -p HEAD`、`shortlog` 和常见的 `blame` 输出。图形补丁和 `blame --line-porcelain` 的源码列保留原文。提交说明里的 `Signed-off-by`、`Co-authored-by` 等签名仍可能带出姓名和邮箱。
+
+直接执行 `git log --format='%h %an %s'` 时，Mac 让 Git 把姓名位置输出为 `[name]`，保留提交号和标题。这只适用于可明确识别的直接显示命令。管道、文件重定向、命令替换和复杂脚本沿用原命令。姓名和标题都可能含空格，无法确定分界时只显示提交号和姓名占位符。需要在组合命令里保留标题，可用 `git log --format='%h%x09%an%x09%s'`，用制表符分隔。自定义格式、外部脚本或缺少提交头的输出仍可能误判。
 
 **混合输出**　v1.3.1 在可识别的程序输出和日志中按记录处理完整 JSON（可跨行）和单行 Python 字典（最多 32,768 个字符）。支持记录独占一行、前后另有日志，以及 `[INFO]`、`response:` 等常见前缀。只替换命中的值，保留原有缩进、普通字段及字符串内的代码。
 
@@ -153,17 +155,19 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 **v1.5.0 的多字段日志**　同一行出现 `user=demo logged in token=fake order=17` 时，用户名和令牌分别替换，保留 `logged in` 和订单号。也检查带颜色的字段、多行 Node 对象和 Python 字典的常见写法、JSON 数组和嵌套编码的日志、命令行密码、设备标识及有明确标记的私钥块。普通 `diff` 正文、包名版本、`token: null` 等状态保留。裸数字可能有多种含义。`version 1.2.3.4` 和单独执行 `工具名 --version` 打印的四段版本号会保留。普通日志里没有上下文的 `1.2.3.4` 按 IP 处理。
 
-**带前缀的日志**　支持 `stdout`、`worker`、带终端颜色的级别、`[时间] [INFO]`、`response=` 和 `body=` 等常见前缀。完整 JSON 后面可以用空白分隔请求编号等文字。键值日志中也会检查 `level=error msg="password: fake"` 这样的消息字段。比如 `stdout {"password":"fake","order":17}` 会显示为 `stdout {"password":"[redacted]","order":17}`。
+**带前缀的日志**　运行时打印的 `export API_TOKEN=fake` 会显示为 `export API_TOKEN=[redacted]`。`+`、`#`、`//` 等行首标记也不会单独触发原文保留。支持 `stdout`、`worker`、带终端颜色的级别、`[时间] [INFO]`、`response=` 和 `body=` 等常见前缀。完整 JSON 后面可以用空白分隔请求编号等文字。键值日志中也会检查 `level=error msg="password: fake"` 这样的消息字段。比如 `stdout {"password":"fake","order":17}` 会显示为 `stdout {"password":"[redacted]","order":17}`。
 
 普通消息中的邮箱、IPv4、IPv6 和用户路径也会处理。例如 `From 203.0.113.7 in /Users/demo/src` 显示为 `From [ip] in ~/src`。时间里的 `TST +0900`、`+09:00 Test/Zone` 会显示为 `[timezone]`。常见的 `ControlSocket` 和 `muxserver_listen` 提示中的 SSH 路径会显示为 `[ssh-path]`。连接方式和并发上限不变。
 
 **成功和失败命令**　例如 `printf '%s\n' 'worker {"password":"fake","order":17}' | sed -n 1p; exit 17` 会返回 `worker {"password":"[redacted]","order":17}`，退出码仍为 17。换成 `exit 0` 或写到标准错误，敏感字段的处理相同。分组、循环、函数、命令替换和 heredoc 也会检查。
 
-例如 `request header Authorization: Bearer fake` 显示为 `request header Authorization: [redacted]`。为避免漏掉多段凭据，认证头和 Cookie 会隐藏该行剩余的头值。`server zone TST +0900` 显示为 `server zone [timezone]`。时间、JSON 的普通字段和数值格式仍保留。
+例如 `Authorization: Bearer fake status=401` 显示为 `Authorization: [redacted] status=401`。Cookie 或无法确定结束位置的认证头可能连带隐藏后续文字。`server zone TST +0900` 显示为 `server zone [timezone]`。时间、JSON 的普通字段和数值格式仍保留。
+
+**表格和分块**　常见的 `console.table`、Markdown 和 CSV 需要有可识别的表头，例如 `id,token`。支持相邻的 YAML `name`、`value` 和同一 JSON 对象内的字段对。两个输出通道分别处理，分块不会把标准输出中的表头套到标准错误上。没有表头、跨行单元格、复杂转义和非标准私钥片段仍可能漏掉或误判。
 
 **文件与路径**　`cat data.json; pwd`、`git status --short; cat data.json` 和 `cat data.json | jq .` 保留读取或格式化后的文件内容。`pwd` 返回的项目根目录显示为 `[project]`。常见的缺文件、权限不足等错误会隐藏项目和用户路径，包括 `2>&1` 合并的输出。
 
-**日志和源码混在一起时**　`cat app.js; python3 build.py` 会按输出内容识别日志。常见源码声明、注释和补丁行保留原文。纯 JSON 文件与运行日志可能完全相同，核对原文时单独使用 `cat` 或原生 Read。Bash 单独用 `cat` 查看 `.log` 或 `.jsonl` 会按日志处理。原生 Read 直接读取文件，日志里的凭据也会保持原文。直接查询身份或输出敏感变量可能整段隐藏。
+**日志和源码混在一起时**　`cat app.js; python3 build.py` 会按输出内容识别日志。过滤器会保留能识别的源码表达式和补丁正文。单看一条赋值、注释或命令回显，可能分不清是源码还是日志。纯 JSON 文件与运行日志可能完全相同，核对原文时单独使用 `cat` 或原生 Read。Bash 单独用 `cat` 查看 `.log` 或 `.jsonl` 会按日志处理。原生 Read 直接读取文件，日志里的凭据也会保持原文。直接查询身份或输出敏感变量可能整段隐藏。
 
 **边界**　过滤器只处理经 `mac-run` 回传的项目命令。普通文件读取、原生文件工具、内部 Git、rg 搜索命中和 `#vps` 命令不做通用日志替换。Mac 沙箱继续保护[指定凭据文件](setup-mac.md#凭据文件)。程序自己发出的网络请求、命令参数、历史记录和文件内的真实密钥不受输出过滤保护。VPS 本地产生的 SSH 失败提示也可能保留原文。
 

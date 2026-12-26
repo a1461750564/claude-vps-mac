@@ -553,7 +553,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    Bash 的带前缀 JSON、Python 字典、键值日志、句中地址、时区、SSH 提示路径和 ls 属主和属组脱敏，源码保持原文')
         print('OK    Mac 回传复合命令的标准输出和标准错误通过（退出码 0 和 17），读文件和 tee 写入保留原文')
         print('OK    Mac 回传多字段与彩色日志、多行对象、嵌套 JSON、报错路径及模拟 Git 提交头脱敏通过')
-        print('OK    混合读文件与 diff 原文保留，诊断字段和包版本保留，残缺记录后收到完整日志和 READY')
+        print('OK    Shell 前缀、中文口令和嵌套路径脱敏，认证头后的状态码保留')
+        print('OK    混合读文件与 diff 原文保留，诊断字段和包版本保留，残缺记录和未闭合私钥头后收到 READY')
         for stage, count in (('PreToolUse', 6), ('PostToolUse', 3), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count

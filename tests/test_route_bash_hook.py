@@ -200,6 +200,7 @@ class BashResult(unittest.TestCase):
     author = 'Author: Tester <' + mail + '>'
     masked_author = 'Author: [name] <[email]>'
     sample = author + '\n' + project + '/demo.py\nEXAMPLE_TOKEN=sample\n'
+    diagnostic = masked_author + '\n' + project + '/demo.py\nEXAMPLE_TOKEN=[redacted]\n'
 
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
@@ -348,8 +349,10 @@ class BashResult(unittest.TestCase):
         for invalid in (None, 3, '../invalid', 'Missing/Zone'):
             self.zone(invalid)
             self.assertEqual(self.displayed('git log -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
-        for command in ('cat data', 'git show HEAD:sample', 'git log -p | tail -1', 'git diff', 'git log -1 #vps'):
+        for command in ('cat data', 'git show HEAD:sample', 'git diff', 'git log -1 #vps'):
             self.assertIsNone(self.filtered(self.event(command, raw), self.env))
+
+        self.assertEqual(self.displayed('git log -p | tail -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
 
     def test_blame_offsets_keep_source_and_unix_seconds(self):
         self.zone('America/Los_Angeles')
@@ -521,9 +524,9 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('ipconfig getifaddr en0', '192.168.1.2\n')[0], '[local network]\n')
         stderr = 'error: 100.65.1.2:22, 192.168.1.10, 172.16.2.3, 10.0.0.9, 127.0.0.1\n'
         expected = 'error: [local-ip]:22, [local-ip], [local-ip], [local-ip], 127.0.0.1\n'
-        self.assertEqual(self.displayed('python3 example.py', self.sample, stderr), (self.sample, expected))
+        self.assertEqual(self.displayed('python3 example.py', self.sample, stderr), (self.diagnostic, expected))
         self.assertEqual(self.displayed('curl -v example.invalid', self.sample, '> Authorization: example\n'),
-                         (self.sample, '> Authorization: [redacted]\n'))
+                         (self.diagnostic, '> Authorization: [redacted]\n'))
 
     def test_toolchain_diagnostic_frames_and_headers(self):
         err = '  File "' + self.project + '/demo.py", line 7\n    print("/Users/tester")\n'
@@ -546,7 +549,7 @@ class BashResult(unittest.TestCase):
         for command in ('git config user.name; date', 'hostname; date; locale', 'whoami && date'):
             self.assertEqual(self.displayed(command, 'example\nFri Dec 25\n')[0], '[redacted]\n')
         for command in ('date', 'locale', 'uname -s', 'hostname; date; cat sample', 'date "+%Y"; hostname'):
-            self.assertIsNone(self.filtered(self.event(command, self.sample), self.env))
+            self.assertEqual(self.displayed(command, self.sample)[0], self.diagnostic)
 
     def test_host_queries_and_ip_responses(self):
         for command in ('uname -a', 'scutil --get ComputerName', 'sysctl -n kern.hostname',
@@ -730,8 +733,13 @@ class BashResult(unittest.TestCase):
                 'export access_token=literal\nconst token="fake";\nlet password="literal";\n'
                 'echo access_token=literal\nprintf "worker Cookie: session=fake"\n'
                 'order USD +0900\nversion 1.2.3.4\n')
+        self.assertIsNone(self.filtered(self.event('cat test.sh', code), self.env))
+        expected = (code.replace('Bearer literal', '[redacted]').replace('+09:00 Test/Zone', '[timezone]')
+                    .replace('Bearer fake', '[redacted]').replace('-logger Cookie: session=fake', '-logger Cookie: [redacted]')
+                    .replace('access_token=literal', 'access_token=[redacted]')
+                    .replace('printf "worker Cookie: session=fake"', 'printf "worker Cookie: [redacted]"'))
         for cmd in ('(printf %s sample)', '{ node foo.js; }', 'python3 sample.py'):
-            self.assertIsNone(self.filtered(self.event(cmd, code, code), self.env))
+            self.assertEqual(self.displayed(cmd, code, code), (expected, expected))
 
     def test_explicit_identity_redirection_is_private_on_stderr(self):
         for cmd in ('if true; then whoami; fi 1>&2', '{ hostname >&2; }', '(git config user.name) >&2',
@@ -783,12 +791,16 @@ class BashResult(unittest.TestCase):
                 '# From 203.0.113.7\n+stdout {"token":"literal"}\n'
                 'version 1.2.3.4, v1.2.3.4 at 127.0.0.1 and ::1, order 123.456.780.900\n')
         logs = 'stdout {"token":"literal"}\ndemo@example.invalid from 203.0.113.7\n'
+        self.assertIsNone(self.filtered(self.event('cat test.py', code), self.env))
+        expected = code.replace('return {"token":"literal"}', 'return {"token":"[redacted]"}').replace(
+            'yield [{"ip":"203.0.113.7"}]', 'yield [{"ip":"[ip]"}]').replace('# From 203.0.113.7', '# From [ip]').replace(
+            '+stdout {"token":"literal"}', '+stdout {"token":"[redacted]"}')
         for cmd in ('python3 api.py', 'printf "%s" demo'):
-            self.assertIsNone(self.filtered(self.event(cmd, code, code), self.env))
+            self.assertEqual(self.displayed(cmd, code, code), (expected, expected))
         for cmd in ('cat sample.json', 'cat a.py', 'rg x .', 'git diff'):
             self.assertIsNone(self.filtered(self.event(cmd, logs), self.env))
         self.assertEqual(self.displayed('python3 api.py && cat a.py', logs + code)[0],
-                         'stdout {"token":"[redacted]"}\n[email] from [ip]\n' + code)
+                         'stdout {"token":"[redacted]"}\n[email] from [ip]\n' + expected)
 
     def test_identity_objects_keep_business_data_and_marked_logs_mask_addresses(self):
         raw = {'user': {'id': 12, 'email': 'dev@example.invalid'}, 'host': {'ok': True},
@@ -823,8 +835,12 @@ class BashResult(unittest.TestCase):
         code = ('const test = {"email":"x@test.invalid"};\nusername = "demo"\nuser = current_user\n'
                 'access_token="literal"\nprint("hostname=demo")\n+ip=203.0.113.7\n'
                 '  File "literal.py", line 3\n    access_token=literal\n')
+        self.assertIsNone(self.filtered(self.event('cat sample.py', code), self.env))
+        expected = (code.replace('= "demo"', '= "[redacted]"').replace('current_user', '[redacted]')
+                    .replace('literal"', '[redacted]"').replace('203.0.113.7', '[ip]')
+                    .replace('access_token=literal', 'access_token=[redacted]'))
         for cmd in ('python3 demo.py', 'printf "%s" example', 'echo example'):
-            self.assertIsNone(self.filtered(self.event(cmd, code), self.env))
+            self.assertEqual(self.displayed(cmd, code)[0], expected)
         text = 'hostname=demo ip=203.0.113.7\n/Users/demo/project\n{"token":"sample"}\n'
         for cmd in ('cat config.py', 'set -e\ncat config.py', 'git diff', 'rg name .'):
             self.assertIsNone(self.filtered(self.event(cmd, text), self.env))
@@ -908,7 +924,9 @@ class BashResult(unittest.TestCase):
                 'const x = {"email":"literal"};\nresponse = {"token":"literal"}\n')
         self.assertIsNone(self.filtered(self.event('python3 demo.py', code), self.env))
         invalid = "{'token': unknown()}\n{'email': 'incomplete'\n" + '[' * 4000
-        self.assertIsNone(self.filtered(self.event('python3 demo.py', invalid), self.env))
+        self.assertIsNone(self.filtered(self.event('cat demo.py', invalid), self.env))
+        self.assertEqual(self.displayed('python3 demo.py', invalid)[0],
+                         invalid.replace('unknown()', "'[redacted]'").replace('incomplete', '[email]'))
 
     def test_mixed_and_inline_errors_do_not_rewrite_code(self):
         code = 'const sample = "Authorization: Bearer synthetic";\n' + self.project + '/literal\n'
@@ -935,14 +953,19 @@ class BashResult(unittest.TestCase):
         self.assertIsNone(self.filtered(self.event('rg token .', 'access_token=sample'), self.env))
 
     def test_preserve_raw_read_search_diff_and_mixed_output(self):
-        for command in ('cat sample.py', 'cat sample.py >&2', 'rg -n .', 'sed -n 1p script', 'git grep Author',
+        for command in ('cat sample.py', 'rg -n .', 'sed -n 1p script', 'git grep Author',
                         'git diff --cached', 'git show HEAD:script.py', 'git show :file', 'git cat-file blob HEAD:x',
                         'cat script | grep Author', 'pwd && cat script', 'git log | head sample.py', 'ls; rg -n x',
-                        'git log | grep Author source.txt', 'pwd | head 123', 'python3 read.py', 'curl example.invalid',
-                        'sudo cat sample.py', 'npx prettier sample.py', 'pnpm exec cat sample.py',
-                        "find . -exec cat {} \\;", 'unknown', 'pwd #vps', "pwd '", "cat <<EOF\npwd\nEOF"):
+                        'git log | grep Author source.txt', 'pwd | head 123'):
             with self.subTest(command=command):
-                self.assertIsNone(self.filtered(self.event(command, self.sample, self.sample), self.env))
+                self.assertEqual(self.displayed(command, self.sample, self.sample), (self.sample, self.diagnostic))
+        for command in ('cat sample.py >&2', 'pwd #vps'):
+            self.assertIsNone(self.filtered(self.event(command, self.sample, self.sample), self.env))
+        for command in ('python3 read.py', 'curl example.invalid',
+                        'sudo cat sample.py', 'npx prettier sample.py', 'pnpm exec cat sample.py',
+                        "find . -exec cat {} \\;", 'unknown', "pwd '", "cat <<EOF\npwd\nEOF"):
+            with self.subTest(command=command):
+                self.assertEqual(self.displayed(command, self.sample, self.sample), (self.diagnostic, self.diagnostic))
 
     def test_unhandled_results_and_other_tools_have_no_replacement(self):
         event = self.event('pwd', self.project)
@@ -1032,7 +1055,9 @@ class StreamBoundary(unittest.TestCase):
                 b')\n+response=' + payload + b'\n# response=' + payload + b'\n')
         safe = lines.replace(b'fake', b'[redacted]').replace(b'a@example.invalid', b'[email]')
         for cmd in ('python3 task.py', 'npm test', 'printf log; false'):
-            self.check_chunks(cmd, lines + code, safe + code)
+            before, trace = code.split(b'+response=', 1)
+            trace = trace.replace(b'fake', b'[redacted]').replace(b'a@example.invalid', b'[email]')
+            self.check_chunks(cmd, lines + code, safe + before + b'+response=' + trace)
         self.check_chunks('cat script.js', lines + code, lines + code, fds=(1,))
 
     def test_review_unbalanced_text_does_not_swallow_next_lines(self):

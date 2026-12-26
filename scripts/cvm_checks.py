@@ -393,6 +393,20 @@ def runtime_samples():
         ('RuntimeError: sync failed token=fake_token order_id=ORD-1 amount=199.50 retry=3',
          'RuntimeError: sync failed token=[redacted] order_id=ORD-1 amount=199.50 retry=3'),
         ('user: created successfully', 'user: created successfully'),
+        ('export API_TOKEN=fict-1', 'export API_TOKEN=[redacted]'),
+        ('+ token=fict-1', '+ token=[redacted]'),
+        ('# email=demo@example.invalid', '# email=[email]'),
+        ("['/Users/demo/file']", "['~/file']"),
+        ('{"file":"/Users/demo/file","filePath":"/Users/demo/file","dir":"/Users/demo/file",'
+         '"stack":"/Users/demo/file","requireStack":["/Users/demo/file"]}',
+         '{"file":"~/file","filePath":"~/file","dir":"~/file","stack":"~/file","requireStack":["~/file"]}'),
+        ('password = "fict-1"', 'password = "[redacted]"'),
+        ('口令：fict-1，订单号：ORD-1', '口令：[redacted]，订单号：ORD-1'),
+        ('addr:2001:db8::f', 'addr:[ip]'),
+        ('Authorization: Bearer fict-1 status=401', 'Authorization: [redacted] status=401'),
+        ('城市：示例，订单号：17', '城市：[location]，订单号：17'),
+        ('mysql -pfict-1', 'mysql -p[redacted]'),
+        ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
 
 
@@ -450,15 +464,21 @@ def output_samples(zone):
     shown = 'worker {"password":"[redacted]","order":17}\n'
     data = '{"email":"demo@example.invalid","token":"fake_token","order":17}\n'
     before, after = 'const token = "literal";\n', 'const token = "example";\n'
+    # Match the runtime records above exactly, but require unmodified file contents.
+    python_file = 'password = "fict-1"\n'
+    text_file = 'export API_TOKEN=fict-1\n# email=demo@example.invalid\n'
     # The temporary project is deleted by the Mac after the probe.
     yield ('set -e\nprintf %s ' + shlex.quote(data) + ' > cvm-raw.json\n'
+           'printf %s ' + shlex.quote(python_file) + ' > a.py\n'
+           'printf %s ' + shlex.quote(text_file) + ' > b.txt\n'
            'printf %s ' + shlex.quote(before) + ' > cvm-before.js\n'
            'printf %s ' + shlex.quote(after) + ' > cvm-after.js\n'
            'printf %s ' + shlex.quote(code) + ' > cvm-source.js\ncat cvm-source.js\n'
            'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt'), 0, code + shown, ''
     yield 'cat cvm-source.js cvm-raw.txt', 0, code + log, ''
     yield 'cat cvm-raw.txt; pwd', 0, log + '[project]\n', ''
-    yield 'cat cvm-raw.json cvm-raw.txt; echo done', 0, data + log + 'done\n', ''
+    yield ('cat cvm-raw.json cvm-raw.txt; echo done; cat a.py; echo ---; cat b.txt', 0,
+           data + log + 'done\n' + python_file + '---\n' + text_file, '')
     yield 'diff cvm-before.js cvm-after.js', 1, '1c1\n< ' + before + '---\n> ' + after, ''
     yield ('LC_ALL=C /bin/cat "$MAC_PROJECT_DIR/cvm-missing.txt" 2>&1', 1,
            'cat: [project]/cvm-missing.txt: No such file or directory\n', '')
@@ -481,9 +501,18 @@ def output_samples(zone):
     def graph(text):
         return '* ' + text.rstrip('\n').replace('\n', '\n  ') + '\n\n'
 
+    def amend(text):
+        fields = text.rstrip('\n').splitlines()[1:]
+        return '[main ddddddd] message\n' + ''.join(' ' + field + '\n' for field in fields)
+
+    # Reproduce an unquoted pretty format and stderr-only failure without
+    # touching any history, even if the temporary project is inside a checkout.
+    yield ("git() { printf 'a1b2c3d\\tSample Author\\tBuild release\\n'; } && "
+           "git log -1 --format=%h%x09%an%x09%s >&2; exit 17", 17, '', 'a1b2c3d\t[name]\tBuild release\n')
     yield ('git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2\n'
-           'git() { printf %s ' + shlex.quote(graph(header)) + '; }\ngit log --graph -1',
-           0, 'history\n' + converted + graph(converted), converted)
+           'git() { printf %s ' + shlex.quote(graph(header)) + '; }\ngit log --graph -1\n'
+           'git() { printf %s ' + shlex.quote(amend(header)) + '; } && git commit --amend --no-edit',
+           0, 'history\n' + converted + graph(converted) + amend(converted), converted)
 
 
 def check_mac_output(env, zone):
@@ -501,8 +530,9 @@ def check_mac_output(env, zone):
 def check_live_output(env):
     """Wait for the output before allowing the test shell to exit."""
     prefix = 'build [queued\nerror: Unexpected token {\n'
-    raw = prefix + '{"token":"fake","amount":\n{"token":"fake","amount":10}\nREADY\n'
-    expected = (prefix + '[redacted: incomplete output]\n{"token":"[redacted]","amount":10}\nREADY\n').encode()
+    key_header = '-----BEGIN ' + 'PRIVATE KEY-----\n'
+    raw = prefix + '{"token":"fake","amount":\n{"token":"fake","amount":10}\n' + key_header + 'READY\n'
+    expected = (prefix + '[redacted: incomplete output]\n{"token":"[redacted]","amount":10}\n[redacted]\nREADY\n').encode()
     command = 'printf %s ' + shlex.quote(raw) + '; read -r -t 20 line && test "$line" = release'
     with subprocess.Popen([RUN, command], env=env, stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:

@@ -242,6 +242,8 @@ if routed:
             'MAC_PROJECT_DIR': root, 'MAC_PROJECT_MOUNT': root, 'TZ': (env or os.environ).get('TZ'),
             'TOOLS_DIR': os.path.join(os.path.dirname(env['HOME']), 'tools') if env else ''
         })
+        if hasattr(policy, 'display_command'):
+            script = script.partition('\n')[0] + '\n' + policy.display_command()
     except Exception:
         sys.exit('mac-project: Mac 输出脱敏不可用，未执行命令。请核对两端版本。')
 

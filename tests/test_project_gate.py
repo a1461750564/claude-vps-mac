@@ -677,7 +677,29 @@ fi
         self.assertEqual(proc.returncode, 0, (out, err))
         return out
 
+    def node_fixture(self):
+        """Exercise the supported npm prefix with the runner's Node when brew is not linked."""
+        if all(shutil.which(name, path=gate.BASE_PATH) for name in ('node', 'npm', 'npx')):
+            return
+        # No host PATH, install, personal config or additional sandbox grants.
+        node, npm, npx = (shutil.which(name) for name in ('node', 'npm', 'npx'))
+        self.assertTrue(node and npm and npx, '运行离线测试需要在测试进程的 PATH 提供 Node、npm 和 npx。')
+        package = Path(npm).resolve().parent.parent
+        self.assertEqual(package.name, 'npm')
+        self.assertEqual(json.loads((package / 'package.json').read_text())['name'], 'npm')
+        self.assertEqual(Path(npx).resolve().parent, Path(npm).resolve().parent)
+        prefix = self.login / '.npm-global'
+        tools = prefix / 'bin'
+        tools.mkdir(parents=True)
+        shutil.copyfile(node, tools / 'node')
+        (tools / 'node').chmod(0o755)
+        dest = prefix / 'lib/node_modules/npm'
+        shutil.copytree(package, dest, symlinks=True, ignore=shutil.ignore_patterns('.npmrc', '.env*', '.git'))
+        for name, entry in (('npm', npm), ('npx', npx)):
+            (tools / name).symlink_to(dest / Path(entry).resolve().relative_to(package))
+
     def test_actual_npm_install_and_npx(self):
+        self.node_fixture()
         package = self.root / 'fixture'
         package.mkdir()
         (package / 'package.json').write_text(json.dumps(dict(name='cvm-example', version='1.0.0',
@@ -727,6 +749,7 @@ echo ok
         self.assertFalse((folder / 'created').exists())
 
     def test_real_global_node_tool_without_reading_neighbors(self):
+        self.node_fixture()
         package = self.login / '.local/lib/node_modules/@example/cvm-sample'
         package.mkdir(parents=True)
         (package / 'package.json').write_text('{"name":"@example/cvm-sample"}')
@@ -856,6 +879,12 @@ git config user.email local@example.invalid
 git commit -qm second --allow-empty
 test "$(git log -1 --format='%an <%ae>')" = 'Local <local@example.invalid>'
 """)
+            query = "git log --format='%h %an %s'"
+            self.assertRegex(self.routed(token, query), rb'^[a-f0-9]+ \[name\] second\n[a-f0-9]+ \[name\] first\n$')
+            self.routed(token, query + ' | tee saved.txt > copy.txt')
+            saved = (self.root / 'saved.txt').read_bytes()
+            self.assertRegex(saved, rb'^[a-f0-9]+ Local second\n[a-f0-9]+ Example User first\n$')
+            self.assertEqual((self.root / 'copy.txt').read_bytes(), saved)
         finally:
             window.communicate(timeout=5)
         self.assertEqual(self.config.read_bytes(), original)
@@ -1177,6 +1206,7 @@ for path in sys.argv[1:]:
             server.communicate(timeout=5)
 
     def test_project_start_build_and_test_can_use_safe_configuration(self):
+        self.node_fixture()
         for name in ('.env', '.env.local', '.env.test', '.npmrc'):
             (self.root / name).write_text('CVM_SAMPLE=private\n')
         (self.root / '.env.example').write_text('CVM_SAMPLE=development\n')

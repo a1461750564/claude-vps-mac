@@ -39,8 +39,8 @@ class GitDisplay(unittest.TestCase):
         return subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', command], env=cls.env,
                               cwd=cls.root, capture_output=True, timeout=10, check=True).stdout
 
-    def check_bytes(self, cmd, original, expected):
-        env = dict(TZ='UTC', MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/sample')
+    def check_bytes(self, cmd, original, expected, **extra):
+        env = dict(TZ='UTC', MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/sample', **extra)
         for fd in (1, 2):
             policy = output.OutputFilter(cmd + (' >&2' if fd == 2 else ''), env)
             for size in (1, 19, 65536):
@@ -111,3 +111,95 @@ class GitDisplay(unittest.TestCase):
                b'From: Demo Writer\n <demo@example.invalid>\nSubject: subject\n\n' + self.code)
         self.check_bytes('git format-patch -1 --stdout', raw, raw.replace(
             self.name + b'\n <' + self.email + b'>', b'[name] <[email]>'))
+
+    def test_l2_commit_amend_summary_only(self):
+        self.git('git init -q --template= amend')
+        self.git('git -C amend commit -q --allow-empty -m "' + self.subject.decode() + '"')
+        cmd = ('GIT_COMMITTER_NAME="Other Writer" GIT_COMMITTER_DATE="1797839535 +0900" '
+               'git -C amend commit --amend --no-edit --allow-empty')
+        raw = self.git(cmd)
+        self.assertIn(self.identity, raw)
+        self.assertIn(self.subject, raw)
+        self.check_bytes(cmd, raw, raw.replace(self.identity, b'[name] <[email]>').replace(
+            b'Mon Dec 21 16:18:55 2026 +0900', b'Mon Dec 21 07:18:55 2026 +0000'))
+        raw = b'[main ddddddd] message\n Author: Sample <test@example.invalid>\n Date:   1797837535 +0800\n'
+        self.check_bytes('git log --graph; git commit --amend --no-edit', raw, raw.replace(
+            b'Sample <test@example.invalid>', b'[name] <[email]>').replace(b'+0800', b'+0000'))
+
+    def test_l3_variable_function_and_wrapper(self):
+        for cmd in ('G="git -C ."; $G log -1', 'g() { git "$@"; }; g log -1',
+                    'G=git; S=log; "$G" "$S" -1', 'env git -C . log -1; echo ok'):
+            raw = self.git(cmd)
+            expected = raw.replace(self.identity, b'[name] <[email]>').replace(
+                b'Mon Dec 21 16:18:55 2026 +0900', b'Mon Dec 21 07:18:55 2026 +0000', 1)
+            self.check_bytes(cmd, raw, expected)
+
+    def test_l5_mixed_history_date_without_email(self):
+        for fmt in ('%h %an %ad', '%H %cn %ci', '%h %an %aD', '%h %an %aI'):
+            cmd = "git log --format='" + fmt + "'; echo ok"
+            raw = self.git(cmd)
+            expected = raw.replace(self.name, b'[name]').replace(
+                b'16:18:55 2026 +0900', b'07:18:55 2026 +0000').replace(
+                b'16:18:55 +0900', b'07:18:55 +0000').replace(b'16:18:55+09:00', b'07:18:55+00:00')
+            self.check_bytes(cmd, raw, expected)
+
+    def test_l5_mixed_porcelain_blame_keeps_summary_and_source(self):
+        for cmd in ('git blame --line-porcelain app.js; echo ok',
+                    'echo start; git blame --porcelain app.js', 'git blame --line-porcelain app.js'):
+            raw = self.git(cmd)
+            self.assertIn(self.code, raw)
+            self.check_bytes(cmd, raw, raw.replace(self.name, b'[name]').replace(
+                self.email, b'[email]').replace(b'-tz +0900', b'-tz +0000'))
+
+    def test_m2_graph_hunks_are_not_logs(self):
+        for cmd in ('git log --graph -p -1; echo ok', 'git log --graph --color=always -p; echo ok'):
+            raw = self.git(cmd)
+            self.assertIn(self.code.rstrip(), raw)
+            expected = raw.replace(self.identity, b'[name] <[email]>').replace(
+                b'Mon Dec 21 16:18:55 2026 +0900', b'Mon Dec 21 07:18:55 2026 +0000')
+            expected = expected.replace(b'    Date:   Mon Dec 21 07:18:55 2026 +0000', b'    ' + self.body)
+            self.check_bytes(cmd, raw, expected)
+
+    def test_m3_unquoted_tab_format_on_stderr(self):
+        cmd = 'git -C . log -1 --format=%h%x09%an%x09%s >&2; exit 17'
+        proc = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', cmd], cwd=self.root,
+                              env=self.env, capture_output=True, timeout=10)
+        self.assertEqual((proc.returncode, proc.stdout), (17, b''))
+        self.assertIn(b'\t' + self.name + b'\t' + self.subject, proc.stderr)
+        stream = output.OutputFilter(cmd, dict(TZ='UTC')).stream(2)
+        self.assertEqual(stream.feed(proc.stderr, eof=True), proc.stderr.replace(self.name, b'[name]'))
+
+    def test_m3_hash_subject_and_known_name(self):
+        for fmt in ('%h %an %s', '%H %cn %s', '%h %an%x09%s', '%h%x09%an%x09%s', '%h\t%an\t%s'):
+            cmd = "git -C . log -1 --format='" + fmt + "'"
+            expected = self.git(cmd).replace(self.name, b'[name]')
+            for suffix in ('', ' >&2; exit 17'):
+                policy = output.OutputFilter(cmd + suffix, dict(TZ='UTC', MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/sample'))
+                direct = policy.display_command()
+                self.assertTrue(direct.endswith(suffix))
+                raw = self.git(direct[:-len(suffix)] if suffix else direct)
+                if '%x09' not in fmt and '\t' not in fmt:
+                    self.assertNotIn(self.name, raw)
+                stream = policy.stream(2 if suffix else 1)
+                self.assertEqual(b''.join(stream.feed(bytes([c])) for c in raw) + stream.feed(b'', eof=True), expected)
+            for wrapped in (cmd + ' > out', cmd + ' | tee file', 'x=$(' + cmd + ')', 'echo ' + cmd,
+                            'git -C . log --output=file ' + cmd[cmd.index('--format='):]):
+                self.assertEqual(output.OutputFilter(wrapped, {}).display_command(), wrapped)
+        cmd = "git log -1; git log -1 --format='%h %an %s'"
+        raw = self.git(cmd)
+        expected = raw.replace(self.identity, b'[name] <[email]>').replace(self.name, b'[name]').replace(
+            b'Mon Dec 21 16:18:55 2026 +0900', b'Mon Dec 21 07:18:55 2026 +0000', 1)
+        self.check_bytes(cmd, raw, expected)
+        # A name and a subject can both contain spaces; never guess the name's length.
+        cmd = "git log -1 --format='%h %an %s'; echo ok"
+        self.check_bytes(cmd, b'abcdef1 Jane Doe Initial release\nok\n', b'abcdef1 [name]\nok\n')
+        # A previously seen name from another revision must not expose the
+        # second word of someone else's surname.
+        raw = (b'commit aaaaaaa\nAuthor: Demo <test@example.invalid>\n\n'
+               b'bbbbbbb Demo Writer Fix typo\n')
+        self.check_bytes('git log -1; ' + cmd, raw, b'commit aaaaaaa\nAuthor: [name] <[email]>\n\nbbbbbbb [name]\n')
+
+    def test_m2_graph_context_and_later_logs(self):
+        cmd = 'git log --graph -p -1; echo token=synthetic'
+        patch = (b'| @@ -1,2 +1,2 @@\n|  token=context\n| -token=old\n| +token=new\n')
+        self.check_bytes(cmd, patch + b'token=synthetic\n', patch + b'token=[redacted]\n')
