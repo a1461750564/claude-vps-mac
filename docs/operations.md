@@ -90,7 +90,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | --- | --- |
 | 启动参数与环境 | 检查新建和 `-c` 续聊时默认只追加指定的一句，项目工作目录和会话绑定不含设备标签，自动 Git 快照已关闭。不会读取个人规则、账号邮箱或历史会话。 |
 | 本机信息 | Mac 命令沙箱中 `readlink` 和打开两处 `localtime` 均须返回权限错误。`defaults read -g` 不能返回 `AppleLanguages` 或 `AppleLocale`。只回传检查结论，不回传偏好值。 |
-| 凭据文件 | v1.4.1 开发版先在 Mac 临时项目创建带随机标记的 `.env`、`sub/.env.local`、`sub/.npmrc` 和指向 `.env` 的相对链接。普通命令的 Python 子进程、搜索沙箱和 SSHFS 均不能打开它们读写，且 `.env.example` 可读。缺文件、原始标记变化或免确认 `cat .env` 未提前拒绝均判失败。旧版深检允许普通程序读取测试配置。 |
+| 凭据文件 | 先在 Mac 临时项目创建带随机标记的 `.env`、`sub/.env.local`、`sub/.npmrc` 和指向 `.env` 的相对链接。普通命令的 Python 子进程、搜索沙箱和 SSHFS 均不能打开它们读写，且 `.env.example` 可读。缺文件、原始标记变化或免确认 `cat .env` 未提前拒绝均判失败。旧版深检允许普通程序读取测试配置。 |
 | Mac 回传 | v1.5.0 通过 `mac-run` 运行虚构样例，在返回 Hook 之前逐项核对标准输出、标准错误和退出码（0、17）。测试同行多字段、Shell 前缀、彩色日志、中文口令与城市、CSV 和 TSV 令牌列、先给值后给字段名的 YAML、多行对象、转义 JSON、嵌套路径、认证头和状态码、时区、SSH 提示、属主和常见凭据。同时检查报错原因、包版本和业务字段是否保留。另用不存在的测试文件核对合并输出后的报错路径。无需查询真实 IP 或制造 SSH 冲突。 |
 | 源码与工具 | 在临时项目混合输出源码与日志。检查 `tee` 回显中的密码已隐藏，`cat` 读回的磁盘内容仍为原文。在独立临时仓库核对带命令替换、分页、作者计数和分支格式的 Git 输出。另检查读文件后运行 `pwd`、用 `echo ---` 隔开两次读取的结果、`diff` 原文、开发工具路径、模拟的普通、图形和 `commit --amend` 提交头、虚构 Git 署名和 1 月、7 月的时区换算。 |
 | 持续输出 | 在残缺记录后打印完整 JSON，再输出未闭合的私钥头和 `READY`，先核对下一条日志和就绪提示，再允许命令退出。 |
@@ -121,14 +121,14 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 ### Bash 返回脱敏
 
-**v1.5.0 开发版**　项目命令在 Mac 运行。Mac 的进程守护程序先处理最终的标准输出和标准错误，再经 SSH 发送给 VPS。命令成功、报错或主动退出都走这条路径。命令内部的管道、重定向、磁盘数据和 Git 历史不变。没有新增常驻服务或网络往返。
+**v1.5.0**　项目命令在 Mac 运行。Mac 的进程守护程序先处理最终的标准输出和标准错误，再经 SSH 发送给 VPS。命令成功、报错或主动退出都走这条路径。命令内部的管道、重定向、磁盘数据和 Git 历史不变。没有新增常驻服务或网络往返。
 
-稳定版 v1.3.1 依靠 VPS 的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 处理成功返回。v1.5.0 保留这项注册，只在成功事件中处理 SSH 自身产生的复用提示路径和会话授权值。
+旧版 v1.3.1 依靠 VPS 的同步 [PostToolUse](https://code.claude.com/docs/en/hooks#posttooluse-decision-control) 处理成功返回。v1.5.0 保留这项注册，只在成功事件中处理 SSH 自身产生的复用提示路径和会话授权值。
 
 | 常见命令 | 模型看到的结果 |
 | --- | --- |
 | `pwd`、`realpath`、`git rev-parse --show-toplevel` | 项目根和挂载根统一显示为 `[project]`。保留子路径和行号，常见用户主目录前缀显示为 `~`。`[project]` 仅供显示，命令仍使用实际路径或相对路径。 |
-| `command -v moli`、`which moli`、`ls -l "$(command -v moli)"` | v1.4.0 开发版将常规用户主目录下的项目工具路径显示为 `[tools]/moli`。命令执行、管道和重定向仍用真实路径。 |
+| `command -v moli`、`which moli`、`ls -l "$(command -v moli)"` | 将常规用户主目录下的项目工具路径显示为 `[tools]/moli`。命令执行、管道和重定向仍用真实路径。 |
 | `git config user.name`、`git config user.email` | 直接查询姓名显示 `[redacted]`，常见邮箱显示 `[email]`。配置列表的姓名值显示 `[name]`。 |
 | `git log`、`git show` 提交头、`git var`、`git shortlog`、`git blame` | 常见姓名和邮箱显示为 `[name]`、`[email]`，保留标准提交号、补丁和 blame 源码列。指定 `%an`、`%cn` 等姓名格式时，整行元数据可能显示为 `[identity]`。带补丁的结果经筛选可能丢失边界，`git show --format=…` 后的对象哈希也可能指向文件内容。这些情况优先保留原文。 |
 | `env`、`printenv`、`whoami`、`hostname` | 环境列表仅保留时区、语言和部分路径变量的处理结果，其他值和直接身份查询显示为 `[redacted]`。 |
@@ -137,7 +137,7 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 | `curl`、Python 等返回的地址或 JSON | 单独的非回环 IP 显示为 `[ip]`，常见令牌、主机名和时区字段会被替换。含 IP 的定位响应中，常见城市、坐标等字段显示为 `[location]`。纯文本日志中的 `location=…` 和明确的经纬度也会隐藏。没有网络信息的业务 JSON 会保留 `location`。同名字段仍可能被误判。 |
 | `ls -la`、`mkdir -p demo && ls -la demo` | 常见长列表的两列显示为 `[owner]` 和 `[group]`。保留文件名、大小和权限。`ls -la && cat sample.py` 只处理开头连续的清单，遇到正文即停止。 |
 | `pwd && cat example.py` | 将首行项目路径替换为 `[project]`，保留后续文件正文。 |
-| 直接展示凭据文件 | 调用前拒绝常见 `cat .env`、`head .npmrc`、`cat "$GIT_CONFIG_GLOBAL"` 等读取请求。v1.4.1 开发版还在 Mac 拒绝普通命令和子进程读写[指定凭据文件](setup-mac.md#凭据文件)。项目专用 Git 署名仍可供 Git 使用。 |
+| 直接展示凭据文件 | 调用前拒绝常见 `cat .env`、`head .npmrc`、`cat "$GIT_CONFIG_GLOBAL"` 等读取请求。Mac 沙箱也拒绝普通命令和子进程读写[指定凭据文件](setup-mac.md#凭据文件)。项目专用 Git 署名仍可供 Git 使用。 |
 
 常见身份查询与 `date` 或 `locale` 的组合，如 `whoami && date`、`hostname; date; locale`，整组结果显示为 `[redacted]`。单独查日期和语言仍显示命令环境。Mac 上的网络请求使用本机出口，服务端仍能观察来源地址。返回过滤无法限制程序发送的内容。
 
@@ -151,9 +151,9 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 
 直接分页查看提交时，`git log --format='%h %an %s' | head -3` 保留标题。统计时，`git log --format='%an' | sort | uniq -c` 先按原姓名分组，最终显示计数和 `[name]`。写盘、变量赋值和传给 `tee` 的数据保持原文。检测到自定义身份字段但无法确定姓名边界时，回显可能只剩提交号或 `[identity]`。需要后续处理时，建议用 `%h%x09%an%x09%s` 明确分隔。脚本内部生成的未知格式和提交正文不保证隐藏身份。
 
-**混合输出**　v1.3.1 在可识别的程序输出和日志中按记录处理完整 JSON（可跨行）和单行 Python 字典（最多 32,768 个字符）。支持记录独占一行、前后另有日志，以及 `[INFO]`、`response:` 等常见前缀。只替换命中的值，保留原有缩进、普通字段及字符串内的代码。
+**混合输出**　在可识别的程序输出和日志中按记录处理完整 JSON（可跨行）和单行 Python 字典（最多 32,768 个字符）。支持记录独占一行、前后另有日志，以及 `[INFO]`、`response:` 等常见前缀。只替换命中的值，保留原有缩进、普通字段及字符串内的代码。
 
-**v1.4.1 开发版**　常见 `printf`、`echo`、Python、Node 和构建输出共用字段识别。比如 `username=demo ip=203.0.113.7 ok=true` 会显示为 `username=[redacted] ip=[ip] ok=true`。支持常见的键值行、独占一行的用户路径、日期里的时区和带 `set -e` 的多行文件列表。单独运行 `date` 仍可查看当前命令环境。
+**程序日志**　常见 `printf`、`echo`、Python、Node 和构建输出共用字段识别。比如 `username=demo ip=203.0.113.7 ok=true` 会显示为 `username=[redacted] ip=[ip] ok=true`。支持常见的键值行、独占一行的用户路径、日期里的时区和带 `set -e` 的多行文件列表。单独运行 `date` 仍可查看当前命令环境。
 
 **v1.5.0 的多字段日志**　同一行出现 `user=demo logged in token=fake order=17` 时，用户名和令牌分别替换，保留 `logged in` 和订单号。也检查带颜色的字段、多行 Node 对象和 Python 字典的常见写法、JSON 数组和嵌套编码的日志、命令行密码、设备标识及有明确标记的私钥块。普通 `diff` 正文、包名版本、`token: null` 等状态保留。裸数字可能有多种含义。`version 1.2.3.4` 和单独执行 `工具名 --version` 打印的四段版本号会保留。普通日志里没有上下文的 `1.2.3.4` 按 IP 处理。
 
@@ -182,6 +182,8 @@ Git 根路径和 rg 文件搜索、内容命中及无匹配检查都先核对 PA
 **日志和源码混在一起时**　例如 `cat a.py; python3 build.py` 中，Mac 单独识别直接读取的文件内容，只过滤后面的程序输出。前面有 `$(...)` 或向其他明确文件重定向时，也会识别直接读取。命令先重定向输出、再回读同一文件时，回显按运行日志处理。支持列出文件名的简单循环、`cat -n`、`nl -ba`、`sed -n '3,6p'` 和 `git show HEAD:svc.py`。程序生成的内容即使经过 `cat <(python3 app.py)` 或 `python3 app.py | sed -n 1p`，仍按日志处理。
 
 复杂脚本、动态文件名或来源不明的文本可能误判。例如单独打印 `password: string` 会隐藏类型名。核对源码请直接读取文件。Bash 单独用 `cat` 查看 `.log` 或 `.jsonl` 会过滤日志。原生 Read 直接读取文件，日志里的凭据也会保持原文。直接查询身份或输出敏感变量可能整段隐藏。
+
+**已知限制**　程序用“密码已重置为…”、`password changed to …` 或 `new token issued: …` 等语句打印凭据时，值可能原样返回。部分令牌前缀、预签名链接和特殊路径也可能漏过过滤。请在程序中避免记录敏感值。陌生的 `xxxKey` 业务字段、用 `xargs` 搜索或先写入再经管道读取的源码可能被多隐藏。
 
 **边界**　过滤器只处理经 `mac-run` 回传的项目命令。像 `operator`、`owner`、`server`、`登录名` 这样的字段仍可能显示真实身份或主机名。普通文件读取、原生文件工具、内部 Git、rg 搜索命中和 `#vps` 命令不做通用日志替换。Mac 沙箱继续保护[指定凭据文件](setup-mac.md#凭据文件)。程序自己发出的网络请求、命令参数、历史记录和文件内的真实密钥不受输出过滤保护。VPS 本地产生的 SSH 失败提示也可能保留原文。
 
@@ -356,35 +358,18 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ### v1.5.0 Mac 回传脱敏
 
-本节适用于从 v1.4.3 或较早的 v1.5.0 开发快照切换到已审查、已提交的新版。请核对提交和文件内容，同一版本号也可能使用不同的过滤器。旧版本还需核对下方对应的凭据保护、工具和 SSH 授权迁移要求。不要在两端版本混用时启动会话。
+从 v1.3.1、v1.4 系列开发版或 v1.5.0 开发快照直接升级，无需逐版安装。先确认启动、构建和测试能使用默认值或[无密钥的开发配置](setup-mac.md#凭据文件)。升级期间先不要开新会话。
 
-1. 用原版本运行 `scripts/cvm status`，保存版本名和安装记录。备份每台 Mac 上的 `/Library/ClaudeMac/project_gate.py` 和已有的 `output_filter.py`。退出所有项目窗口，确认没有运行中的任务，再正常卸载空闲挂载。
-2. 在每台 Mac 上由管理员按[受限入口要求](setup-mac.md#动态目录沙箱)先安装 `output_filter.py`，再替换 `project_gate.py`。逐一核对属主、权限和文件内容。两个文件都在安装清单之外，`cvm upgrade` 不会代装。保留个人设置、现有 SSH 授权、沙箱和免确认模式。
+从 v1.2.0 或更早版本升级，先核对[受限回连迁移](#v121-受限回连迁移)，提前记下第二台 Mac 需要续接的会话 ID。用过 v1.2.1 开发版的用户还要[核对旧版账号级限制](setup-vps.md#5-cli-设置与全局规则)。
+
+1. 用原版本运行 `scripts/cvm status`，保存版本名和安装记录。备份每台 Mac 上的 `/Library/ClaudeMac/project_gate.py` 和已有的 `output_filter.py`。退出所有项目窗口，用 `scripts/cvm sessions` 核对会话已结束，确认没有运行中的任务。在 VPS 以 `claude` 用户对已核对的空闲项目挂载逐一运行 `fusermount3 -u '<具体挂载点>'`。忙挂载先查使用者，不强制卸载。
+2. 每台 Mac 通过 Git 获取 `v1.5.0` 标签，核对本地改动已妥善保留。由管理员按[受限入口要求](setup-mac.md#动态目录沙箱)先安装 `output_filter.py`，再替换 `project_gate.py`。逐一核对属主、权限和文件内容。两个文件都在安装清单之外，`cvm upgrade` 不会代装。保留个人设置、现有 SSH 授权、沙箱和免确认模式。
 3. 第一台 Mac 运行 `scripts/cvm upgrade --dry-run`。核对 VPS 的 `mac-project` 和 `route-bash-to-mac.py`，确认后运行 `scripts/cvm upgrade`。第二台 Mac 在相同提交运行 `scripts/cvm install mac --dry-run`，核对后运行 `scripts/cvm install mac`。共享 VPS 只升级一次。
 4. 每台 Mac 依次运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。检查退出码 0、17 对应的双路回传、Git 身份与时间、报错路径、源码和写盘对照。确认能在测试命令退出前收到 `READY`。受限入口、过滤器或深检脚本内容变化后，旧深检结果失效。新会话只用虚构值复验。
 
-**回退**　先退出项目会话、释放空闲挂载。按[定点回退](#定点回退)恢复原 VPS 脚本和两台 Mac 的用户侧入口。管理员再恢复旧版 `project_gate.py` 和原有过滤文件。原来没有过滤文件时，把本次新增的文件移到备份目录。用原版仓库逐台复查。回到 v1.4.3 后，失败命令的输出可能重新暴露原值。
+**回退**　先退出项目会话、释放空闲挂载。按[定点回退](#定点回退)恢复原 VPS 脚本和两台 Mac 的用户侧入口。管理员再恢复旧版 `project_gate.py` 和原有过滤文件。原来没有过滤文件时，把本次新增的文件移到备份目录。用原版仓库逐台复查。回退到 v1.3.1 后，普通项目命令可重新读取指定凭据文件，失败命令的输出也可能重新暴露原值。
 
-### v1.4.3 日志脱敏
-
-开发版尚未发布。已安装 v1.4.1 或 v1.4.2 时，Mac 受限入口、SSH 授权、Hook 注册、个人配置和免确认模式均可沿用。从 v1.3.1 或 v1.4.0 升级时，直接按[下一节](#v141-凭据保护和本机工具)更新到目标版本，无需先安装 v1.4.1。
-
-1. 用原版本运行 `scripts/cvm status`，备份安装记录和原 VPS 返回 Hook。退出项目会话，正常卸载空闲挂载。
-2. 在第一台 Mac 的目标提交上运行 `scripts/cvm upgrade --dry-run`。从 v1.4.1 或 v1.4.2 升级时，预期只有 VPS 的 `route-bash-to-mac.py` 内容变化。核对后执行 `scripts/cvm upgrade`。第二台 Mac 使用同一提交运行 `scripts/cvm install mac --dry-run`，核对后执行 `scripts/cvm install mac`。
-3. 在每台 Mac 的普通终端运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。核对复合命令两个输出通道的日志、SSH 提示路径、源码保真和凭据保护检查。新会话仅使用虚构样例验证，切勿查询真实账号、网络地址或凭据。
-
-回退时按[定点回退](#定点回退)恢复前一版脚本和安装记录，再用原版本复查。回退到 v1.4.2 或更早版本后，复合命令或带文字前缀的日志可能重新暴露原值。
-
-### v1.4.1 凭据保护和本机工具
-
-开发版尚未发布。以下步骤适用于从 v1.3.1 或 v1.4.0 开发版切换到同一份已审查、已提交的代码。先确认项目支持[不含密钥的开发配置](setup-mac.md#凭据文件)。更早的版本先核对下方迁移要求。
-
-1. 用原版本记录 `scripts/cvm status`，备份各台 Mac 的 `/Library/ClaudeMac/project_gate.py` 和安装记录。退出两台 Mac 的项目会话，正常卸载空闲挂载。已有进程不会自动切换到新沙箱。
-2. 在每台 Mac 按[动态目录沙箱](setup-mac.md#动态目录沙箱)更新受限入口，核对文件与目标提交一致。这个文件由管理员维护，`cvm upgrade` 不会替换它。SSH 授权、个人配置、Hook 注册和权限模式保持原样。
-3. 第一台 Mac 先执行 `scripts/cvm upgrade --dry-run`，检查 VPS 路由脚本及安装记录，再执行 `scripts/cvm upgrade`。第二台只需预览 `scripts/cvm install mac --dry-run`，核对后执行 `scripts/cvm install mac`。
-4. 逐台执行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。确认工具只读、三条通道的凭据读写检查和日志脱敏均通过。旧深检记录不能替代本次检查。新开会话核对[本机开发工具](setup-mac.md#本机开发工具)，用虚构参数验证项目启动、构建和测试。
-
-回退时退出项目会话，卸载空闲挂载，逐台恢复备份的 Mac 受限入口，按[定点回退](#定点回退)恢复同版桥接和记录。用原版本复查。回退后普通项目脚本将重新有权读取这些配置。无需删除工具、缓存或个人文件。
+以下各节保留旧版迁移步骤。升级到 v1.5.0 时，受限入口和过滤器一律使用目标标签的文件。
 
 ### v1.3.1 混合输出脱敏
 

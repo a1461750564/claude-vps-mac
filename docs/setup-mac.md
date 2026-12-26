@@ -27,9 +27,9 @@ LC_ALL=en_US.UTF-8 /usr/bin/python3 -c 'import locale; print(locale.setlocale(lo
 
 沿用运行 `claude` 的 Mac 账号。无需创建用户、改项目权限或登记目录。**首次切换前先获得机主同意**，按[迁移与回退](operations.md#升级部署)备份、核对旧授权并关闭旧连接。
 
-1. 本机管理员将同一版本、已审查的 [project_gate.py](../scripts/mac/project_gate.py) 单独安装在 `/Library/ClaudeMac/project_gate.py`。目录由 `root:wheel` 持有，权限 755，文件 644，不使用符号链接。若已存在，先备份并核对差异。不要从可被项目改写的路径运行强制命令。
-   - **v1.5.0 开发版** 还需将同一提交的 [output_filter.py](../scripts/mac/output_filter.py) 安装在 `/Library/ClaudeMac/output_filter.py`，同样为 `root:wheel`、权限 644。先安装过滤文件，再更新入口。两者均由管理员维护，`cvm install mac` 只更新用户侧文件。旧稳定版不需额外文件。即使两次更新都标为 v1.5.0，也要核对这两个文件的实际内容，再运行[新版深检](operations.md#隐私隔离检查)。
-   - 安装后对两个文件分别运行 `cmp scripts/mac/project_gate.py /Library/ClaudeMac/project_gate.py` 和 `cmp scripts/mac/output_filter.py /Library/ClaudeMac/output_filter.py`，退出码都应为 0。详见[升级与回退](operations.md#v150-mac-回传脱敏)。
+1. 本机管理员将同一标签的两个文件安装到 `/Library/ClaudeMac/`，先装 [output_filter.py](../scripts/mac/output_filter.py)，再装 [project_gate.py](../scripts/mac/project_gate.py)。目录和文件都由 `root:wheel` 持有，目录权限 755，文件权限 644，不使用符号链接。已有文件先备份并核对差异。不要从可被项目改写的路径运行强制命令。
+   - `cvm install mac` 和 `cvm upgrade` 都不会代装这两个文件。每台 Mac 各装一次。
+   - 在仓库根目录分别运行 `cmp scripts/mac/output_filter.py /Library/ClaudeMac/output_filter.py` 和 `cmp scripts/mac/project_gate.py /Library/ClaudeMac/project_gate.py`，退出码都应为 0。详见[升级与回退](operations.md#v150-mac-回传脱敏)。
 2. 为当前账号配置下节的项目专用公钥。保证同一把密钥没有其他普通授权，VPS 也不保留旧的宽权限回连。检查登录脚本不从项目目录加载代码。安装器不会替你改 SSH 或系统权限。
 3. 从具体目录启动。Mac 按真实路径、卷和目录身份绑定授权。同目录窗口共享一轮授权，不同项目各自隔离。父子目录不能同时授权，也不允许授权整盘、主目录、SSH 配置或启动器所在目录。不要把密钥、外部文件的硬链接或其他卷的挂载点放在项目里，`.gitignore` 不控制访问。
 
@@ -44,7 +44,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 | `home/` | `HOME`，不指向个人主目录 |
 | `cache/` | `XDG_CACHE_HOME`，npm 和 pip 分别使用 `npm/` 和 `pip/` 子目录 |
 | `tmp/` | `TMPDIR`，临时文件不放在项目根目录 |
-| `tools/` | v1.4 系列开发版给普通命令提供的只读入口，不加入 SFTP 和搜索通道 |
+| `tools/` | 普通命令使用的只读入口，不加入 SFTP 和搜索通道 |
 | `gitconfig` | 仅启动器写入，权限为 `0600`，项目命令只读 |
 | `project` | Mac 启动器记录项目绝对路径，权限为 `0600`。仅供本机清单使用，项目命令和 SFTP 都不能读取 |
 
@@ -56,7 +56,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 
 ### 本机开发工具
 
-从 v1.4.0 开发版起，每个项目的第一个窗口启动时识别本机工具，不运行这些工具。普通命令的 PATH 先查原有系统和 Homebrew 目录，再查项目专用的 `tools/`。同项目多窗口共用这份结果。安装、升级或切换版本后，退出该项目的所有窗口再打开。两台 Mac 各自识别。
+每个项目的第一个窗口启动时识别本机工具，不运行这些工具。普通命令的 PATH 先查原有系统和 Homebrew 目录，再查项目专用的 `tools/`。同项目多窗口共用这份结果。安装、升级或切换版本后，退出该项目的所有窗口再打开。两台 Mac 各自识别。
 
 | 安装方式 | 识别范围 |
 | --- | --- |
@@ -73,9 +73,9 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 
 ### 凭据文件
 
-v1.3.0 的 SFTP 和搜索沙箱按文件名限制数据读取和写入，覆盖项目内各级目录。包含 `.env`、`.env.local`、`.env.development`、`.env.production`、`.env.test`、`.env.staging` 及后四项的 `.local` 后缀、`.npmrc`、`.pypirc`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。文件名仍可能出现在目录列表和 Git 状态中。`.env.example`、`.env.template` 和 `.pub` 文件照常可读。
+Mac 沙箱按文件名限制读写，覆盖项目内各级目录。包含 `.env`、`.env.local`、`.env.development`、`.env.production`、`.env.test`、`.env.staging` 及后四项的 `.local` 后缀、`.npmrc`、`.pypirc`、`id_rsa`、`id_ed25519`、`id_ecdsa`、`id_dsa`。文件名仍可能出现在目录列表和 Git 状态中。`.env.example`、`.env.template` 和 `.pub` 文件照常可读。
 
-**从 v1.4.1 起的 开发版**　Mac 沙箱对回连命令、子进程、搜索和 SFTP 统一限制读写。即使 Claude 处于免确认模式，构建脚本也不能读取这些文件。日常 Mac 终端和编辑器不受影响。稳定版 v1.3.1 和 v1.4.0 开发版中的普通项目脚本仍可读取这些文件。
+**升级须知**　回连命令、子进程、搜索和 SFTP 共用这项限制。即使 Claude 处于免确认模式，构建脚本也不能读取这些文件。日常 Mac 终端和编辑器不受影响。从 v1.3.1 升级前，请核对原来会读取这些文件的项目脚本。
 
 **启动、构建与测试**
 

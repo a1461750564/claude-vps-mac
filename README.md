@@ -4,7 +4,7 @@
 
 在 Mac 的项目目录输入 `claude`。模型请求从 VPS 发出，文件改动直接写入本地工作区。你可以继续用熟悉的编辑器查看 diff，无需同步仓库，也不用在 VPS 上重装项目依赖。
 
-[安装](#安装) · [日常使用](#日常使用) · [权限与隐私](#权限与隐私) · [升级](#升级到-v131) · [架构](docs/architecture.md) · [更新日志](CHANGELOG.md)
+[安装](#安装) · [日常使用](#日常使用) · [权限与隐私](#权限与隐私) · [升级](#升级到-v150) · [架构](docs/architecture.md) · [更新日志](CHANGELOG.md)
 
 ![Mac 通过 SSH 或 Mosh 发起会话，VPS 上的 Claude Code 通过 SSH 连回 Mac 操作项目。](docs/assets/mac-vps.webp)
 
@@ -29,7 +29,7 @@ Mac 通过 Tailscale 私网连接 VPS，终端支持 SSH 和 Mosh。VPS 再通�
 ### 1. 在 Mac 获取稳定版
 
 ```bash
-git clone --branch v1.3.1 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.5.0 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -40,7 +40,7 @@ scripts/cvm install mac --dry-run
 
 先完成[向导前的准备](docs/deploy.md#向导开始前)。向导会检查连接和环境，SSH 授权与系统设置需要你提前配置。
 
-- **[Mac](docs/setup-mac.md)** 需要系统 Python 3、Git、`rg`、远程登录和可用的目录沙箱。
+- **[Mac](docs/setup-mac.md)** 需要系统 Python 3、Git、`rg`、远程登录和可用的目录沙箱。由本机管理员[安装并核对两个受限入口文件](docs/setup-mac.md#动态目录沙箱)，先装 `output_filter.py`，再装 `project_gate.py`。
 - **[VPS](docs/setup-vps.md)** 需要至少 4 GB 内存，支持 TUN、FUSE，允许普通用户创建用户命名空间和挂载命名空间。安装或登录 Claude Code 前，先核实实际出口地区，按该地区设置[时区和语言](docs/setup-vps.md#配置-claude-出口的时区与语言)，并同步时钟。
 - **[双向 SSH](docs/deploy.md#向导开始前)** 两端加入同一个 Tailscale 私网。Mac 分别配置管理和日常登录，VPS 使用专用密钥连回 Mac 的[受限入口](docs/setup-mac.md#动态目录沙箱)。启动器不回退到公网 SSH。
 
@@ -83,7 +83,7 @@ scripts/cvm status
 
 **验证执行位置**　让 Claude 用 Bash 运行 `uname -s`，应返回 `Darwin`。需要在 VPS 执行时，在命令末尾加 `#vps`。例如 `uname -s #vps` 应返回 `Linux`。
 
-**本机工具（开发版）**　已经装在 Mac 上的 Moli 等命令，可以直接让 Claude 运行 `moli --version`。启动器自动识别[支持的安装方式](docs/setup-mac.md#本机开发工具)，无需复制工具或开放整个主目录。找不到 Node 工具链时，也会检查 EnvKit 当前选用的 Node、npm 和 npx。当前稳定版 v1.3.1 尚未包含这项改动。
+**本机工具**　Mac 上已安装 Moli 时，可以让 Claude 直接运行 `moli --version`。启动器会识别[支持的独立程序、npm、pipx 和 uv 工具](docs/setup-mac.md#本机开发工具)。找不到 Node、npm 和 npx 时，也会检查 EnvKit 当前选用的版本。新装工具后，退出该项目的所有窗口再打开。
 
 **断线与退出**　Mosh 短暂断网时保留终端窗口，等网络恢复。正常退出用 `/exit`。同一目录的多个窗口共享授权和挂载，最后一个本地启动器退出后，Mac 收回授权。重新进入原目录，用 `claude -c` 续聊。
 
@@ -93,31 +93,27 @@ scripts/cvm status
 
 - **Mac 访问范围**由本机沙箱控制。项目命令使用独立的 HOME、缓存和临时目录，时区和语言跟随 VPS。沙箱不可用时停止启动。依赖 Docker socket 或 ssh-agent 的流程会受限。[沙箱规则](docs/setup-mac.md#动态目录沙箱)
 - **VPS 文件权限**由服务器账号和 Claude Code 的权限设置决定。Mac 的目录限制不保护 VPS 上的其他文件。开启免确认模式前请核对[工具权限](docs/setup-vps.md#5-cli-设置与全局规则)。
-- **代码和命令输出**会经过 VPS，也可能随对话发送给 Anthropic。部分 Bash 输出会[自动脱敏](docs/operations.md#bash-返回脱敏)，源码和补丁保留原文。
-- **凭据文件**按文件名保护。稳定版 v1.3.1 的文件工具和搜索会拒读 `.env`、`.npmrc` 等[指定文件](docs/setup-mac.md#凭据文件)，项目脚本仍能读取。
+- **凭据文件**由 Mac 按文件名保护。项目命令、子进程、搜索和文件工具都不能读写 `.env`、`.npmrc` 等[指定文件](docs/setup-mac.md#凭据文件)，免确认模式也一样。模板 `.env.example` 可以读取。项目需要真实凭据时，请在普通 Mac 终端完成相关步骤。
+- **命令输出**会经过 VPS，也可能随对话发送给 Anthropic。Mac 在 SSH 回传前处理项目命令的标准输出和标准错误，成功和失败的命令都适用。磁盘文件、命令内部的管道数据和退出码保持不变。
 
-**v1.5.0 开发版**沿用 v1.4.1 的 Mac 沙箱。免确认会话里的命令和子进程也不能读写受保护的凭据文件。项目需要配置时，请准备[不含密钥的开发参数](docs/setup-mac.md#凭据文件)。普通 Mac 终端不受影响。
+例如，构建失败时，Claude 仍能看到排序字段和报错原因。
 
-**命令成功或失败，Mac 都先处理输出再发给 VPS。** 例如构建报错时，`user=demo logged in token=fake order=17` 会显示为 `user=[redacted] logged in token=[redacted] order=17`。报错原因、订单号、测试通过数和退出码保留。
+```text
+原始日志  sortKey: createdAt APP_KEY=demo status=401
+会话显示  sortKey: createdAt APP_KEY=[redacted] status=401
+```
 
-**字段名和内容一起判断。** 快捷键 `hotkey: ctrl+k`、排序字段 `sortKey: createdAt` 和缓存索引 `cacheKey=user:12` 保留原样。`APP_KEY`、`--master-key`、`SMTP_PASS` 和 `支付密码` 等凭据字段会隐藏值。无法确认用途的 `xxxKey` 也优先隐藏。
+常见的源码查看和补丁保留原文。查看 Git 历史时，可识别的署名会隐藏，日期统一按 UTC 显示，实际提交记录不变。
 
-**查代码时保留原文。** 例如 `cat a.py; python3 build.py` 会保留文件里的 `password = "example"`，同时隐藏构建日志里同样的密码值。循环读文件、`nl -ba`、`git show HEAD:文件` 和真实补丁也有对应检查。用 `git log --format='%h %an %s' | head -3` 查看最近提交时，提交号和标题保留，作者显示为 `[name]`。可识别的 Git 日期统一按 UTC 显示。提交记录和写入磁盘的数据不变。
+**别把真实密钥写进日志。** 部分自然语句中的口令可能漏过过滤。原生 Read、搜索命中、提交说明和 `#vps` 输出也可能保留敏感原文。陌生的业务键和复杂管道里的源码可能被多隐藏。[脱敏范围与已知限制](docs/operations.md#bash-返回脱敏)
 
-**查日志要注意入口。** 用 Bash 单独 `cat app.log` 会经过过滤。原生 Read 会读到文件原文，包括日志里的真实密钥。提交说明里的签名也可能包含真实邮箱。复杂脚本里分不清源码和日志时，会优先过滤日志。请只用虚构值验收。[覆盖范围和例外](docs/operations.md#bash-返回脱敏)
+## 升级到 v1.5.0
 
-## 升级到 v1.3.1
+从 v1.3.1 或 v1.4 系列开发版可直接升级。**先更新每台 Mac 的两个受限入口文件，再升级共享 VPS。** `cvm upgrade` 不会替换管理员维护的文件。
 
-验证 v1.5.0 开发版要先[更新每台 Mac 的两个受限入口文件](docs/operations.md#v150-mac-回传脱敏)，再更新 VPS。以下步骤适用于稳定版。
+1. 在原版本运行 `scripts/cvm status`，备份配置和入口文件。退出所有项目会话，按[升级与回退手册](docs/operations.md#v150-mac-回传脱敏)释放空闲挂载。更早版本先核对 SSH 授权和旧版文件权限。
+2. 每台 Mac 获取 `v1.5.0` 标签，按[受限入口说明](docs/setup-mac.md#动态目录沙箱)依次安装并核对 `output_filter.py`、`project_gate.py`。确认项目能使用默认值或无密钥的开发配置。
+3. 第一台 Mac 运行 `scripts/cvm upgrade --dry-run`，核对后运行 `scripts/cvm upgrade`。如果还有第二台已接入的 Mac，在该机只运行 `scripts/cvm install mac --dry-run` 和 `scripts/cvm install mac`。
+4. 每台 Mac 分别运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。确认版本一致、深检通过后，再开新会话。
 
-先备份个人配置，退出项目会话，按[升级与回退手册](docs/operations.md#升级部署)卸载空闲挂载。根据当前版本检查迁移要求。
-
-- **v1.2.0 及更早版本**需要迁移每台 Mac 的 SSH 授权，确认双向私网连接。第二台 Mac 如需续聊，请提前记下会话 ID。
-- **v1.2.1 开发版**需要先更新每台 Mac 的受限入口，再升级 VPS 并核对[旧版文件权限](docs/setup-vps.md#5-cli-设置与全局规则)。
-- **v1.3.0 开发版**可沿用已有入口和 SSH 授权。
-
-1. 在第一台 Mac 的新版仓库运行 `scripts/cvm upgrade --dry-run`，核对后运行 `scripts/cvm upgrade` 升级这台 Mac 和 VPS。
-2. 如果有第二台 Mac，在它的同版本仓库运行 `scripts/cvm install mac --dry-run`，核对后运行 `scripts/cvm install mac`，只更新本机。
-3. 在每台 Mac 上分别运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。
-
-[故障排查](docs/operations.md#诊断顺序) · [完整文档](docs/README.md) · [配置示例](examples/README.md) · [开发与测试](docs/validation.md#开发与测试) · [v1.3.1 发布页](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.3.1)
+[故障排查](docs/operations.md#诊断顺序) · [完整文档](docs/README.md) · [配置示例](examples/README.md) · [开发与测试](docs/validation.md#开发与测试) · [v1.5.0 发布页](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.5.0)

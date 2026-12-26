@@ -70,7 +70,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。Mac 的 SFTP 和搜索通道共用[凭据文件规则](setup-mac.md#凭据文件)。`mac-rg` 通过 `mac-project search` 请求 `cvm-search-v3` 沙箱，遍历时排除受保护文件，显式路径和符号链接仍受 Mac 策略限制。命中正文和偏移量不做字符串替换。
-- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。v1.5.0 把[日志脱敏](operations.md#bash-返回脱敏)放到 Mac 端。受限入口将同目录的过滤代码交给沙箱内的进程守护程序。它只处理 `mac-run` 发起的命令，分别读取标准输出和标准错误，保留退出码。守护程序分别维护两路输出的状态。先区分文件正文、Git 元数据和日志。处理日志时先识别完整 JSON，再从可见文本定位各个敏感值，合并重叠范围后替换。终端颜色控制符不参与匹配。多行 JSON 最多等待 1 秒，下一行明显不属于当前记录时立即继续。命令内部和写盘的数据不变。CLI 内部的 Git、rg 和 SFTP 仍按各自协议传输。
+- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。两种命令和 SFTP 在 Mac 上共用凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。v1.5.0 把[日志脱敏](operations.md#bash-返回脱敏)放到 Mac 端。受限入口将同目录的过滤代码交给沙箱内的进程守护程序。它只处理 `mac-run` 发起的命令，分别读取标准输出和标准错误，保留退出码。守护程序分别维护两路输出的状态。先区分文件正文、Git 元数据和日志。处理日志时先识别完整 JSON，再从可见文本定位各个敏感值，合并重叠范围后替换。终端颜色控制符不参与匹配。多行 JSON 最多等待 1 秒，下一行明显不属于当前记录时立即继续。命令内部和写盘的数据不变。CLI 内部的 Git、rg 和 SFTP 仍按各自协议传输。
 
   设计参考了 [Magpie](https://github.com/yetone/magpie/blob/main/README.zh-CN.md) 在本地替换敏感值的思路、[Presidio](https://github.com/microsoft/presidio/blob/main/presidio-anonymizer/presidio_anonymizer/core/engine_base.py) 按位置处理文本的方式，以及 [Gitleaks](https://github.com/gitleaks/gitleaks/blob/master/README.md#configuration) 的关键词预筛选。实现只用 Python 标准库，无需安装这些项目，也不保存替换前后的映射。
 - VPS 上的 `PostToolUse` 只处理成功事件里 SSH 自身产生的复用提示路径和临时授权值。Mac 回传无需等待返回 Hook。没有新增 SSH 往返、后台服务或模型代理。此处理不防范能够自行构造回连请求的 VPS 账号，目录访问仍由 Mac 沙箱约束。
@@ -78,7 +78,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 - 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示回到项目目录或改用相对路径。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
-- `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`。受限入口优先使用固定工具路径，v1.4.0 开发版在末尾加入本轮授权的[只读工具入口](setup-mac.md#本机开发工具)。Mac 按目录身份分配独立的 HOME、缓存和临时目录。项目命令可读取启动器按姓名、邮箱生成的 Git 配置，SSHFS 仅映射项目。守护程序只保留必要的账号、路径、Git 和时区语言变量，`mac-run` 再导出两个项目路径变量。
+- `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`。受限入口优先使用固定工具路径，在末尾加入本轮授权的[只读工具入口](setup-mac.md#本机开发工具)。Mac 按目录身份分配独立的 HOME、缓存和临时目录。项目命令可读取启动器按姓名、邮箱生成的 Git 配置，SSHFS 仅映射项目。守护程序只保留必要的账号、路径、Git 和时区语言变量，`mac-run` 再导出两个项目路径变量。
 - 启动器只在项目会话的 CLI 进程环境中设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`，关闭启动时的 [Git 上下文](operations.md#自动注入的上下文)。两个同步 Hook 均可直接启动隔离模式的 Python，避免经由 shell。返回处理发生在命令结束后，不替换 Git 配置或修改提交对象。
 - CLI 自身的 git 调用（如 diff、worktree 和旧版的启动快照）经 PATH 上的 mac-git 包装，用同一通道在 Mac 执行。挂载外的目录、参数或环境变量含 VPS 路径、`--version`/`help` 时仍用 VPS git。`rev-parse`、`worktree` 输出中的 Mac 项目路径换回挂载路径；Mac 上设置 `GIT_CEILING_DIRECTORIES`，仓库查找止于项目目录，与挂载上的结果一致。
 - Glob/Grep 使用 PATH 上的 mac-rg，在 Mac 本地运行 rg；只映射文件参数与结果中的路径，保留正则、glob、命中文本、JSON 偏移和退出码。VPS 路径、版本/帮助、主机专用处理器或非标准输出格式仍使用 `/usr/bin/rg`。已选择 Mac 路由的调用若 SSH 失败，不会在 VPS 重新搜索。两端都需要 rg；切换设置只属于 Mac 项目会话。[官方环境变量说明](https://code.claude.com/docs/en/env-vars)

@@ -269,9 +269,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 从 v1.3.0 起，项目**内部**的[指定凭据文件](setup-mac.md#凭据文件)另由 Mac 入口限制访问。已有的 `PreToolUse` 和 `PostToolUse` 注册保持不变。从更早版本升级，先逐台更新 Mac 入口，再一起更新 VPS 的 `mac-project`、`mac-run`、`rg` 包装和路由脚本。不要为新版搜索报错而回退到不受限的命令通道。
 
-从 v1.3.0 [升级到 v1.3.1](operations.md#升级部署)时，只需按现有流程更新桥接并重跑深检。返回脱敏复用同步 `PostToolUse`，不新增进程或网络往返，不修改 `bypassPermissions` 或其他权限设置。
-
-**v1.5.0 开发版**　先[逐台更新 Mac 的受限入口和输出过滤文件](operations.md#v150-mac-回传脱敏)，再更新共享 VPS 的 `mac-project` 和路由脚本。保留现有 Hook 注册、启动提示和权限模式。新版 `mac-project` 要求 Mac 侧过滤器可用，缺失时停止项目命令。Mac 在 SSH 回传前处理两路输出，VPS 的返回 Hook 只处理 SSH 提示中的路径和会话授权值。升级后通过 `scripts/cvm doctor --deep` 核对合并报错、图形 Git 提交头、彩色和多行日志、`diff` 正文，以及残缺日志后的完整记录。原生 Read 仍通过挂载读取原文，勿用真实凭据验收。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
+**升级到 v1.5.0**　先[逐台更新 Mac 的受限入口和输出过滤文件](operations.md#v150-mac-回传脱敏)，再更新共享 VPS 的 `mac-project` 和路由脚本。保留现有 Hook 注册、启动提示和权限模式。新版 `mac-project` 要求 Mac 侧过滤器可用，缺失时停止项目命令。Mac 在 SSH 回传前处理两路输出，VPS 的返回 Hook 只处理 SSH 提示中的路径和会话授权值。升级后通过 `scripts/cvm doctor --deep` 核对合并报错、图形 Git 提交头、彩色和多行日志、`diff` 正文，以及残缺日志后的完整记录。原生 Read 仍通过挂载读取原文，勿用真实凭据验收。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
@@ -282,7 +280,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 }
 ```
 
-**提交时间**　[这里配置的 `env.TZ`](#固定-claude-会话环境)影响命令环境和新提交的默认时间。v1.5.0 的 Mac 过滤器对能识别的 Git 日期单独使用固定时区显示，不读取设备时区，不改提交记录。保留现有设置即可，升级后按[隐私隔离检查](operations.md#隐私隔离检查)复验。
+**提交时间**　[这里配置的 `env.TZ`](#固定-claude-会话环境)影响命令环境和新提交的默认时间。v1.5.0 的 Mac 过滤器将可识别的 Git 日期统一换算到 UTC 显示，不读取设备时区，不改提交记录。保留现有设置即可，升级后按[隐私隔离检查](operations.md#隐私隔离检查)复验。
 
 **Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
 
