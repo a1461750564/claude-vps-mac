@@ -23,6 +23,7 @@ BRIDGE = '/usr/local/bin/mac-project'
 LAUNCHER = str(HOME / '.local/bin/claude-mac')
 CLI = str(HOME / '.local/bin/claude')
 HOOK = str(HOME / '.claude/hooks/route-bash-to-mac.py')
+SSH_CONFIG_DIR = Path('/etc/ssh/ssh_config.d')
 RUN = str(HOME / '.local/bin/mac-run')
 WRAPPERS = HOME / '.local/libexec/claude-mac'
 
@@ -389,11 +390,26 @@ def check_result_hook(env, run_hook, zone):
     safe_fields = ('profile: {"username":"[redacted]","hostname":"[redacted]","email":"[email]","ok":true}\n'
                    'ip=[ip] timezone=[redacted] access_token=[redacted] ok=true\n'
                    '~/src\nSat Jan  1 00:00:00 [timezone] 2000\nconst demo = {"token":"literal"};')
+    logs = ('stdout {"password":"synthetic","order":17}\n'
+            '2026-01-01T12:34:56+09:00 INFO user {"access_token":"fake","ok":true}\n'
+            'From 203.0.113.7 and 2001:db8::7 as demo@example.invalid in /Users/demo/src\n'
+            'Sat Jan  1 00:00:00 TST +0900 2000\n2026-01-01T12:34:56+09:00 Test/Zone')
+    safe_logs = ('stdout {"password":"[redacted]","order":17}\n'
+                 '2026-01-01T12:34:56[timezone] INFO user {"access_token":"[redacted]","ok":true}\n'
+                 'From [ip] and [ip] as [email] in ~/src\n'
+                 'Sat Jan  1 00:00:00 [timezone] 2000\n2026-01-01T12:34:56[timezone]')
+    socket = '/home/demo/.ssh/cvm-test'
+    warning = 'ControlSocket ' + socket + ' already exists, disabling multiplexing\n'
+    response.update(stdout=logs, stderr=warning)
+    output = simulate('cat sample.txt')
+    check(output and json.loads(output) == {'hookSpecificOutput': {
+        'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stderr=warning.replace(socket, '[ssh-path]'))}},
+        'SSH 连接提示脱敏或普通文件保真自检失败。')
     for command, raw, wanted in [
             ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
             ('echo start && python3 api.py', mixed, masked),
             ('printf "%s" ' + shlex.quote(mixed), mixed, masked),
-            ('set -e\npython3 api.py', fields, safe_fields),
+            ('set -e\npython3 api.py', fields + '\n' + logs, safe_fields + '\n' + safe_logs),
             ('set -eu\nls -la demo', row, safe_row),
             ('mkdir -p demo && ls -la demo', row, safe_row),
             ('command -v moli && moli --version', '/Users/demo/.local/state/claude-mac/projects/v2-'
@@ -591,7 +607,7 @@ def deep(request):
     privacy['vps_limits_off'] = True
     privacy['symlinks'] = True
     return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings,
-            'ssh_config_d': any(Path('/etc/ssh/ssh_config.d').glob('*.conf'))}
+            'ssh_config_d': any(SSH_CONFIG_DIR.glob('*.conf'))}
 
 
 def cleanup(launcher, control, session, source):

@@ -587,7 +587,7 @@ class BashResult(unittest.TestCase):
         raw = {'username': 'test', 'hostname': 'box.invalid', 'email': 'x@y.invalid',
                'ip': '203.0.113.7', 'timezone': 'Sample/Zone', 'access_token': 'fake', 'ok': True}
         want = {k: {'email': '[email]', 'ip': '[ip]', 'ok': True}.get(k, '[redacted]') for k in raw}
-        for label in ('', 'response: ', '[INFO] profile: '):
+        for label in ('', 'response: ', '[INFO] profile: ', 'stdout ', 'worker ', '2026-01-01 12:00:00 INFO user '):
             message = label + json.dumps(raw)
             for cmd in (r"printf '%s\n' " + shlex.quote(message), 'echo ' + shlex.quote(message),
                         "set -euo pipefail\npython3 -I -B - <<'PY'\nprint(" + repr(message) + ')\nPY'):
@@ -597,6 +597,71 @@ class BashResult(unittest.TestCase):
                     self.assertEqual(text, message + '\n')
                     for original in (cmd, decide(cmd)['command']):
                         self.assertEqual(self.displayed(original, text)[0], label + json.dumps(want) + '\n')
+
+    def test_timestamped_logs_keep_order_numbers_whitespace_and_literal_code(self):
+        prefix = '2026-01-01T12:34:56.123+09:00 [INFO] user '
+        raw = ('[{\r\n  "access_token":"fake", "password": "test", "order":123, "amount":9.70,\n'
+               '  "items":[{"email":"demo@example.invalid"}],"ok":false,"code":"token=literal"\n}]\r\n')
+        expected = raw.replace('"fake"', '"[redacted]"').replace('"test"', '"[redacted]"').replace(
+            'demo@example.invalid', '[email]')
+        line = prefix + raw + "worker {'language': 'x', 'count': 2}\n"
+        shown = prefix.replace('+09:00', '[timezone]') + expected + "worker {'language': '[redacted]', 'count': 2}\n"
+        for cmd in ('python3 demo.py', 'node demo.js', 'printf "%s" demo', 'npm test', 'cat logs.jsonl'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, line, line), (shown, shown))
+
+    def test_plain_messages_mask_addresses_and_timezones_in_both_streams(self):
+        raw = ('Connected to 203.0.113.7:22 and [2001:db8::7] as demo+test@example.invalid in /Users/demo/src.\r\n'
+               'User ::ffff:192.0.2.8; mail demo@example.invalid; site https://example.invalid\n'
+               'From /Users/demo/a to 203.0.113.7.\n'
+               'Sat Jan  1 00:00:00 TST +0900 2000\n2026-01-01T12:34:56-04:00 Test/Zone\n'
+               'TST +0900\n+09:00 Test/Zone\nnpm ERR! 203.0.113.7 password: synthetic\n')
+        want = ('Connected to [ip]:22 and [[ip]] as [email] in ~/src.\r\n'
+                'User [ip]; mail [email]; site https://example.invalid\nFrom ~/a to [ip].\n'
+                'Sat Jan  1 00:00:00 [timezone] 2000\n2026-01-01T12:34:56[timezone]\n'
+                '[timezone]\n[timezone]\nnpm ERR! [ip] password: [redacted]\n')
+        for cmd in ('python3 demo.py', 'node demo.js', 'echo demo', 'set -e\npython3 a.py', 'npm run build'):
+            with self.subTest(cmd=cmd):
+                self.assertEqual(self.displayed(cmd, raw, raw), (want, want))
+
+    def test_prefix_cannot_disable_header_or_address_redaction(self):
+        raw = ('Authorization: Bearer fake {"ok":true}\nworker 203.0.113.7 {"token":"fake"}\n'
+               'Cookie: {"nested":"fake"}\n/Users/demo/file(1).txt\n')
+        want = ('Authorization: [redacted] {"ok":true}\nworker [ip] {"token":"[redacted]"}\n'
+                'Cookie: [redacted]\n~/file(1).txt\n')
+        self.assertEqual(self.displayed('python3 demo.py', raw, raw), (want, want))
+
+    def test_repeated_paths_build_one_matcher_and_preserve_project_suffixes(self):
+        env = dict(self.env, MAC_PROJECT_DIR='/Users/demo/project')
+        line = 'From /Users/demo/project/src in /Users/demo/bin\n'
+        with mock.patch.object(hook, 'path_filter', wraps=hook.path_filter) as prepare:
+            result = hook.result_output(self.event('python3 demo.py', line * 100), env)
+        self.assertEqual(result['hookSpecificOutput']['updatedToolOutput']['stdout'],
+                         'From [project]/src in ~/bin\n' * 100)
+        prepare.assert_called_once()
+
+    def test_ssh_multiplex_warnings_keep_reason_and_file_stdout(self):
+        socket = '/home/demo/.ssh/cvm-b0123'
+        warning = ('ControlSocket ' + socket + ' already exists, disabling multiplexing\r\n'
+                   'muxserver_listen: link mux listener ' + socket + '.tmp => ' + socket + ': File exists\n'
+                   'Control socket connect(' + socket + '): Connection refused\n'
+                   'unix_listener: cannot bind to path ' + socket + ': No such file or directory\n')
+        safe = warning.replace(socket + '.tmp', '[ssh-path]').replace(socket, '[ssh-path]')
+        for cmd in ('cat example.py', 'rg message .', 'git diff', 'cat sample.json'):
+            self.assertEqual(self.displayed(cmd, warning, warning), (warning, safe))
+        self.assertEqual(self.displayed('python3 api.py', warning, warning), (safe, safe))
+        self.assertEqual(self.displayed('ls -l', warning, warning), (safe, safe))
+
+    def test_free_text_does_not_rewrite_source_or_version_strings(self):
+        code = ('const x = {"token":"literal"};\nreturn {"token":"literal"}\nyield [{"ip":"203.0.113.7"}]\n'
+                'print("demo@example.invalid /Users/demo 203.0.113.7")\n'
+                '# From 203.0.113.7\n+stdout {"token":"literal"}\n'
+                'version 1.2.3.4, v1.2.3.4 at 127.0.0.1 and ::1, order 123.456.780.900\n')
+        logs = 'stdout {"token":"literal"}\ndemo@example.invalid from 203.0.113.7\n'
+        for cmd in ('python3 api.py', 'printf "%s" demo'):
+            self.assertIsNone(hook.result_output(self.event(cmd, code, code), self.env))
+        for cmd in ('cat sample.json', 'cat a.py', 'rg x .', 'git diff', 'python3 api.py && cat a.py'):
+            self.assertIsNone(hook.result_output(self.event(cmd, logs, logs), self.env))
 
     def test_identity_objects_keep_business_data_and_marked_logs_mask_addresses(self):
         raw = {'user': {'id': 12, 'email': 'dev@example.invalid'}, 'host': {'ok': True},

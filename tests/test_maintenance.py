@@ -15,7 +15,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from helpers import ROOT, load
+from helpers import ROOT, load, require_private_fixture
 
 cvm = load('scripts/cvm', 'maintenance_cvm')
 files = load('scripts/cvm_files.py', 'files')
@@ -748,6 +748,7 @@ class Commands(Temporary):
             checks.check_sshfs_links(self.root, 'token')
 
     def test_deep_creates_and_reads_back_a_temporary_project(self):
+        require_private_fixture()
         visited = []
 
         def remote(config, action, data):
@@ -767,7 +768,7 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 15, 'parallel': [31, 32, 33]},
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 16, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
                                     mixed_output=True, bypass=True, tools=True, protected_files=True)}
 
@@ -780,11 +781,13 @@ class Commands(Temporary):
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
         self.assertIn('属主和属组脱敏', self.output.getvalue())
+        self.assertIn('SSH 提示路径', self.output.getvalue())
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
 
     def test_missing_sandbox_verdict_never_counts_as_deep_success(self):
+        require_private_fixture()
         self.assertFalse(cvm.valid_privacy(dict(sandbox=True, vps_limits_off=True, symlinks=True, bypass=False)))
         for user in (dict(sandbox=False, vps_limits_off=True, symlinks=True), dict(sandbox=1, vps_limits_off=True, symlinks=True),
                      dict(sandbox=True, vps_limits_off=True), dict(sandbox=True, vps_limits_off=True, symlinks=False),
@@ -935,7 +938,8 @@ class Commands(Temporary):
                 return ''
             if shlex.split(event['tool_input']['command'])[1] == command:
                 output = result['hookSpecificOutput']['updatedToolOutput']
-                output['stdout'] = output['stdout'].replace(before, after)
+                for stream in ('stdout', 'stderr'):
+                    output[stream] = output[stream].replace(before, after)
             return json.dumps(result)
 
         for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
@@ -943,17 +947,26 @@ class Commands(Temporary):
                                        ('mkdir -p demo && ls -la demo', '[owner]', 'test_user'),
                                        ('set -eu\nls -la demo', '[group]', 'test_group'),
                                        ('set -e\npython3 api.py', '[timezone]', 'XYZ'),
+                                       ('set -e\npython3 api.py', 'user {"access_token":"[redacted]"', 'user {"access_token":"fake"'),
+                                       ('set -e\npython3 api.py', 'stdout {"password":"[redacted]"', 'stdout {"password":"fake"'),
+                                       ('set -e\npython3 api.py', 'and [ip] as', 'and 2001:db8::7 as'),
+                                       ('set -e\npython3 api.py', 'in ~/src', 'in /Users/demo/src'),
                                        ('set -e\npython3 api.py', 'literal', '[redacted]'),
                                        ('command -v moli && moli --version', '[tools]', '/Users/demo'),
                                        ('ls -la && cat sample.py', 'synthetic', '[redacted]')]:
             with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '源码保真自检'):
                 checks.check_result_hook(env, simulate, 'UTC')
+        command = 'cat sample.txt'
+        for before, after in [('[ssh-path]', '/home/demo/.ssh/cvm-test'), ('synthetic', '[redacted]')]:
+            with self.subTest(field=before), self.assertRaisesRegex(ValueError, 'SSH 连接提示'):
+                checks.check_result_hook(env, simulate, 'UTC')
 
+    @mock.patch.object(checks, 'PRIVATE_SAMPLES', ('probe.txt',))
     def test_private_projection_requires_permission_error_and_readable_template(self):
         (self.root / '.env.example').write_text('test')
         with self.assertRaises(FileNotFoundError):
             checks.check_private_files(self.root, 'test')
-        (self.root / '.env').write_text('synthetic')
+        (self.root / 'probe.txt').write_text('synthetic')
         with self.assertRaisesRegex(ValueError, '未拒绝'):
             checks.check_private_files(self.root, 'test')
         with mock.patch.object(checks.os, 'open', side_effect=PermissionError) as opened:
@@ -964,6 +977,7 @@ class Commands(Temporary):
             checks.check_private_files(self.root, 'test')
         closed.assert_called_once_with(123)
 
+    @mock.patch.object(checks, 'PRIVATE_SAMPLES', ('probe.txt',))
     def test_deep_rejects_absent_tool_probe_or_permissive_sandbox(self):
         env = dict(MAC_PROJECT_DIR=str(self.root))
         for responses in ([''], ['ok', '']):
@@ -976,7 +990,7 @@ class Commands(Temporary):
 
         for code in (3, 4):
             if code == 4:
-                (self.root / '.env').write_text('synthetic')
+                (self.root / 'probe.txt').write_text('synthetic')
             with mock.patch.object(checks, 'invoke', side_effect=unrestricted), \
                     self.assertRaises(subprocess.CalledProcessError) as error:
                 checks.check_mac_files(env, 'test')
@@ -984,6 +998,7 @@ class Commands(Temporary):
 
     @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_deep_exercises_real_wrappers_in_an_isolated_project(self):
+        require_private_fixture()
         # Local transport replaces the SSH hop. Distinct directories make a VPS fallback fail.
         project, mount = self.root / 'project', self.root / 'mount'
         wrappers = self.root / 'wrappers'
@@ -1028,7 +1043,7 @@ class Commands(Temporary):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         os.chdir(mount)
-        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.multiple(
+        with mock.patch.dict(os.environ, clear=True, HOME=str(home), PATH=os.environ['PATH']), mock.patch.multiple(
                 checks, HOOK=str(ROOT / 'scripts/vps/route-bash-hook.py'), RUN=str(runner),
                 WRAPPERS=wrappers, invoke=invoke), mock.patch.object(checks, 'disconnect', return_value=42):
             commands = {stage: ['/usr/bin/python3', '-I', '-S', checks.HOOK] for stage in ('PreToolUse', 'PostToolUse')}
@@ -1049,7 +1064,7 @@ class Commands(Temporary):
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
             self.assertTrue(privacy['protected_files'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 15, 'parallel': 3})
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 16, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])
@@ -1097,7 +1112,8 @@ class Commands(Temporary):
             self.assertIsNone(checks.connection({})['routing'])
 
     def test_non_matching_bridge_is_not_run(self):
-        with mock.patch.object(checks, 'invoke', return_value='2.1.300') as invoke:
+        with mock.patch.multiple(checks, LAUNCHER=str(self.root / 'launcher'), BRIDGE=str(self.root / 'bridge')), \
+                mock.patch.object(checks, 'invoke', return_value='2.1.300') as invoke:
             report = checks.connection({})
         self.assertFalse(report['mac'])
         self.assertEqual(invoke.call_count, 1)

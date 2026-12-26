@@ -190,9 +190,22 @@ class Routing(unittest.TestCase):
         self.settings = self.home / '.claude/settings.json'
         self.template = (ROOT / 'examples/claude-settings.json').read_text().replace('/home/claude', str(self.home))
         self.settings.write_text(self.template)
-        patch = mock.patch.object(Path, 'home', return_value=self.home)
-        patch.start()
-        self.addCleanup(patch.stop)
+        # Simulate a fresh VPS login, independent of the calling project and host policy.
+        env = mock.patch.dict(os.environ, clear=True, HOME=str(self.home), PATH=os.environ['PATH'])
+        env.start()
+        self.addCleanup(env.stop)
+        paths = mock.patch.object(claude_mac, 'Path', wraps=Path)
+        paths.start().side_effect = lambda p: self.home / 'managed' if p == '/etc/claude-code' else Path(p)
+        self.addCleanup(paths.stop)
+
+    def test_routing_still_rejects_project_variables_and_managed_overrides(self):
+        with mock.patch.dict(os.environ, MAC_PROJECT_DIR='/sample'), self.assertRaisesRegex(RuntimeError, '路由变量'):
+            claude_mac.check_routing('unused')
+        managed = self.home / 'managed'
+        managed.mkdir()
+        (managed / 'managed-settings.json').write_text('{"disableAllHooks":true}')
+        with self.assertRaisesRegex(RuntimeError, 'Hook'):
+            claude_mac.check_routing('unused')
 
     def test_template_requires_supported_cli(self):
         cli = self.home / 'test-cli'

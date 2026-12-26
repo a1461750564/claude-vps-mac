@@ -140,7 +140,8 @@ def fake_ssh(path, argv):
 os.execv = fake_ssh
 ''' % (str(config), str(Path(tmp) / 'Example Project'))
             with mock.patch.object(server, 'REGISTRATION', Path(tmp) / 'mac-connection.json'), \
-                    mock.patch.dict(os.environ, CVM_GRANT='a' * 64, SSH_CONNECTION='100.64.1.2 123 100.64.1.3 22'):
+                    mock.patch.dict(os.environ, clear=True, HOME=tmp, PATH=os.environ['PATH'],
+                                    CVM_GRANT='a' * 64, SSH_CONNECTION='100.64.1.2 123 100.64.1.3 22'):
                 project = Path(tmp) / 'Example Project'
                 with self.assertRaisesRegex(ValueError, '访问授权项目'):
                     server.verify_peer(source, PEER, str(project))

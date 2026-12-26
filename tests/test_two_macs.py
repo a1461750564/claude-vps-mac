@@ -254,6 +254,9 @@ class TwoMacs(unittest.TestCase):
         token = 'f' * 32
         project = '/tmp/cvm-check-' + token
         session = launcher.project_mount(self.control, project.encode(), peer)
+        config = self.home / 'ssh_config.d'
+        config.mkdir()
+        (config / 'sample.conf').touch()
         self.settings.write_text((ROOT / 'examples/claude-settings.json').read_text())
         self.addCleanup(os.chdir, os.getcwd())
 
@@ -264,7 +267,8 @@ class TwoMacs(unittest.TestCase):
             return [1000, 2000]
 
         with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]), \
-                mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True, concurrent_channels=channels), \
+                mock.patch.multiple(checks, HOME=self.home, SSH_CONFIG_DIR=config,
+                                    verified=lambda *_: True, concurrent_channels=channels), \
                 mock.patch.object(checks, 'check_sshfs_links') as links, \
                 mock.patch.object(checks, 'private_ssh_probe') as probe, \
                 mock.patch.object(checks, 'invoke', side_effect=[peer, '2.1.358', 'Bash|Monitor onFailure=block']), \
@@ -274,6 +278,7 @@ class TwoMacs(unittest.TestCase):
                 mock.patch.object(launcher, 'mount_project') as mount, mock.patch.object(launcher, 'mounts', return_value={}), \
                 mock.patch('runpy.run_path', return_value=vars(launcher)):
             result = checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='2.1.358', environment={}))
+        self.assertIs(result['ssh_config_d'], True)
         self.assertIs(result['privacy']['vps_limits_off'], True)
         self.assertIs(result['privacy']['symlinks'], True)
         links.assert_called_once_with(session, token)

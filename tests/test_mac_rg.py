@@ -10,7 +10,7 @@ import tempfile
 import unittest
 from unittest import mock
 
-from helpers import load
+from helpers import load, require_private_fixture
 
 mac_rg = load('scripts/vps/mac-rg.py', 'mac_rg')
 PROJECT = '/Volumes/示例盘/示例项目/demo app'
@@ -80,8 +80,11 @@ class Output(unittest.TestCase):
 @unittest.skipUnless(shutil.which('rg'), 'uses the existing system rg')
 class RealSearch(unittest.TestCase):
     def test_private_files_excluded_even_when_hidden_files_requested(self):
+        require_private_fixture()
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
+            # Keep the parent project's .gitignore out of the search fixture.
+            subprocess.run(['git', 'init', '-q', '--template=', directory], check=True)
             (root / 'nested').mkdir()
             for name in ('.env', '.env.local', '.env.staging.local', 'nested/.env.production', '.npmrc',
                          'nested/id_ed25519', '.env.example', 'nested/.env.template', 'demo.py'):

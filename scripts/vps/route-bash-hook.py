@@ -830,6 +830,25 @@ def python_record(text, environ):
     return (b''.join(parts) + raw[start:]).decode()
 
 
+OFFSET = r'[+-]\d\d:?\d\d'
+ZONE_NAME = r'[A-Za-z_]+(?:/[\w+-]+)+'
+SECRET_LABEL = (r'(?i)((?<![\w.-])(?:[\w.-]+[_.-])?(?:authorization|set-cookie|cookie|token|api[_-]?key|password|'
+                r'passwd|secret|private[_-]?key|access[_-]?key)\s*[:=][ \t]*)')
+INLINE_SECRET = SECRET_LABEL + r'[^\r\n]+'
+URL_CREDENTIAL = r'(?i)(\b[a-z][a-z0-9+.-]{1,20}://)[^/?#\s]+@'
+
+
+def mask_timestamp(value):
+    """Preserve the clock and any following message, hide the zone and UTC offset."""
+    if '+' not in value and '-' not in value:
+        return value
+    if re.fullmatch(r'(?:[A-Z]{2,6} +' + OFFSET + '|' + OFFSET + ' +' + ZONE_NAME + ')', value):
+        return '[timezone]'
+    return re.sub(r'((?:\b|T)\d\d:\d\d:\d\d(?:[.,]\d+)?)( ?)(?:[A-Z]{2,6} +)?'
+                  + OFFSET + '(?: +' + ZONE_NAME + r')?(?=\s|$|\])',
+                  r'\1\2[timezone]', value)
+
+
 def runtime_records(text, environ, kind):
     """Match data at line starts or after log labels, never scan for arbitrary embedded braces."""
     if '{' not in text or ':' not in text:
@@ -843,9 +862,11 @@ def runtime_records(text, environ, kind):
     decoder = json.JSONDecoder()
     boundary = re.compile(r'[ \t]*(?:\r?\n|$)')
     record = re.compile(
-        r'(?im)^[ \t]*(?:\[[\w .:+-]{1,72}\][ \t]*)?'
-        r'(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?'
-        r'(?:(?:response|result|payload|data|profile|metadata|identity|json|env|context|日志|环境|响应|结果)[ \t]*[:：][ \t]*)?'
+        r'(?m)^[ \t]*(?:\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(?:[.,]\d+)?'
+        r'(?:Z|[+-]\d\d:?\d\d)?(?: +' + ZONE_NAME + r')?[ \t]+)?'
+        r'(?:(?:\w{1,64}[ \t]+)?\[[\w .:+-]{1,72}\][ \t]*)?'
+        r'(?!(?:return|yield|throw|export|import|raise|assert|await|const|let|var|print)\b)'
+        r'(?:\w[\w.:： \t,+-]{0,190}[ \t:：])?'
         r'(?P<start>[\[{])')
     start, pieces = 0, []
     for match in record.finditer(text):
@@ -866,7 +887,17 @@ def runtime_records(text, environ, kind):
             if not boundary.match(text, end):
                 continue
             value = structured(text[pos:end], environ, decoder)
-        pieces.extend((gap(text[start:match.start()]), text[match.start():pos], value))
+        prefix = text[match.start():pos]
+        if ':' in prefix:
+            prefix = mask_timestamp(prefix)
+            # A credential header takes precedence over a JSON-looking value.
+            secret = re.search(SECRET_LABEL, prefix)
+            if secret:
+                if secret.end() == len(prefix):
+                    value = '[redacted]'
+                else:
+                    prefix = prefix[:secret.end()] + '[redacted] '
+        pieces.extend((gap(text[start:match.start()]), mask_addresses(prefix), value))
         start = end
     return ''.join(pieces) + gap(text[start:]) if pieces else None
 
@@ -875,8 +906,67 @@ LIST_ROW = (r'([ \t]*[bcdlps-][rwxStTs-]{9}[@+.]?[ \t]+\d+[ \t]+)'
             r'\S+([ \t]+)\S+(?=[ \t]+\d)')
 
 
-def log_filter(environ):
-    """Whole log records only. Never substitute inside arbitrary text or source literals."""
+def has_address(text):
+    return text.count('.') >= 3 or '::' in text or text.count(':') >= 7
+
+
+def mask_addresses(text):
+    if not has_address(text):
+        return text
+    return re.sub(r'(?i)(?<!version )(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?!\w|\.\w)|'
+                  r'(?<![\w:])(?:[0-9a-f]{0,4}:){2,8}(?:(?:\d{1,3}\.){3}\d{1,3}|[0-9a-f]{0,4})(?:%\w+)?(?![\w:])',
+                  lambda m: address(m[0]), text)
+
+
+def path_filter(environ, *, urls=False):
+    """Build the path matchers once per result, including both Mac normalization forms."""
+    import unicodedata
+    roots = set()
+    for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
+        path = environ[key].rstrip('/')
+        for form in ('NFC', 'NFD'):
+            roots.add(unicodedata.normalize(form, path))
+    if urls:
+        from urllib.parse import quote
+        roots.update({quote(path) for path in roots})
+    boundary = r'(?:(?<![\w./])|(?<=file://))'
+    root = re.compile(boundary + r'(?:' + '|'.join(map(re.escape, sorted(roots, key=len, reverse=True)))
+                      + r')(?=$|[/\s:,"\')\]])')
+    local = re.compile(boundary + r'(?:/Users/[^/\s:\'"]+|/Volumes/[^/:\r\n\'"]+|'
+                       r'/(?:private/)?var/folders/[^/\s]+/[^/\s:]+)')
+
+    def replace(line):
+        line = root.sub('[project]', line)
+        return local.sub(lambda m: '~' if m[0].startswith('/Users/') else '[local]', line)
+
+    return replace
+
+
+def prose(line, paths):
+    """Plain runtime messages only. Leave expressions, patches and source literals alone."""
+    path = '/Users/' in line or '/private/var/folders/' in line
+    if not path and '@' not in line and not has_address(line):
+        return line
+    if line.startswith(('/Users/', '/private/var/folders/')):
+        line = paths(line)
+        path = False
+    if line.startswith(('+', '-', '#', '//')) or any(c in line for c in '''"'{}<>''') or re.search(r'\w\(', line):
+        return line
+    if '=' in line and not re.match(r'(?i)(?:npm (?:err!|error|warn)|error|warning|fatal)\b', line):
+        return line
+    if '=' in line or ':' in line:
+        line = re.sub(INLINE_SECRET, r'\1[redacted]', line)
+    if path:
+        line = paths(line)
+    if '@' in line and '://' in line:
+        line = re.sub(URL_CREDENTIAL, r'\1[redacted]@', line)
+    if '@' in line:
+        line = re.sub(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+\w', '[email]', line)
+    return mask_addresses(line)
+
+
+def log_filter(environ, text):
+    """Recognize runtime records before attempting plain message redaction."""
     # Match an entire sequence of log fields. A line with syntax such as a
     # call, a declaration, a diff marker or a partial quotation stays intact.
     label = re.compile(r'(?i)^(?:\[[\w .:+-]{1,72}\][ \t]*)?(?:(?:info|debug|trace|error|warn(?:ing)?)\b[:：]?[ \t]+)?')
@@ -885,6 +975,13 @@ def log_filter(environ):
     next_field = re.compile(r'[,;][ \t]*|[ \t](?=[\w.-]{1,64}[ \t]*[=:：])')
     date = re.compile(r'(?i)^((?:(?:date|time|sample time)[:：][ \t]*)?(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) '
                       r'[A-Z]{3} +\d{1,2} \d\d:\d\d:\d\d )([A-Z]{2,6}|[+-]\d\d:?\d\d)( \d{4})$')
+    paths = None
+
+    def redact_paths(line):
+        nonlocal paths
+        if paths is None:
+            paths = path_filter(environ, urls='file://' in text)
+        return paths(line)
 
     def clean(line):
         if not line:
@@ -896,15 +993,20 @@ def log_filter(environ):
             if '/' in value:
                 return line[:pos] + display_text(value, environ, 'paths')
             return line[:pos] + row[1] + '[owner]' + row[2] + '[group]' + value[row.end():]
-        if line[0].isspace() or not any(c in value for c in '.:=@/：'):
+        if line[0].isspace():
             return line
-        if value.startswith(('/Users/', '/private/var/folders/')):
-            return line[:pos] + display_text(value, environ, 'paths')
+        if ('+' in value or '-' in value) and re.search(OFFSET + r'\b', value) and not any(
+                c in value for c in '''"'{}=;()'''):
+            value = mask_timestamp(value)
+            line = line[:pos] + value
+        if not any(c in value for c in ':=@/：') and (
+                value.count('.') < 3 or not re.search(r'\d\.\d{1,3}\.\d{1,3}\.\d', value)):
+            return line
         if ':' in value:
             stamp = date.match(value)
             if stamp:
                 return line[:pos] + stamp[1] + '[timezone]' + stamp[3]
-        if '@' in value and re.fullmatch(r'[\w.+-]+@[\w.-]+', value):
+        if '@' in value and re.fullmatch(r'[\w.+-]+@[\w.-]+\w', value):
             return line[:pos] + '[email]'
         if value and value[0] in '0123456789abcdefABCDEF:' and address(value) != value:
             return line[:pos] + '[ip]'
@@ -913,7 +1015,7 @@ def log_filter(environ):
         if header:
             return line[:pos] + header[1] + '[redacted]'
         if not any(mark in value for mark in ('=', ':', '：')) and not pos:
-            return line
+            return prose(line, redact_paths)
         network = re.search(r'(?i)(?:^|[\s,;])(?:ip|ipv[46]|ip[ _]address|public_ip|client_ip)[ \t]*[:=：]', value)
         prefix = pos
         start, parts = 0, []
@@ -925,7 +1027,7 @@ def log_filter(environ):
                 if (prefix and re.search(r'(?i)\b(?:info|debug|trace|error|warn(?:ing)?)\b', line[:prefix])
                         and not any(c in value for c in '''"'{}()''')):
                     return display_text(line, environ, 'log', records=False, fields=False)
-                return line
+                return prose(line, redact_paths)
             pos = item.end()
             key, raw = item.groups()
             # An isolated shell assignment may be a literal code/config line.
@@ -947,7 +1049,7 @@ def log_filter(environ):
                 end = next_field.search(line, pos)
                 start = end.start() if end else len(line)
                 pos = end.end() if end else len(line)
-        return ''.join(parts) + line[start:] if parts else line
+        return ''.join(parts) + line[start:] if parts else prose(line, redact_paths)
 
     def filter_line(line):
         body = line.rstrip('\r\n')
@@ -995,9 +1097,10 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True):
             return filtered
     clean = None
     if fields and kind in ('frames', 'records', 'records-and-listing', 'trace', 'log', 'diagnostic', 'http'):
-        if kind == 'records-and-listing' or any(
-                mark in text for mark in ('=', ':', '@', '/Users/', '/private/var/folders/', '：', '.')):
-            clean = log_filter(environ)
+        if (kind == 'records-and-listing' or any(
+                mark in text for mark in ('=', ':', '@', '/Users/', '/private/var/folders/', '：', '.'))
+                or (' +' in text or ' -' in text) and re.search(r' [+-]\d{4}\b', text)):
+            clean = log_filter(environ, text)
     if kind in ('frames', 'records', 'records-and-listing'):
         if clean:
             text = ''.join(map(clean, text.splitlines(keepends=True)))
@@ -1026,30 +1129,16 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True):
             return text
         kind = 'history'
     dates = GitDates(environ, command) if kind in ('history', 'blame', 'config') else None
-    import unicodedata
-    roots = {}
-    for key in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT'):
-        path = environ[key].rstrip('/')
-        for form in ('NFC', 'NFD'):
-            roots[unicodedata.normalize(form, path)] = '[project]'
-    if 'file://' in text:
-        from urllib.parse import quote
-        roots.update({quote(path): value for path, value in roots.items()})
-    boundary = r'(?:(?<![\w./])|(?<=file://))'
-    root = re.compile(boundary + r'(?:' + '|'.join(map(re.escape, sorted(roots, key=len, reverse=True)))
-                      + r')(?=$|[/\s:,"\')\]])')
-    local = re.compile(boundary + r'(?:/Users/[^/\s:\'"]+|/Volumes/[^/:\r\n\'"]+|'
-                       r'/(?:private/)?var/folders/[^/\s]+/[^/\s:]+)')
+    paths = path_filter(environ, urls='file://' in text)
     mail = re.compile(r'(?<![\w.+-])(?!git@[\w.-]+:)[\w.+-]+@[\w.-]+')
-    credential = re.compile(r'(?i)(\b[a-z][a-z0-9+.-]{1,20}://)[^/?#\s]+@')
+    credential = re.compile(URL_CREDENTIAL)
     query = re.compile(r'(?i)([?&](?:token|access_token|api[_-]?key|signature|password)=)[^&\s]+')
     private_ip = re.compile(r'(?<![\w.])(?:10\.\d{1,3}|192\.168|172\.(?:1[6-9]|2\d|3[01])|169\.254|'
                             r'100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7]))(?:\.\d{1,3}){2}(?![\w.])')
     secret = re.compile(r'(?i)^((?:[<>]\s+|export\s+)?(?:[\w.-]*[_.-])?(?:token|api[_-]?key|password|passwd|'
                         r'secret|private[_-]?key|access[_-]?key|authorization|cookie|set-cookie|ssh_connection|'
                         r'ssh_client|ssh_auth_sock|user|logname|hostname|extraheader)\s*[:=][ \t]*)[^\r\n]+')
-    inline = re.compile(r'(?i)((?<![\w.-])(?:[\w.-]+[_.-])?(?:authorization|set-cookie|cookie|token|api[_-]?key|password|'
-                        r'passwd|secret|private[_-]?key|access[_-]?key)\s*[:=][ \t]*)[^\r\n]+')
+    inline = re.compile(INLINE_SECRET)
     diagnostic = re.compile(r'(?i)^(?:\s*File "|\s*at |(?:[\w.]*error|warning|fatal|traceback|exception|caused by|npm (?:err!|error|warn))\b|'
                             r'(?:file:///|/Users/|/Volumes/|/(?:private/)?var/folders/).+:\d+)')
     lines = []
@@ -1122,13 +1211,10 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True):
             if '@' in cleaned:
                 cleaned = mail.sub('[email]', cleaned)
         line = query.sub(r'\1[redacted]', cleaned)
-        line = root.sub(lambda match: roots[match[0]], line)
-        line = local.sub(lambda m: '~' if m[0].startswith('/Users/') else '[local]', line)
+        line = paths(line)
         line = private_ip.sub('[local-ip]', line)
         if kind in ('trace', 'http', 'diagnostic', 'log') and ('.' in line or ':' in line):
-            line = re.sub(r'(?<![\w.])(?:\d{1,3}\.){3}\d{1,3}(?![\w.])|'
-                          r'(?<![\w:])[0-9a-fA-F:]{2,45}:[0-9a-fA-F:]{1,39}(?:%\w+)?(?![\w:])',
-                          lambda m: address(m[0]), line)
+            line = mask_addresses(line)
         if kind in ('paths', 'history', 'config'):
             line = re.sub('^' + LIST_ROW, r'\1[owner]\2[group]', line)
         if kind in ('history', 'shortlog', 'config'):
@@ -1139,6 +1225,16 @@ def display_text(text, environ, kind, command='', *, records=True, fields=True):
                 line = mail.sub('[email]', line)
         lines.append(line)
     return ''.join(lines)
+
+
+def ssh_diagnostics(text):
+    """SSH writes multiplexing warnings outside the remote command's stderr."""
+    if '/.ssh/' not in text:
+        return text
+    path = re.compile(r'/(?:home/[^/\s]+|Users/[^/\s]+|root)/\.ssh/[^ \t\r\n):\'"]+')
+    return re.sub(r'(?im)^(?:ssh: |warning: )?(?:control[ \t]*socket|controlpath|unix_listener|'
+                  r'muxserver_listen|mux_client_\w+|auto-mux)\b[^\r\n]*',
+                  lambda m: path.sub('[ssh-path]', m[0]), text)
 
 
 def result_output(event, environ):
@@ -1157,11 +1253,14 @@ def result_output(event, environ):
     except ValueError:
         kind = 'source'
     updated = result.copy()
+    updated['stderr'] = ssh_diagnostics(result['stderr'])
     if kind != 'source':
-        updated['stdout'] = display_text(result['stdout'], environ, kind, tool['command'])
+        stdout = ssh_diagnostics(result['stdout']) if kind in (
+            'frames', 'records', 'records-and-listing', 'log', 'diagnostic', 'http', 'paths') else result['stdout']
+        updated['stdout'] = display_text(stdout, environ, kind, tool['command'])
         if kind not in ('leading-pwd', 'pwd-listing', 'leading-listing'):
             diagnostic = 'trace' if kind == 'frames' else 'http' if kind == 'http' else 'diagnostic'
-            updated['stderr'] = display_text(result['stderr'], environ, diagnostic)
+            updated['stderr'] = display_text(updated['stderr'], environ, diagnostic)
     token = environ.get('CVM_GRANT')
     if token:
         for field in ('stdout', 'stderr'):

@@ -545,8 +545,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    启动器默认只追加一句 macOS 命令环境说明，工作目录和会话标识不带设备标签，Mac 工具环境符合白名单')
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
         print('OK    Mac 时区链接、语言偏好受限，SSHFS、搜索与普通命令拒读写测试凭据，模板可读')
-        print('OK    Bash 的 JSON、Python 字典、键值日志及 ls 属主和属组脱敏，后接源码保持原文')
-        for stage, count in (('PreToolUse', 6), ('PostToolUse', 15), ('parallel', 3)):
+        print('OK    Bash 的带前缀 JSON、Python 字典、键值日志、句中地址、时区、SSH 提示路径和 ls 属主和属组脱敏，源码保持原文')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 16), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):
