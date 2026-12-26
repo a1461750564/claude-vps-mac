@@ -233,54 +233,46 @@ if sys.argv[3:]:
                    GIT_CONFIG_KEY_1='user.useConfigOnly', GIT_CONFIG_VALUE_1='true')
 shell = ['/bin/bash'] if env is None else ['/bin/bash', '--noprofile', '--norc']
 child = None
-# PostToolUse cannot replace a failed command's result. Filter only the
-# terminal stderr of common diagnostics, never a shell pipe, stdout or SFTP.
-diagnostics = False
-if script.startswith('export MAC_PROJECT_DIR='):
-    first = script.partition('\n')[2].lstrip().split(None, 1)
-    diagnostics = bool(first and os.path.basename(first[0]) in (
-        'npm', 'pnpm', 'npx', 'yarn', 'bun', 'make', 'cmake', 'cargo', 'go', 'swift', 'xcodebuild',
-        'pytest', 'python3', 'python', 'node', 'pip', 'pip3', 'curl', 'wget', 'tsc', 'vite', 'jest', 'vitest')
-        and not any(op in script.partition('\n')[2] for op in ('; cat ', '&& cat ', '|| cat ', '\ncat ')))
-pending_error = b''
+# Only mac-run supplies this prelude. Git/rg protocols and SFTP carry raw data.
+routed = script.startswith('export MAC_PROJECT_DIR=')
+streams = {}
+if routed:
+    try:
+        policy = OutputFilter(script.partition('\n')[2], {
+            'MAC_PROJECT_DIR': root, 'MAC_PROJECT_MOUNT': root, 'TZ': (env or os.environ).get('TZ'),
+            'TOOLS_DIR': os.path.join(os.path.dirname(env['HOME']), 'tools') if env else ''
+        })
+    except Exception:
+        sys.exit('mac-project: Mac 输出脱敏不可用，未执行命令。请核对两端版本。')
 
-def forward_errors(final=False):
-    global pending_error
-    import re
-    def clean(data):
-        if b'\x00' not in data and re.match(
-                rb'(?i)^(?:\s*File "|\s*at |[<>] |[\w.]*error\b|warning\b|fatal\b|exception\b|'
-                rb'npm (?:err!|error|warn)|curl:|(?:proxy-)?authorization:|(?:set-)?cookie:)', data):
-            if len(root) > 1:
-                data = data.replace(os.fsencode(root), b'[project]')
-            data = re.sub(rb"/Users/[^/\s:'\x22]+", b'~', data)
-            data = re.sub(rb'(?i)(\b(?:authorization|cookie|token|api[_-]?key|password|secret|'
-                          rb'access_token|refresh_token)\s*[:=][ \t]*)[^\r\n]+', rb'\1[redacted]', data)
-            data = re.sub(rb'(?i)(https?://)[^/?#\s]+@', rb'\1[redacted]@', data)
-        return data
-    def emit(data):
-        while data:
-            data = data[os.write(2, data):]
-    # Drain only the bytes already buffered after cleanup. An escaped
-    # descendant must not be able to keep the guard alive with stderr.
+def send(dest, data):
+    view = memoryview(data)
+    while view:
+        view = view[os.write(dest, view):]
+
+def forward(fd, final=False):
+    stream, dest, buffer = streams[fd]
+    # Limit work per event for fairness. After reaping the process group
+    # drain the pipe without waiting for a detached writer to close its fd.
     for _ in range(64 if final else 1):
         try:
-            chunk = os.read(child.stderr.fileno(), 65536)
+            chunk = os.read(fd, 65536)
         except BlockingIOError:
-            break
+            if not final:
+                return
+            chunk = b''
+        try:
+            data = buffer.feed(chunk, eof=not chunk)
+        except Exception:
+            try:
+                print('mac-project: 输出脱敏失败，已停止回传。', file=sys.stderr)
+            finally:
+                finish(1)
+        send(dest, data)
         if not chunk:
-            child.stderr.close()
-            final = True
+            stream.close()
+            del streams[fd]
             break
-        lines = (pending_error + chunk).splitlines(keepends=True)
-        pending_error = lines.pop() if not chunk.endswith((b'\n', b'\r')) else b''
-        emit(b''.join(map(clean, lines)))
-        if len(pending_error) > 65536:
-            emit(clean(pending_error))
-            pending_error = b''
-    if final and pending_error:
-        emit(clean(pending_error))
-        pending_error = b''
 
 def end_group():
     for sig, grace in ((signal.SIGTERM, 3.0), (signal.SIGKILL, 1.0)):
@@ -315,8 +307,9 @@ def finish(code, flush=False):
         signal.signal(number, signal.SIG_IGN)
     if child is not None:
         end_group()
-        if flush and diagnostics and not child.stderr.closed:
-            forward_errors(final=True)
+        if flush:
+            for fd in list(streams):
+                forward(fd, final=True)
     os._exit(code)
 
 def interrupted(number, frame):
@@ -336,27 +329,38 @@ try:
     if pending:
         finish(pending)
     child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True,
-                             stderr=subprocess.PIPE if diagnostics else None)
+                             stdout=subprocess.PIPE if routed else None,
+                             stderr=subprocess.PIPE if routed else None)
     if pending:
         finish(pending)
-    if diagnostics:
-        fd = child.stderr.fileno()
-        os.set_blocking(fd, False)
-        queue.control([select.kevent(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
+    if routed:
+        for stream, dest in ((child.stdout, 1), (child.stderr, 2)):
+            fd = stream.fileno()
+            streams[fd] = stream, dest, policy.stream(dest)
+            os.set_blocking(fd, False)
+            queue.control([select.kevent(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
     try:
         queue.control([select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)], 0)
     except ProcessLookupError:
         if child.poll() is None:
             raise
     while child.poll() is None:
-        for event in queue.control(None, 4, 1.0):
+        timeout = 1.0
+        for _, dest, buffer in streams.values():
+            if buffer.deadline is not None:
+                remaining = buffer.deadline - time.monotonic()
+                if remaining <= 0:
+                    send(dest, buffer.expire())
+                else:
+                    timeout = min(timeout, remaining)
+        for event in queue.control(None, 4, timeout):
             if event.filter == select.KQ_FILTER_WRITE and event.flags & select.KQ_EV_EOF:
                 finish(129)
             if event.filter == select.KQ_FILTER_READ:
-                forward_errors()
-except (OSError, ValueError) as error:
+                forward(event.ident)
+except Exception as error:
     try:
-        print('mac-project: 启动命令或断线监听失败：%s' % error, file=sys.stderr)
+        print('mac-project: 启动命令或断线监听失败：%s' % type(error).__name__, file=sys.stderr)
     finally:
         finish(1)
 finish(child.returncode if child.returncode >= 0 else 128 - child.returncode, flush=True)

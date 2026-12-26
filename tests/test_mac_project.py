@@ -4,7 +4,9 @@ import json
 import os
 from pathlib import Path
 import pwd
+import selectors
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -217,7 +219,9 @@ class Guard(unittest.TestCase):
         self.addCleanup(self.directory.cleanup)
 
     def guard(self, script, prefix=''):
-        return [sys.executable, '-c', prefix + mac_project.GUARD, self.directory.name, script]
+        if script.startswith('export MAC_PROJECT_DIR='):
+            prefix += (ROOT / 'scripts/mac/output_filter.py').read_text() + '\n'
+        return [sys.executable, '-I', '-S', '-B', '-c', prefix + mac_project.GUARD, self.directory.name, script]
 
     def test_verified_account_can_execute_and_check_project_settings(self):
         account = pwd.getpwuid(os.getuid())
@@ -263,7 +267,58 @@ class Guard(unittest.TestCase):
         result = subprocess.run(self.guard('cat'), input='hello\n', capture_output=True, text=True, timeout=20)
         self.assertEqual(result.stdout, 'hello\n')
 
-    def test_failed_routed_diagnostics_filter_only_final_stderr_without_losing_exit_status(self):
+    def test_routed_output_is_filtered_before_ssh_even_on_failure(self):
+        raw = 'worker {"email":"demo@example.invalid","access_token":"synthetic","order":123456}'
+        masked = 'worker {"email":"[email]","access_token":"[redacted]","order":123456}'
+        emit = r"printf '%s\n' " + shlex.quote(raw)
+        for command in (emit, emit + " | sed -n 1p", emit + " | awk '{print}'",
+                        'echo "$(' + emit + ')"', "cat <<'END'\n" + raw + "\nEND",
+                        "bash <<'END'\n" + emit + "\nEND", "for n in 1; do " + emit + "; done"):
+            for status in (0, 17):
+                script = 'export MAC_PROJECT_DIR="$PWD"\n{\n' + command + '\n}\n' + emit + ' >&2\nexit ' + str(status)
+                with self.subTest(command=command, status=status):
+                    result = subprocess.run(self.guard(script), capture_output=True, timeout=10, text=True)
+                    self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                     (status, masked + '\n', masked + '\n'))
+
+    def test_failed_programs_return_only_filtered_bytes_before_hooks(self):
+        raw = 'worker {"email":"demo@example.invalid","access_token":"synthetic","order":123456}'
+        safe = 'worker {"email":"[email]","access_token":"[redacted]","order":123456}\n'
+        prelude = 'export MAC_PROJECT_DIR="$PWD"\n'
+        commands = [(r"printf '%s\n' " + shlex.quote(raw) + '; false', 1, ''),
+                    (shlex.join(['python3', '-I', '-c',
+                                 'import sys; print(sys.argv[1]); print(sys.argv[1], file=sys.stderr); sys.exit(3)', raw]), 3, safe)]
+        if shutil.which('node'):
+            commands.append((shlex.join(['node', '-e',
+                                         'console.log(process.argv[1]); console.error(process.argv[1]); process.exitCode=3',
+                                         raw]), 3, safe))
+        for command, status, err in commands:
+            with self.subTest(command=command):
+                result = subprocess.run(self.guard(prelude + command), capture_output=True, timeout=10, text=True)
+                self.assertEqual((result.returncode, result.stdout, result.stderr), (status, safe, err))
+        command = shlex.join(['python3', '-I', '-c', 'import sys; raise RuntimeError(sys.argv[1])',
+                              'test error demo@example.invalid 203.0.113.7 password: synthetic'])
+        result = subprocess.run(self.guard(prelude + command), capture_output=True, timeout=10, text=True)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn('RuntimeError: test error [email] [ip] password: [redacted]', result.stderr)
+        self.assertNotRegex(result.stderr, r'example\.invalid|203\.0\.113\.7|synthetic')
+
+    def test_missing_or_broken_mac_filter_never_falls_back_to_raw(self):
+        argv = self.guard('touch should-not-run')
+        argv[-1] = 'export MAC_PROJECT_DIR="$PWD"\n' + argv[-1]
+        result = subprocess.run(argv, capture_output=True, timeout=10, text=True)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('未执行命令', result.stderr)
+        self.assertFalse(Path(self.directory.name, 'should-not-run').exists())
+        argv = self.guard('export MAC_PROJECT_DIR="$PWD"\nprintf synthetic-output')
+        signature = '    def feed(self, data, *, eof=False):'
+        argv[5] = argv[5].replace(signature, signature + '\n        raise ValueError("synthetic-error")')
+        result = subprocess.run(argv, capture_output=True, timeout=10, text=True)
+        self.assertEqual((result.returncode, result.stdout), (1, ''))
+        self.assertIn('脱敏失败', result.stderr)
+        self.assertNotIn('synthetic', result.stderr)
+
+    def test_failed_routed_diagnostics_filter_both_streams_without_losing_exit_status(self):
         script = """export MAC_PROJECT_DIR="$PWD"
 python3 -I -c 'import os, sys
 print("Authorization: Bearer stdout")
@@ -274,13 +329,32 @@ sys.stderr.write("Error: request Authorization: Bearer synthetic")
 sys.exit(17)'"""
         result = subprocess.run(self.guard(script), capture_output=True, timeout=10)
         self.assertEqual(result.returncode, 17, result.stderr[:300])
-        self.assertEqual(result.stdout, b'Authorization: Bearer stdout\n')
+        self.assertEqual(result.stdout, b'Authorization: [redacted]\n')
         self.assertEqual(result.stderr, b'  File "~/src/test.py"\n    print("/Users/demo")\n' +
                          b'x\n' * 80000 + b'Error: request Authorization: [redacted]')
         for tail in (' 2>&1 | cat', ' 2> raw.txt; cat raw.txt'):
             script = 'export MAC_PROJECT_DIR="$PWD"\npython3 -c \'import sys;sys.stderr.write("Cookie: synthetic")\''
             result = subprocess.run(self.guard(script + tail), capture_output=True, timeout=10, check=True)
-            self.assertEqual((result.stdout, result.stderr), (b'Cookie: synthetic', b''))
+            self.assertEqual((result.stdout, result.stderr), (b'Cookie: [redacted]', b''))
+        self.assertEqual(Path(self.directory.name, 'raw.txt').read_bytes(), b'Cookie: synthetic')
+
+    def test_routed_monitor_flushes_during_silence(self):
+        script = """export MAC_PROJECT_DIR="$PWD"
+printf 'worker {\\n'
+read -r -t 8 answer || exit 9
+printf 'READY\\n'
+"""
+        with subprocess.Popen(self.guard(script), stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ)
+                    self.assertTrue(selector.select(4))
+                    self.assertEqual(os.read(proc.stdout.fileno(), 4096), b'worker {\n')
+                    self.assertIsNone(proc.poll())
+            finally:
+                out, err = proc.communicate(b'go\n', timeout=10)
+        self.assertEqual((proc.returncode, out, err), (0, b'READY\n', b''))
 
     def test_guard_cleans_up_while_a_partial_error_is_buffered(self):
         script = """export MAC_PROJECT_DIR="$PWD"

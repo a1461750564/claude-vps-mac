@@ -22,6 +22,8 @@ flowchart TB
     M -->|SFTP| GATE
     GATE -->|受限 SFTP| P["Mac 授权项目"]
     G --> P
+    G -->|"项目命令的两路输出"| F["Mac 过滤器 · v1.5.0"]
+    F -->|"SSH 回传"| CLI
 ```
 
 新装通过日常 SSH 直接登录普通账号 `claude`。旧版管理入口会先由 root 分发器切换到这个账号。图中的虚线表示安装和维护，命令执行与文件读写共用 Tailscale 私网。
@@ -68,8 +70,8 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 ## 工具如何运行
 
 - Read/Edit/Write/NotebookEdit 使用原生工具，在 VPS 挂载路径读写 Mac 文件。Mac 的 SFTP 和搜索通道共用[凭据文件规则](setup-mac.md#凭据文件)。`mac-rg` 通过 `mac-project search` 请求 `cvm-search-v3` 沙箱，遍历时排除受保护文件，显式路径和符号链接仍受 Mac 策略限制。命中正文和偏移量不做字符串替换。
-- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。Mac 进程守护处理部分工具的标准错误，成功返回再由 VPS 的 Hook 处理结构化数据、键值日志和清单。日常命令不增加 SSH 往返或常驻服务。
-- VPS 上的同一脚本处理 `Bash` 的 [PostToolUse 返回](operations.md#bash-返回脱敏)。v1.4.3 只在返回阶段分析分组、分支、循环和简单函数，把其中的命令交给同一套输出分类规则。只查看命令文本，不执行条件或展开变量。混有源码读取且无法确定边界时保留原文。识别为日志后，先处理完整记录，再处理普通消息。SSH 连接复用提示在 VPS 生成，单独识别其中的路径，普通文件正文保持原样。遇到可识别的 Git 时间时才读取 VPS 用户设置中的 `env.TZ`。命中后用 `updatedToolOutput` 替换模型可见的结果。没有变化时不输出替换值。它不读项目文件，不再调用 SSH，也不接管 Git 和 rg 包装的字节流。
+- 普通开发命令继续使用 `cvm-tool-v2`。`mac-run` 将简单文件查看命令交给搜索沙箱。v1.4.1 开发版在 Mac 上给两种命令和 SFTP 都加上同一份凭据读写限制。普通程序打开项目凭据读取数据时收到 `ENOENT`，保留 Git 所需的文件元数据。v1.5.0 把[日志脱敏](operations.md#bash-返回脱敏)放到 Mac 端。受限入口将同目录的过滤代码交给沙箱内的进程守护程序。它只处理 `mac-run` 发起的命令，分别读取标准输出和标准错误，保留退出码。守护程序按行或完整 JSON 处理日志。多行 JSON 最多等待 1 秒，下一行明显不属于当前记录时立即继续。命令内部和写盘的数据不变。CLI 内部的 Git、rg 和 SFTP 仍按各自协议传输。
+- VPS 上的 `PostToolUse` 只处理成功事件里 SSH 自身产生的复用提示路径和临时授权值。Mac 回传无需等待返回 Hook。没有新增 SSH 往返、后台服务或模型代理。此处理不防范能够自行构造回连请求的 VPS 账号，目录访问仍由 Mac 沙箱约束。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
 - 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示回到项目目录或改用相对路径。
@@ -93,10 +95,11 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 | 源文件 | 安装位置 | 用途 |
 | --- | --- | --- |
 | [project_gate.py](../scripts/mac/project_gate.py) | Mac 的 `/Library/ClaudeMac/project_gate.py` | 管理员安装，启动账号执行。核对启动器存活状态，对命令和 SFTP 强制应用目录沙箱 |
+| [output_filter.py](../scripts/mac/output_filter.py) | Mac 的 `/Library/ClaudeMac/output_filter.py` | v1.5.0 起由管理员与入口一起安装，处理命令最终输出 |
 | [Mac 启动器](../scripts/mac/claude) | Mac 的 `~/.local/bin/claude` | 传入项目路径，选择对话通道。`claude-ssh` 和 `claude-mosh` 是同目录的链接 |
 | [claude-mac-root.sh](../scripts/vps/claude-mac-root.sh) | `/root/.local/bin/claude-mac` | 兼容旧版管理入口。root 通过 `runuser` 切换到 `claude` |
 | [claude-mac.py](../scripts/vps/claude-mac.py) | `~claude/.local/bin/claude-mac` | 预检、挂载项目、启动 CLI |
-| [route-bash-hook.py](../scripts/vps/route-bash-hook.py) | `~claude/.claude/hooks/route-bash-to-mac.py` | 判断 Bash 和 Monitor 的命令在哪一端执行，并处理 Bash 返回脱敏 |
+| [route-bash-hook.py](../scripts/vps/route-bash-hook.py) | `~claude/.claude/hooks/route-bash-to-mac.py` | 判断 Bash 和 Monitor 的命令在哪一端执行，处理 SSH 提示路径和临时授权值 |
 | [mac-run.py](../scripts/vps/mac-run.py) | `~claude/.local/bin/mac-run` | 转换当前工作目录与命令中的挂载路径 |
 | [mac-project.py](../scripts/vps/mac-project.py) | `/usr/local/bin/mac-project` | 通过 SSH 在 Mac 启动进程组，断连时清理子进程 |
 | [mac-git.py](../scripts/vps/mac-git.py) | `~claude/.local/libexec/claude-mac/git` | 在 Mac 执行 CLI 的项目 Git 操作 |

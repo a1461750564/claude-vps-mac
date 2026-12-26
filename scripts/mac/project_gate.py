@@ -1,5 +1,5 @@
 """Mac launcher leases and forced SSH command. No caller-selected sandbox root."""
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import hashlib
 import json
@@ -8,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import secrets
+import select
 import shlex
 import shutil
 import signal
@@ -50,11 +51,13 @@ def preflight(name=None):
     account = pwd.getpwuid(os.getuid())
     if name is not None and name != account.pw_name:
         raise ValueError('回连须使用启动 claude 的 Mac 账号。')
-    for item in (ENTRY, *ENTRY.parents):
+    policy = ENTRY.with_name('output_filter.py')
+    for item in (ENTRY, policy, *ENTRY.parents):
         info = item.lstat()
         if info.st_uid or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
             raise ValueError('回连入口及父目录应由 root 管理。')
-    if ENTRY.read_bytes() != Path(__file__).read_bytes():
+    if (ENTRY.read_bytes() != Path(__file__).read_bytes()
+            or policy.read_bytes() != Path(__file__).with_name(policy.name).read_bytes()):
         raise ValueError('请核对 Mac 受限入口版本。')
     return account
 
@@ -610,7 +613,12 @@ def plan(args, account, root, work, *, tools=None):
         raise ValueError('不支持的回连请求。')
     # Only the bridge uses the standard library exclusively. Do not change
     # Python startup flags or site-packages for the user's child processes.
-    return sandbox(root, work, [sys.executable, '-I', '-S', '-B', '-c', args[4], *args[1:3], *args[5:]],
+    program = args[4]
+    if project and len(args) > 6 and args[6].startswith('export MAC_PROJECT_DIR='):
+        # Supply local policy only to Bash/Monitor. Never evaluate remote code
+        # in the gate, import from the project or add another SSH exchange.
+        program = Path(__file__).with_name('output_filter.py').read_text() + '\n' + program
+    return sandbox(root, work, [sys.executable, '-I', '-S', '-B', '-c', program, *args[1:3], *args[5:]],
                    search=action == 'cvm-search-v3', tools=tools)
 
 
@@ -648,11 +656,19 @@ def serve(original, state=STATE):
     env = environment(root, work, tools=args[0] == 'cvm-tool-v2')
     child = subprocess.Popen(argv, cwd=root, env=env, start_new_session=True)
     try:
-        while True:
+        # Popen.wait(timeout) polls in steps up to 50 ms. A routed shell
+        # should return as soon as its last filtered byte and status are ready.
+        with closing(select.kqueue()) as events:
+            watch = select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
             try:
-                return child.wait(timeout=0.2)
-            except subprocess.TimeoutExpired:
-                authorized(token, state)
+                events.control([watch], 0)
+            except ProcessLookupError:
+                if child.poll() is None:
+                    raise
+            while child.poll() is None:
+                if not events.control(None, 1, 0.2):
+                    authorized(token, state)
+        return child.returncode
     finally:
         # A direct protocol client can fork without using the normal guard.
         # Clean its group even after the direct child has already exited.

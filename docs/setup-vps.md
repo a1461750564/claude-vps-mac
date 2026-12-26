@@ -271,7 +271,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 从 v1.3.0 [升级到 v1.3.1](operations.md#升级部署)时，只需按现有流程更新桥接并重跑深检。返回脱敏复用同步 `PostToolUse`，不新增进程或网络往返，不修改 `bypassPermissions` 或其他权限设置。
 
-**v1.4.3 开发版**　Mac 负责文件权限和本机工具识别。VPS 的返回 Hook 按实际输出命令处理普通和复合命令，隐藏常见日志里的认证头、Cookie、时区以及 SSH 连接提示里的路径。按[当前版本升级](operations.md#v143-日志脱敏)，保留原有 Hook 注册、个人权限模式和启动提示。只更新 VPS 无法为旧版 Mac 补上凭据保护。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
+**v1.5.0 开发版**　先[逐台更新 Mac 的受限入口和输出过滤文件](operations.md#v150-mac-回传脱敏)，再更新共享 VPS 的 `mac-project` 和路由脚本。保留现有 Hook 注册、启动提示和权限模式。新版 `mac-project` 要求 Mac 侧过滤器可用，缺失时停止项目命令。Mac 在 SSH 回传前处理两路输出，VPS 的返回 Hook 只处理 SSH 提示中的路径和会话授权值。升级后通过 `scripts/cvm doctor --deep` 核对合并报错、混合 Git 输出、日志和持续输出。不要把 Mac 的 PATH、项目密钥或 `.env` 复制到 VPS。
 
 **v1.1.x 的两项 Hook**　先安装同版脚本。`PreToolUse` 匹配 `Bash|Monitor` 并设置 `"onFailure": "block"`。`PostToolUse` 只匹配 `Bash`，超时 10 秒，不加 `onFailure`。两项均保持同步、无条件执行，按[官方直接执行格式](https://code.claude.com/docs/en/hooks#exec-form-and-shell-form)使用以下两个字段，完整配置见上方模板。旧版 v1.0.0 不支持这套注册。
 
@@ -282,7 +282,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 }
 ```
 
-**提交时间**　返回 Hook 与 Mac 命令共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。Hook 在需要处理时间时读取 VPS 用户的 `~/.claude/settings.json`，按每次提交的时刻确定 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
+**提交时间**　命令显示和执行共用[这里配置的 `env.TZ`](#固定-claude-会话环境)。使用 VPS 上可识别的时区名。VPS 从普通用户的 `~/.claude/settings.json` 读取时区。v1.5.0 由 Mac 过滤器按每次提交的时刻换算 UTC 偏移。无需设置 `log.date`、作者日期或固定偏移。已按上述模板注册的部署保留现有配置，升级后按[隐私隔离检查](operations.md#隐私隔离检查)核对换算结果。
 
 **Git 快照**　`claude-mac` 只给 Mac 项目会话设置 `CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS=1`。它优先于 `includeGitInstructions`，同时关闭自动 Git 快照和内置提交、PR 工作流提示。[官方说明](https://code.claude.com/docs/en/env-vars) · [其余自动上下文](operations.md#自动注入的上下文)
 

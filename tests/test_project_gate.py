@@ -30,6 +30,29 @@ hook = load('scripts/vps/route-bash-hook.py', 'gate_hook')
 
 
 class Gate(unittest.TestCase):
+    def test_preflight_requires_matching_protected_mac_filter(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            entry = Path(tmp) / 'project_gate.py'
+            entry.write_bytes(Path(gate.__file__).read_bytes())
+            policy = entry.with_name('output_filter.py')
+            original = Path(gate.__file__).with_name(policy.name)
+            stat_result = mock.Mock(st_uid=0, st_mode=0o100644)
+            policy_stat = mock.Mock(st_uid=0, st_mode=0o100644)
+            with mock.patch.object(gate, 'ENTRY', entry), mock.patch.object(
+                    Path, 'lstat', autospec=True, side_effect=lambda p: policy_stat if p == policy else stat_result):
+                with self.assertRaises(FileNotFoundError):
+                    gate.preflight()
+                policy.write_bytes(b'old')
+                with self.assertRaisesRegex(ValueError, '入口版本'):
+                    gate.preflight()
+                policy.write_bytes(original.read_bytes())
+                self.assertEqual(gate.preflight().pw_uid, os.getuid())
+                for uid, mode in ((123, 0o100644), (0, 0o100664), (0, 0o120755)):
+                    policy_stat.st_uid, policy_stat.st_mode = uid, mode
+                    with self.subTest(uid=uid, mode=mode):
+                        with self.assertRaisesRegex(ValueError, 'root'):
+                            gate.preflight()
+
     def test_tool_discovery_only_follows_recognized_targets(self):
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp).resolve()
@@ -646,7 +669,8 @@ fi
 
     def routed(self, token, script, *, timeout=45):
         argv = ['cvm-tool-v2:' + token, self.account.pw_name, self.account.pw_dir, str(self.root),
-                bridge.VERIFY + bridge.GUARD, str(self.root), 'set -e\n' + script,
+                bridge.VERIFY + bridge.GUARD, str(self.root),
+                mac_run.plan(str(self.root), '/mount', '/mount', 'set -e\n' + script)[1],
                 'UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
         proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
         out, err = proc.communicate(timeout=timeout)
@@ -861,7 +885,8 @@ test "$(git rev-list --count HEAD)" = 1
             self.routed(token, 'echo marker > "$XDG_CACHE_HOME/test"')
             with gate.grant(self.root, self.state, temporary=True) as same:
                 self.assertEqual(same, token)
-                self.assertEqual(self.routed(same, 'git config user.name'), b'Example User\n')
+                self.routed(same, 'test "$(git config user.name)" = "Example User"')
+                self.assertEqual(self.routed(same, 'git config user.name'), b'[redacted]\n')
             self.assertEqual(self.routed(token, 'cat "$XDG_CACHE_HOME/test"'), b'marker\n')
         self.assertTrue(self.work.is_dir())
 
@@ -1027,6 +1052,29 @@ printf keep > "$TMPDIR/marker"
             self.assertNotIn(str(self.login), json.dumps(actual))
             self.assertFalse(json.loads(self.routed(token, 'export PATH="/bin:$PATH"\n' + command))['tools'])
             work = gate.workspace(gate.identity(project), self.state)
+            original_run, original_popen = subprocess.run, subprocess.Popen
+
+            def local_transport(argv, start=original_run, **kwargs):
+                self.assertEqual(argv[0], checks.RUN)
+                _, script = mac_run.plan(str(project), '/mount', '/mount', argv[1])
+                search = argv[1].startswith('cat ') and not re.search(r'[;&|()\n]+', argv[1])
+                action = 'cvm-search-v3' if search else 'cvm-tool-v2'
+                request = [action + ':' + token, self.account.pw_name, self.account.pw_dir, str(project),
+                           bridge.VERIFY + bridge.GUARD, str(project), script,
+                           'America/Los_Angeles', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
+                kwargs['env'] = {'HOME': str(self.login), 'PATH': '/usr/bin:/bin'}
+                program = ('import runpy, sys; from pathlib import Path; '
+                           'sys.exit(runpy.run_path(sys.argv[1])["serve"](sys.argv[2], Path(sys.argv[3])))')
+                return start([sys.executable, '-I', '-B', '-c', program, gate.__file__, shlex.join(request),
+                              self.state], cwd=project, **kwargs)
+
+            with mock.patch.object(checks.subprocess, 'run', side_effect=local_transport):
+                checks.check_tool_environment({}, dict(TZ='America/Los_Angeles', LANG='en_US.UTF-8',
+                                                       LC_ALL='en_US.UTF-8', LANGUAGE='en_US:en'))
+                checks.check_mac_output({}, 'America/Los_Angeles')
+            with mock.patch.object(checks.subprocess, 'Popen',
+                                   side_effect=lambda *a, **kw: local_transport(*a, start=original_popen, **kw)):
+                checks.check_live_output({})
             (work / 'tools/cvm-probe-tool').unlink()
             self.assertFalse(json.loads(self.routed(token, command))['tools'])
         self.assertFalse(work.exists())
@@ -1159,7 +1207,7 @@ git status --short >/dev/null
         for step in ('start', 'build', 'test'):
             self.assertEqual((self.root / (step + '.txt')).read_text(), 'ok')
 
-    def test_actual_search_walk_and_failed_command_probe(self):
+    def test_actual_search_walk_and_protected_files(self):
         with gate.grant(self.root, self.state) as token:
             (self.root / '.env').write_text('marker private')
             (self.root / '.env.example').write_text('marker public')
@@ -1191,7 +1239,6 @@ git status --short >/dev/null
             (self.root / 'config-link').symlink_to('.env')
             with mock.patch.object(checks.subprocess, 'run', side_effect=local_transport):
                 checks.check_mac_files({'MAC_PROJECT_DIR': str(self.root)}, 'marker public')
-                checks.check_failed_command(self.env)
 
 
     def test_actual_sftp_reads_and_writes_only_inside(self):

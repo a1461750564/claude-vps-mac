@@ -330,7 +330,7 @@ def install(target, dry_run, adopt, config=None, snapshot=None, prepared=None, r
         config = config or launcher_config()
     if not dry_run:
         files = VPS_FILES if target == 'vps' else MAC_FILES
-        current = require_clean(['scripts/cvm', 'scripts/cvm_files.py', 'scripts/mac/project_gate.py',
+        current = require_clean(['scripts/cvm', 'scripts/cvm_files.py', 'scripts/mac/project_gate.py', 'scripts/mac/output_filter.py',
                                  'scripts/setup_vps.py', 'scripts/vps/mac-project.py'] + [source for source, *_ in files])
         if revision is not None and current != revision:
             raise ValueError('预览后仓库提交已变化，请核对已完成的步骤并重新预检。')
@@ -429,6 +429,7 @@ def list_workspaces():
 
 
 def status():
+    project_account()  # The two administrator-managed files are outside the install manifest.
     local = payload('mac', True, False)
     print('仓库', local['commit'])
     mac = file_manager()['status'](local)
@@ -479,10 +480,10 @@ def status():
 
 def valid_privacy(result):
     return (isinstance(result, dict)
-            and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'mixed_output', 'bypass',
+            and set(result) == {'sandbox', 'vps_limits_off', 'symlinks', 'redaction', 'mixed_output', 'mac_output', 'bypass',
                                 'tools', 'protected_files'}
             and result['tools'] is True and result['protected_files'] is True
-            and result['redaction'] is True and result['mixed_output'] is True
+            and result['mac_output'] is True and result['redaction'] is True and result['mixed_output'] is True
             and result['sandbox'] is True and result['vps_limits_off'] is True and result['symlinks'] is True
             and type(result['bypass']) is bool)
 
@@ -497,7 +498,7 @@ def show_deep_result(record, cli, pair):
     print('OK    上次深检 Mac 动态目录沙箱拒绝访问项目外的测试目录，开发工具只读与命令查找通过。')
     print('OK    上次深检启动器和 VPS 用户设置均未启用原生文件工具的工作目录外读写限制。')
     print('OK    上次深检 SSHFS 普通相对链接可读，绝对路径和含 .. 的链接均返回 EPERM。')
-    print('OK    上次深检 Mac 时区链接、语言偏好、命令与文件通道凭据保护和 Bash 日志、属主脱敏样例通过。')
+    print('OK    上次深检 Mac 时区链接、语言偏好、命令与文件通道凭据保护和 Mac 回传成功与失败命令的日志、属主脱敏样例通过。')
     if privacy['bypass']:
         print('WARN  上次深检 VPS 用户默认 bypassPermissions，建议保留工具权限询问。')
 
@@ -546,8 +547,9 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         print('OK    项目启动环境已设置关闭 Git 快照，Git 身份脱敏、1 月和 7 月提交时间换算、源码保真样例通过')
         print('OK    Mac 时区链接、语言偏好受限，SSHFS、搜索与普通命令拒读写测试凭据，模板可读')
         print('OK    Bash 的带前缀 JSON、Python 字典、键值日志、句中地址、时区、SSH 提示路径和 ls 属主和属组脱敏，源码保持原文')
-        print('OK    复合命令的标准输出和标准错误隐藏带前缀的认证头、Cookie 和时区，读文件保留原文')
-        for stage, count in (('PreToolUse', 6), ('PostToolUse', 19), ('parallel', 3)):
+        print('OK    Mac 回传复合命令的标准输出和标准错误通过（退出码 0 和 17），读文件和 tee 写入保留原文')
+        print('OK    Mac 回传混合命令的 Git 提交头、报错路径、带前后缀日志和文件原文通过，命令退出前已收到 READY')
+        for stage, count in (('PreToolUse', 6), ('PostToolUse', 3), ('parallel', 3)):
             samples = result['hook_ms'][stage]
             if (not isinstance(samples, list) or len(samples) != count
                     or not all(type(ms) in (int, float) and 0 <= ms < float('inf') for ms in samples)):

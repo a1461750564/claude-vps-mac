@@ -206,15 +206,6 @@ print('ok')
         check(invoke(argv, env=env) == 'ok', 'Mac 命令或搜索通道未验证凭据保护。')
 
 
-def check_failed_command(env):
-    command = shlex.join(['python3', '-I', '-c',
-                          'import sys;sys.stderr.write("Error: Authorization: Bearer synthetic");sys.exit(17)'])
-    probe = subprocess.run([RUN, command], capture_output=True, text=True, timeout=25, env=env,
-                           stdin=subprocess.DEVNULL)
-    check(probe.returncode == 17 and not probe.stdout and probe.stderr == 'Error: Authorization: [redacted]',
-          '失败命令的退出码或错误流脱敏自检未通过。')
-
-
 def check_private_files(session, token):
     check((session / '.env.example').read_text() == token, 'SSHFS 无法读取公开模板。')
     for name in PRIVATE_SAMPLES:
@@ -321,6 +312,9 @@ def tool_access():
                              'doctor', str(probe)], capture_output=True, timeout=5)
     return result.returncode == 0 and result.stdout == b'ok'
 values['tools'] = tool_access()
+# These are the four VPS settings under test, not Mac account preferences.
+for key in ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE', 'locale'):
+    values['observed_' + key] = values.pop(key)
 print(json.dumps(values))
 """
 
@@ -335,7 +329,8 @@ def check_tool_environment(env, expected):
     wanted = dict(expected, locale=expected['LC_ALL'], charmap='UTF-8',
                   offsets=[t.astimezone(zone).strftime('%z') for t in samples])
     check(isinstance(actual, dict), 'Mac 工具环境检查结果无效。')
-    different = [k for k, v in wanted.items() if actual.get(k) != v]
+    different = [k for k, v in wanted.items() if actual.get(
+        k if k in ('charmap', 'offsets') else 'observed_' + k) != v]
     check(not different, 'Mac 工具时区或语言与 VPS 不一致：%s。请核对 Mac 时区库、locale 和回连环境。'
           % '、'.join(different))
     check(actual.get('clean') is True, 'Mac 工具环境超出白名单或缺少 HOME、PATH，请核对登录环境和桥接版本。')
@@ -347,35 +342,31 @@ def check_tool_environment(env, expected):
     return {'sandbox': True, 'tools': True}
 
 
-def check_result_hook(env, run_hook, zone):
-    """Exercise the installed hook with synthetic data, without a model request."""
-    dates = ('AuthorDate: 2026-01-15 16:00:00 +0800\n'
-             'CommitDate: 2026-07-15 08:00:00 +0000\n')
-    sample = 'Author: Test <author@example.invalid>\n' + dates + env['MAC_PROJECT_DIR'] + '/source.txt\n'
-    response = dict(stdout=sample, stderr='Authorization: Bearer example', interrupted=False, isImage=False)
+def check_result_hook(env, run_hook):
+    """The VPS hook handles only diagnostics generated after the Mac boundary."""
+    source = 'worker {"token":"literal"}'
+    warning = 'ControlSocket /home/demo/.ssh/cvm-test already exists'
+    response = dict(stdout=source, stderr='', interrupted=False, isImage=False)
 
-    def simulate(command):
-        event = dict(hook_event_name='PostToolUse', tool_name='Bash', tool_response=response,
-                     tool_input={'command': shlex.join([RUN, command])})
-        return run_hook(event)
+    def simulate():
+        return run_hook(dict(hook_event_name='PostToolUse', tool_name='Bash', tool_response=response,
+                             tool_input={'command': shlex.join([RUN, 'cat sample.py'])}))
 
-    target = ZoneInfo(zone)
-    converted = ''
-    for label, month in [('AuthorDate', 1), ('CommitDate', 7)]:
-        stamp = datetime(2026, month, 15, 8, tzinfo=timezone.utc).astimezone(target)
-        converted += f'{label}: {stamp:%Y-%m-%d %H:%M:%S %z}\n'
-    expected = dict(response, stdout='Author: [name] <[email]>\n' + converted + '[project]/source.txt\n',
-                    stderr='Authorization: [redacted]')
-    output = simulate('git log -1 --format=fuller --date=iso')
-    check(output and json.loads(output) == {'hookSpecificOutput': {
-        'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}, 'Bash 返回脱敏自检失败，请核对 Git 时间与身份。')
-    check(not simulate('cat source.txt'), 'Bash 返回脱敏改写了源码样例。')
-    response.update(stdout='Test Person', stderr='')
-    output = simulate('git config --get user.name')
-    check(output and json.loads(output) == {'hookSpecificOutput': {
-        'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout='[redacted]')}},
-        'Git 用户名脱敏自检失败。')
-    fixture = '{"ip":"203.0.113.7","access_token":"synthetic","ok":true}'
+    def replaced(expected):
+        return json.loads(simulate() or '{}') == {'hookSpecificOutput': {
+            'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}}
+
+    check(not simulate(), 'VPS 返回 Hook 改写了源码。')
+    response['stderr'] = warning
+    expected = dict(response, stderr='ControlSocket [ssh-path] already exists')
+    check(replaced(expected), 'VPS SSH 提示脱敏自检失败。')
+    # Only the synthetic PostToolUse environment carries this dummy value.
+    response['stderr'] = env['CVM_GRANT']
+    check(replaced(dict(response, stderr='[redacted]')), 'VPS 临时授权脱敏自检失败。')
+
+
+def output_samples(zone):
+    """Synthetic values only. Compare mac-run streams without any result hook."""
     mixed = ('start\nresponse: {"ip":"203.0.113.7","city":"Sample","timezone":"Test/Zone",'
              '"items":[{"access_token":"synthetic"}]}\n'
              "{'email': 'sample@example.invalid', 'ok': True}\nend")
@@ -400,59 +391,97 @@ def check_result_hook(env, run_hook, zone):
                  'Sat Jan  1 00:00:00 [timezone] 2000\n2026-01-01T12:34:56[timezone]')
     socket = '/home/demo/.ssh/cvm-test'
     warning = 'ControlSocket ' + socket + ' already exists, disabling multiplexing\n'
-    response.update(stdout=logs, stderr=warning)
-    output = simulate('cat sample.txt')
-    check(output and json.loads(output) == {'hookSpecificOutput': {
-        'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stderr=warning.replace(socket, '[ssh-path]'))}},
-        'SSH 连接提示脱敏或普通文件保真自检失败。')
-    for command, raw, wanted in [
-            ('curl https://example.invalid', fixture, '{"ip":"[ip]","access_token":"[redacted]","ok":true}'),
-            ('echo start && python3 api.py', mixed, masked),
-            ('printf "%s" ' + shlex.quote(mixed), mixed, masked),
-            ('set -e\npython3 api.py', fields + '\n' + logs, safe_fields + '\n' + safe_logs),
-            ('set -eu\nls -la demo', row, safe_row),
-            ('mkdir -p demo && ls -la demo', row, safe_row),
-            ('command -v moli && moli --version', '/Users/demo/.local/state/claude-mac/projects/v2-'
-             + 'a' * 64 + '/tools/moli\nmoli 1.0', '[tools]/moli\nmoli 1.0'),
-            ('ls -la && cat sample.py', row + fixture, safe_row + fixture),
-            ('npm test', 'Error: request Authorization: Bearer synthetic', 'Error: request Authorization: [redacted]'),
-            ('pwd && cat source.txt', env['MAC_PROJECT_DIR'] + '\n' + fixture, '[project]\n' + fixture),
-            ('scutil --get ComputerName', 'Test Host', '[redacted]')]:
-        response.update(stdout=raw, stderr='')
-        output = simulate(command)
-        check(output and json.loads(output) == {'hookSpecificOutput': {
-            'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, stdout=wanted)}},
-            'Bash 返回脱敏或源码保真自检失败，模拟命令 ' + command)
-    response.update(stdout=mixed + '\n' + row)
-    check(not simulate('git diff'), 'Bash 返回脱敏改写了补丁样例。')
     headers = ('2026-01-01 12:00:00 INFO Authorization: Bearer synthetic\n'
                'worker Cookie: session=synthetic\nserver zone TST +0900\nserver zone +09:00 Test/Zone\n')
     safe_headers = ('2026-01-01 12:00:00 INFO Authorization: [redacted]\n'
                     'worker Cookie: [redacted]\nserver zone [timezone]\nserver zone [timezone]\n')
-    raw = headers + warning + 'worker ' + fixture
-    safe = safe_headers + warning.replace(socket, '[ssh-path]') + 'worker {"ip":"[ip]","access_token":"[redacted]","ok":true}'
-    for command, stream in [('for n in a; do (python3 api.py); done', 'stdout'),
-                            ('emit() { if true; then printf %s sample; fi; }; { emit; } 1>&2', 'stderr')]:
-        response.update(stdout='', stderr='')
-        response[stream] = raw
-        output = simulate(command)
-        check(output and json.loads(output) == {'hookSpecificOutput': {
-            'hookEventName': 'PostToolUse', 'updatedToolOutput': dict(response, **{stream: safe})}},
-            'Bash 复合命令、带前缀的请求头或时区脱敏自检失败，检查 ' + stream)
-    response.update(stdout=raw, stderr='')
-    check(not simulate('if true; then cat sample.py; fi'), 'Bash 复合命令改写了源码样例。')
+    messages = ('GET /api?token=fake&order=17 200\n{"msg":"password: synthetic"}\n'
+                'worker token fake_token_123 accepted\nFrom /home/demo/src\n')
+    safe_messages = ('GET /api?token=[redacted]&order=17 200\n{"msg":"password: [redacted]"}\n'
+                     'worker token [redacted] accepted\nFrom ~/src\n')
+    prefixed = ('\x1b[32mINFO\x1b[0m response={"token":"fake"} | requestId=17\n'
+                '[12:00:00] [INFO] body={"password":"fake"} done\nlevel=error msg="password: fake" order=17\n')
+    raw = prefixed + headers + warning + messages + row + '\n'.join((mixed, fields, logs))
+    safe = prefixed.replace('fake', '[redacted]') + safe_headers + warning.replace(socket, '[ssh-path]')
+    safe += safe_messages + safe_row + '\n'.join(
+        (masked, safe_fields, safe_logs))
+    emit = 'printf %s ' + shlex.quote(raw)
+    for status in (0, 17):
+        cmd = ('{ ' + emit + " | sed -n '1,$p'; }\n" + emit + ' >&2\nexit ' + str(status))
+        yield cmd, status, safe, safe
+    code = 'const data = {"access_token":"literal"};\n'
+    log = 'worker {"password":"synthetic","order":17}\n'
+    shown = 'worker {"password":"[redacted]","order":17}\n'
+    # The temporary project is deleted by the Mac after the probe.
+    yield ('set -e\nprintf %s ' + shlex.quote(code) + ' > cvm-source.js\ncat cvm-source.js\n'
+           'printf %s ' + shlex.quote(log) + ' | tee cvm-raw.txt'), 0, code + shown, ''
+    yield 'cat cvm-source.js cvm-raw.txt', 0, code + log, ''
+    yield 'cat cvm-raw.txt; pwd', 0, log + '[project]\n', ''
+    yield ('LC_ALL=C /bin/cat "$MAC_PROJECT_DIR/cvm-missing.txt" 2>&1', 1,
+           'cat: [project]/cvm-missing.txt: No such file or directory\n', '')
+    yield 'command -v cvm-probe-tool', 0, '[tools]/cvm-probe-tool\n', ''
+    yield 'git -c user.name=Sample config --get user.name', 0, '[redacted]\n', ''
+    commands, expected = [], ''
+    for month in (1, 7):
+        stamp = datetime(2026, month, 15, 8, tzinfo=timezone.utc)
+        epoch = str(int(stamp.timestamp()))
+        commands.append("GIT_AUTHOR_NAME=Sample GIT_AUTHOR_EMAIL=test@example.invalid GIT_AUTHOR_DATE='"
+                        + epoch + " +0800' git var GIT_AUTHOR_IDENT")
+        expected += '[name] <[email]> ' + epoch + stamp.astimezone(ZoneInfo(zone)).strftime(' %z\n')
+    yield ' && '.join(commands), 0, expected, ''
+    # Replay a deterministic header in a mixed shell script. Never inspect
+    # a user's history or create a commit during a health check.
+    header = 'commit abcdef123\nAuthor: Sample <test@example.invalid>\nDate:   ' + epoch + ' +0800\n\n'
+    converted = header.replace('Sample <test@example.invalid>', '[name] <[email]>').replace(
+        '+0800', stamp.astimezone(ZoneInfo(zone)).strftime('%z'))
+    yield ('git() { printf %s ' + shlex.quote(header) + '; }\necho history; git log -1; git log -1 >&2',
+           0, 'history\n' + converted, converted)
+
+
+def check_mac_output(env, zone):
+    for index, (cmd, status, stdout, stderr) in enumerate(output_samples(zone), 1):
+        result = subprocess.run([RUN, cmd], env=env, stdin=subprocess.DEVNULL,
+                                capture_output=True, text=True, timeout=25)
+        for name, actual, expected in [('退出码', result.returncode, status),
+                                       ('stdout', result.stdout, stdout), ('stderr', result.stderr, stderr)]:
+            check(actual == expected, f'Mac 回传样例 {index} 的{name}不符合预期，请核对两端版本和输出脱敏。')
+
+
+def check_live_output(env):
+    """Wait for the output before allowing the test shell to exit."""
+    expected = b'build [queued\nerror: Unexpected token {\nREADY\n'
+    command = 'printf %s ' + shlex.quote(expected.decode()) + '; read -r -t 20 line && test "$line" = release'
+    with subprocess.Popen([RUN, command], env=env, stdin=subprocess.PIPE,
+                          stdout=subprocess.PIPE, stderr=subprocess.PIPE) as job:
+        try:
+            deadline = time.monotonic() + 15
+            received = bytearray()
+            with selectors.DefaultSelector() as events:
+                events.register(job.stdout, selectors.EVENT_READ)
+                while len(received) < len(expected):
+                    check(events.select(max(0, deadline - time.monotonic())), 'Mac 持续输出未及时回传 READY。')
+                    chunk = os.read(job.stdout.fileno(), 4096)
+                    check(chunk, 'Mac 持续输出提前结束。')
+                    received.extend(chunk)
+            check(received == expected and job.poll() is None, 'Mac 持续输出内容不符或命令提前退出。')
+            rest, err = job.communicate(b'release\n', timeout=6)
+            check(job.returncode == 0 and not rest and not err, 'Mac 持续输出结束时有异常。')
+        finally:
+            if job.poll() is None:
+                job.kill()
 
 
 def exercise(project, session, peer, token, environment, hook_commands):
     env = dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session), MAC_PROJECT_PEER=peer,
                USE_BUILTIN_RIPGREP='0', PATH=str(WRAPPERS) + ':' + os.environ['PATH'])
+    post_env = dict(env, CVM_GRANT='d' * 64)
     timings = {'PreToolUse': [], 'PostToolUse': []}
 
     def measure_hook(event):
         stage = event.setdefault('hook_event_name', 'PreToolUse')
         data = json.dumps(event)
         start = time.monotonic()
-        output = invoke(hook_commands[stage], env=env, stdin=data)
+        output = invoke(hook_commands[stage], env=post_env if stage == 'PostToolUse' else env, stdin=data)
         return output, round((time.monotonic() - start) * 1000, 1)
 
     def run_hook(event):
@@ -494,7 +523,7 @@ def exercise(project, session, peer, token, environment, hook_commands):
     local = run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'uname -s #vps'}})
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
     privacy = check_tool_environment(env, environment)
-    check_result_hook(env, run_hook, environment['TZ'])
+    check_result_hook(post_env, run_hook)
     refused = run_hook(dict(tool_name='Bash', permission_mode='bypassPermissions', tool_input={'command': 'cat .env'}))
     check(refused and json.loads(refused)['hookSpecificOutput']['permissionDecision'] == 'deny',
           '未拒绝直接展示凭据文件。')
@@ -502,7 +531,9 @@ def exercise(project, session, peer, token, environment, hook_commands):
         timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
     privacy['protected_files'] = True
-    check_failed_command(env)
+    check_mac_output(env, environment['TZ'])
+    check_live_output(env)
+    privacy['mac_output'] = True
     privacy['redaction'] = True
     privacy['mixed_output'] = True
     return disconnect(project, env), privacy, timings

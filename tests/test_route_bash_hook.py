@@ -189,6 +189,9 @@ class Decide(unittest.TestCase):
             decide('pnpm test; env -u PATH mac-project check')
 
 
+mac_output = load('scripts/mac/output_filter.py', 'mac_output')
+
+
 class BashResult(unittest.TestCase):
     project = '/Volumes/Test Disk/équipe/示例 A'
     mount = '/home/claude/projects/unique-id'
@@ -207,7 +210,7 @@ class BashResult(unittest.TestCase):
         self.zone('UTC')
 
     def zone(self, name):
-        self.settings.write_text(json.dumps({'env': {'TZ': name}}))
+        self.env['TZ'] = name
 
     def event(self, command, stdout, stderr='', **extra):
         response = dict(stdout=stdout, stderr=stderr, interrupted=False, isImage=False, exitCode=0)
@@ -215,9 +218,27 @@ class BashResult(unittest.TestCase):
         return dict(hook_event_name='PostToolUse', tool_name='Bash', tool_input={'command': command},
                     tool_response=response)
 
+    def filtered(self, event, env):
+        """Run the two real stages in order, with a synthetic transport."""
+        cmd = event['tool_input']['command']
+        if cmd.startswith(hook.MAC_RUN + ' '):
+            cmd = shlex.split(cmd)[1]
+        if cmd.rstrip().endswith('#vps'):
+            return hook.result_output(event, env)
+        policy = mac_output.OutputFilter(cmd, env)
+        original = event['tool_response']
+        response = original.copy()
+        for fd, key in enumerate(('stdout', 'stderr'), 1):
+            response[key] = policy.stream(fd).feed(original[key].encode(), eof=True).decode()
+        post = hook.result_output(dict(event, tool_response=response), env)
+        if post:
+            return post
+        if response != original:
+            return {'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': response}}
+
     def displayed(self, command, stdout, stderr=''):
         event = self.event(command, stdout, stderr)
-        result = hook.result_output(event, self.env)
+        result = self.filtered(event, self.env)
         self.assertEqual(event, self.event(command, stdout, stderr))
         self.assertIsNotNone(result, command)
         specific = result['hookSpecificOutput']
@@ -240,13 +261,13 @@ class BashResult(unittest.TestCase):
         mixed = directory + '/moli\nconst path = "' + directory + '";\n'
         self.assertEqual(self.displayed('command -v moli && cat demo.py', mixed)[0],
                          mixed.replace(directory, '[tools]', 1))
-        self.assertIsNone(hook.result_output(self.event('cat demo.py', directory), self.env))
+        self.assertIsNone(self.filtered(self.event('cat demo.py', directory), self.env))
 
     def test_live_grant_is_never_echoed_in_bash_results(self):
         token = 'b' * 64
         self.env['CVM_GRANT'] = token
         self.assertEqual(self.displayed('cat source.py', 'ok ' + token, token), ('ok [redacted]', '[redacted]'))
-        self.assertIsNone(hook.result_output(self.event('cat source.py', 'a' * 64), self.env))
+        self.assertIsNone(self.filtered(self.event('cat source.py', 'a' * 64), self.env))
 
     def test_cli_result_after_pre_hook_and_unicode_paths(self):
         import unicodedata
@@ -255,12 +276,14 @@ class BashResult(unittest.TestCase):
         text = (unicodedata.normalize('NFD', self.project) + '/子目录\n' + self.mount + '/sub\n'
                 + '/Users/tester/.local/bin\n/private/var/folders/ab/random/T/tmp\n'
                 + self.project + '2/sibling\n')
-        event = self.event(command, text)
+        self.assertEqual(Path(shlex.split(command)[0]).name, 'mac-run')
+        shown = mac_output.OutputFilter(shlex.split(command)[1], self.env).stream(1).feed(text.encode(), eof=True)
+        event = self.event(command, shown.decode())
         run = subprocess.run(['/usr/bin/python3', '-I', '-S', str(ROOT / 'scripts/vps/route-bash-hook.py')],
                              input=json.dumps(event), text=True, capture_output=True,
                              env=dict(os.environ, **self.env), check=True, timeout=10)
-        result = json.loads(run.stdout)['hookSpecificOutput']['updatedToolOutput']
-        self.assertEqual(result['stdout'], '[project]/子目录\n[project]/sub\n'
+        self.assertEqual(run.stdout, '')
+        self.assertEqual(shown.decode(), '[project]/子目录\n[project]/sub\n'
                          '~/.local/bin\n[local]/T/tmp\n[local]/équipe/示例 A2/sibling\n')
         self.assertNotIn('tester', run.stdout + run.stderr)
 
@@ -296,11 +319,10 @@ class BashResult(unittest.TestCase):
                          '     9\t[name] <[email]>')
         self.assertEqual(self.displayed('git shortlog -s', '     9\tTester')[0], '     9\t[name]')
         self.assertEqual(self.displayed('git log --format=%ae | sort -u', self.mail)[0], '[email]')
-        self.assertIsNone(hook.result_output(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
+        self.assertIsNone(self.filtered(self.event('git config -l', 'remote.origin.url=git@host.invalid:r'), self.env))
 
     def test_git_dates_follow_vps_zone_for_each_commit(self):
         self.zone('America/Los_Angeles')
-        self.env['TZ'] = 'Asia/Tokyo'
         samples = [
             ('Date:   Mon Dec 21 15:18:55 2026 +0800', 'Date:   Sun Dec 20 23:18:55 2026 -0800'),
             ('AuthorDate: 2026-07-02 10:00:00 +0800', 'AuthorDate: 2026-07-01 19:00:00 -0700'),
@@ -314,7 +336,7 @@ class BashResult(unittest.TestCase):
         data, expected = ['\r\n'.join(part) + '\r\n' for part in zip(*samples)]
         with mock.patch('builtins.open', wraps=open) as read:
             self.assertEqual(self.displayed('git log --format=fuller', data)[0], expected)
-            self.assertEqual(sum(str(call.args[0]) == str(self.settings) for call in read.call_args_list), 1)
+            self.assertEqual(sum(str(call.args[0]) == str(self.settings) for call in read.call_args_list), 0)
         self.zone('Asia/Kathmandu')
         self.assertEqual(self.displayed('git log -1 --format=%ai', samples[4][0].replace('+0545', '+0000'))[0],
                          '2026-01-01 15:30:00 +0545')
@@ -322,14 +344,12 @@ class BashResult(unittest.TestCase):
                          'author [name] <[email]> 1797837535 +0545')
 
     def test_missing_zone_masks_only_dates_and_keeps_other_redactions(self):
-        self.settings.unlink()
         raw = self.author + '\nDate:   Mon Dec 21 15:18:55 2026 +0800\n'
-        for invalid in (None, '{', '{"env":{"TZ":3}}', '{"env":{"TZ":"../invalid"}}', '{"env":{"TZ":"Missing/Zone"}}'):
-            if invalid:
-                self.settings.write_text(invalid)
+        for invalid in (None, 3, '../invalid', 'Missing/Zone'):
+            self.zone(invalid)
             self.assertEqual(self.displayed('git log -1', raw)[0], self.masked_author + '\nDate:   [date]\n')
         for command in ('cat data', 'git show HEAD:sample', 'git log -p | tail -1', 'git diff', 'git log -1 #vps'):
-            self.assertIsNone(hook.result_output(self.event(command, raw), self.env))
+            self.assertIsNone(self.filtered(self.event(command, raw), self.env))
 
     def test_blame_offsets_keep_source_and_unix_seconds(self):
         self.zone('America/Los_Angeles')
@@ -349,16 +369,16 @@ class BashResult(unittest.TestCase):
         header = 'commit abcdef123\n' + self.author + '\n'
         masked = header.replace(self.author, self.masked_author)
         self.assertEqual(self.displayed('git log -p', header + source + header)[0], masked + source + masked)
-        self.assertIsNone(hook.result_output(self.event('git show HEAD', source), self.env))
+        self.assertIsNone(self.filtered(self.event('git show HEAD', source), self.env))
         colored = header + '\033[1mdiff --git a/demo b/demo\033[m\n+' + self.sample
         self.assertEqual(self.displayed('git show --color=always HEAD', colored)[0],
                          colored.replace(self.author, self.masked_author, 1))
-        self.assertIsNone(hook.result_output(self.event('git show a0b1c2d', self.sample), self.env))
+        self.assertIsNone(self.filtered(self.event('git show a0b1c2d', self.sample), self.env))
         self.assertEqual(self.displayed('git show --format=%an HEAD', 'Tester\n' + source[source.index('diff '):])[0],
                          '[identity]\n' + source[source.index('diff '):])
         for cmd in ('git log -p | grep Author', 'git log --patch | sort', 'git show HEAD | rg Author',
                     'git show --format=%an HEAD | grep Author', 'git log -p --format=%an | tail -1'):
-            self.assertIsNone(hook.result_output(self.event(cmd, '+' + self.sample), self.env))
+            self.assertIsNone(self.filtered(self.event(cmd, '+' + self.sample), self.env))
 
     def test_actual_cross_zone_commit_only_changes_the_display(self):
         self.zone('America/Los_Angeles')
@@ -392,7 +412,7 @@ class BashResult(unittest.TestCase):
             self.assertEqual(Path(folder, '.git/config').read_bytes(), config)
             for fmt in ('%s', '%B', '%b'):
                 data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
-                self.assertIsNone(hook.result_output(self.event('git log --format=' + fmt, data), self.env))
+                self.assertIsNone(self.filtered(self.event('git log --format=' + fmt, data), self.env))
             for fmt in ('%h %ai %s', '%H %ci %s', '%ad %s'):
                 data = run('git', 'log', '-1', '--format=' + fmt, commit).decode()
                 command = decide("git log -1 --format='" + fmt + "' " + commit)['command']
@@ -440,14 +460,14 @@ class BashResult(unittest.TestCase):
             self.assertEqual((project / 'saved.patch').read_bytes(), raw)
             self.assertEqual((project / 'sample.py').read_bytes(), source)
             blob = run('git', 'show', commit + ':sample.py').decode()
-            self.assertIsNone(hook.result_output(self.event('git show ' + commit + ':sample.py', blob), self.env))
+            self.assertIsNone(self.filtered(self.event('git show ' + commit + ':sample.py', blob), self.env))
             blob_id = run('git', 'rev-parse', commit + ':sample.py').decode().strip()
             for cmd in ('git show -s --format=%an ' + blob_id,
                         'git show --format=%an ' + commit + ' | grep Author',
                         'git log -p --format=%an ' + commit + ' | tail -2'):
                 raw = run('/bin/bash', '-c', cmd).decode()
                 self.assertTrue(raw)
-                self.assertIsNone(hook.result_output(self.event(cmd, raw), self.env))
+                self.assertIsNone(self.filtered(self.event(cmd, raw), self.env))
             blame = run('git', 'blame', commit, '--', 'sample.py').decode()
             masked = self.displayed('git blame ' + commit + ' -- sample.py', blame)[0]
             self.assertEqual(masked, blame.replace('(Tester ', '([name] '))
@@ -479,7 +499,7 @@ class BashResult(unittest.TestCase):
             self.assertEqual(self.displayed('git rev-parse --show-toplevel', root)[0], '[project]')
         output = f'MAC_PROJECT_DIR={self.project}\nMAC_PROJECT_MOUNT={self.mount}\nMAC_PROJECT_PEER=sample\n'
         self.assertEqual(self.displayed('env', output)[0], '[redacted]\n' * 3)
-        self.assertIsNone(hook.result_output(self.event('cat config.txt', output), self.env))
+        self.assertIsNone(self.filtered(self.event('cat config.txt', output), self.env))
 
     def test_environment_and_remote_credentials(self):
         env = ('LANG=en_US.UTF-8\nHOME=/Users/tester\nSSH_CONNECTION=sample\n'
@@ -526,7 +546,7 @@ class BashResult(unittest.TestCase):
         for command in ('git config user.name; date', 'hostname; date; locale', 'whoami && date'):
             self.assertEqual(self.displayed(command, 'example\nFri Dec 25\n')[0], '[redacted]\n')
         for command in ('date', 'locale', 'uname -s', 'hostname; date; cat sample', 'date "+%Y"; hostname'):
-            self.assertIsNone(hook.result_output(self.event(command, self.sample), self.env))
+            self.assertIsNone(self.filtered(self.event(command, self.sample), self.env))
 
     def test_host_queries_and_ip_responses(self):
         for command in ('uname -a', 'scutil --get ComputerName', 'sysctl -n kern.hostname',
@@ -541,7 +561,7 @@ class BashResult(unittest.TestCase):
             for raw in ('203.0.113.5', '2001:db8::1', 'fe80::123%en0'):
                 self.assertEqual(self.displayed(command, raw + '\n')[0], '[ip]\n')
             for value in ('127.0.0.1', '::1', '1.0.0', 'v2.0.1.1', 'const ip = "203.0.113.5"'):
-                self.assertIsNone(hook.result_output(self.event(command, value), self.env))
+                self.assertIsNone(self.filtered(self.event(command, value), self.env))
 
     def test_json_preserves_unrelated_fields_spacing_and_literals(self):
         raw = ('{\n  "ip": "203.0.113.9", "city":"Sample City", "lat":-10.1, "timezone":"Test/Area",\n'
@@ -554,10 +574,10 @@ class BashResult(unittest.TestCase):
                         'python3 -c \'print(open("sample.json").read())\'',
                         'python3 - <<PY\nprint(Path("sample.json").read_text())\nPY',
                         'node -e \'console.log(fs.readFileSync("sample.json"))\'',
-                        'python3 api.py #vps', 'cat <<EOF\n' + raw + 'EOF'):
-            self.assertIsNone(hook.result_output(self.event(command, raw), self.env))
+                        'python3 api.py #vps'):
+            self.assertIsNone(self.filtered(self.event(command, raw), self.env))
         raw = '{"city":"Example","location":"warehouse","code":"token=unchanged"}'
-        self.assertIsNone(hook.result_output(self.event('python3 report.py', raw), self.env))
+        self.assertIsNone(self.filtered(self.event('python3 report.py', raw), self.env))
 
     def test_structured_records_in_runtime_output(self):
         raw = ('{"ip":"203.0.113.9","city":"Demo","timezone":"Test/Zone",\n'
@@ -687,19 +707,23 @@ class BashResult(unittest.TestCase):
             with self.subTest(cmd=cmd):
                 self.assertEqual(self.displayed(cmd, raw, raw), (want, want))
 
-    def test_compounds_do_not_turn_source_or_unknown_output_into_logs(self):
+    def test_compounds_only_preserve_known_file_reads(self):
         raw = ('-rw-r--r-- 1 user group 25 Jan 12 12:00 a\nworker Cookie: session=fake\n'
                'server zone TST +0900\nstdout {"password":"literal"}\n')
         for cmd in ('{ cat demo.py; }', '(rg token src)', 'for x in a; do sed -n 1p demo.py; done',
-                    'if true; then git diff; fi', 'f() { cat sample.json; }; f',
-                    'case a in a) cat demo.py;; *) printf x;; esac', 'printf x | cat sample.py >&2',
+                    'if true; then git diff; fi', 'f() { cat sample.json; }; f', '(python3 api.py) #vps'):
+            self.assertIsNone(self.filtered(self.event(cmd, raw), self.env), cmd)
+        for cmd in ('case a in a) cat demo.py;; *) printf x;; esac', 'printf x | cat sample.py >&2',
                     'printf x | cat 1 >&2', 'printf x | cat < demo.py', 'while read line; do echo "$line"; done < demo.py',
                     'if false; then ls -la; else cat demo.py; fi', '{ python3 test.py; cat demo.py; }',
                     'f() { pwd; }; cat demo.py', '( ( cat demo.py ) ); printf x',
                     '{ cat <<EOF\n' + raw + 'EOF\n}', '{ printf "%s" "$(cat demo.py)"; }',
-                    'if true; then unknown; fi', '(python3 api.py) #vps'):
+                    'if true; then unknown; fi'):
             with self.subTest(cmd=cmd):
-                self.assertIsNone(hook.result_output(self.event(cmd, raw, raw), self.env))
+                shown = self.displayed(cmd, raw, raw)
+                for stream in shown:
+                    self.assertNotIn('session=fake', stream)
+                    self.assertNotIn('literal', stream)
         code = ('const s = "worker Cookie: session=fake";\nprint("server zone TST +0900")\n'
                 'return "Authorization: Bearer literal"\n# server zone +09:00 Test/Zone\n'
                 '+request header Authorization: Bearer fake\n-logger Cookie: session=fake\n'
@@ -707,7 +731,7 @@ class BashResult(unittest.TestCase):
                 'echo access_token=literal\nprintf "worker Cookie: session=fake"\n'
                 'order USD +0900\nversion 1.2.3.4\n')
         for cmd in ('(printf %s sample)', '{ node foo.js; }', 'python3 sample.py'):
-            self.assertIsNone(hook.result_output(self.event(cmd, code, code), self.env))
+            self.assertIsNone(self.filtered(self.event(cmd, code, code), self.env))
 
     def test_explicit_identity_redirection_is_private_on_stderr(self):
         for cmd in ('if true; then whoami; fi 1>&2', '{ hostname >&2; }', '(git config user.name) >&2',
@@ -727,7 +751,7 @@ class BashResult(unittest.TestCase):
                 out = subprocess.check_output(shell + [command], cwd=root, env={'PATH': '/usr/bin:/bin'}, timeout=5)
                 self.assertEqual(out, raw.encode())
                 event = self.event(decide(command)['command'], out.decode())
-                result = hook.result_output(event, self.env)
+                result = self.filtered(event, self.env)
                 actual = result['hookSpecificOutput']['updatedToolOutput'] if result else event['tool_response']
                 self.assertEqual(actual['stdout'], expected)
             self.assertEqual(Path(root, 'sample.py').read_bytes(), raw.encode())
@@ -735,8 +759,8 @@ class BashResult(unittest.TestCase):
     def test_repeated_paths_build_one_matcher_and_preserve_project_suffixes(self):
         env = dict(self.env, MAC_PROJECT_DIR='/Users/demo/project')
         line = 'From /Users/demo/project/src in /Users/demo/bin\n'
-        with mock.patch.object(hook, 'path_filter', wraps=hook.path_filter) as prepare:
-            result = hook.result_output(self.event('python3 demo.py', line * 100), env)
+        with mock.patch.object(mac_output, 'path_filter', wraps=mac_output.path_filter) as prepare:
+            result = self.filtered(self.event('python3 demo.py', line * 100), env)
         self.assertEqual(result['hookSpecificOutput']['updatedToolOutput']['stdout'],
                          'From [project]/src in ~/bin\n' * 100)
         prepare.assert_called_once()
@@ -760,9 +784,11 @@ class BashResult(unittest.TestCase):
                 'version 1.2.3.4, v1.2.3.4 at 127.0.0.1 and ::1, order 123.456.780.900\n')
         logs = 'stdout {"token":"literal"}\ndemo@example.invalid from 203.0.113.7\n'
         for cmd in ('python3 api.py', 'printf "%s" demo'):
-            self.assertIsNone(hook.result_output(self.event(cmd, code, code), self.env))
-        for cmd in ('cat sample.json', 'cat a.py', 'rg x .', 'git diff', 'python3 api.py && cat a.py'):
-            self.assertIsNone(hook.result_output(self.event(cmd, logs, logs), self.env))
+            self.assertIsNone(self.filtered(self.event(cmd, code, code), self.env))
+        for cmd in ('cat sample.json', 'cat a.py', 'rg x .', 'git diff'):
+            self.assertIsNone(self.filtered(self.event(cmd, logs), self.env))
+        self.assertEqual(self.displayed('python3 api.py && cat a.py', logs + code)[0],
+                         'stdout {"token":"[redacted]"}\n[email] from [ip]\n' + code)
 
     def test_identity_objects_keep_business_data_and_marked_logs_mask_addresses(self):
         raw = {'user': {'id': 12, 'email': 'dev@example.invalid'}, 'host': {'ok': True},
@@ -798,11 +824,12 @@ class BashResult(unittest.TestCase):
                 'access_token="literal"\nprint("hostname=demo")\n+ip=203.0.113.7\n'
                 '  File "literal.py", line 3\n    access_token=literal\n')
         for cmd in ('python3 demo.py', 'printf "%s" example', 'echo example'):
-            self.assertIsNone(hook.result_output(self.event(cmd, code), self.env))
+            self.assertIsNone(self.filtered(self.event(cmd, code), self.env))
         text = 'hostname=demo ip=203.0.113.7\n/Users/demo/project\n{"token":"sample"}\n'
-        for cmd in ('cat config.py', 'set -e\ncat config.py', 'git diff', 'rg name .',
-                    'set -eu\npython3 api.py\ncat example.py', 'printf "%s" "$(cat config.py)"'):
-            self.assertIsNone(hook.result_output(self.event(cmd, text, text), self.env))
+        for cmd in ('cat config.py', 'set -e\ncat config.py', 'git diff', 'rg name .'):
+            self.assertIsNone(self.filtered(self.event(cmd, text), self.env))
+        for cmd in ('set -eu\npython3 api.py\ncat example.py', 'printf "%s" "$(cat config.py)"'):
+            self.assertEqual(self.displayed(cmd, text)[0], 'hostname=[redacted] ip=[ip]\n~/project\n{"token":"[redacted]"}\n')
 
     def test_fields_with_delimiters_and_location_keep_neighboring_values(self):
         data = ('trace: username=demo,host=sample;email=x@y.invalid ok=true\n'
@@ -824,9 +851,9 @@ class BashResult(unittest.TestCase):
             cmd = first + '\nprint(1)\nPY\npython3 demo.py'
             self.assertEqual(self.displayed(decide(cmd)['command'], sample)[0],
                              '{"email":"[email]","token":"[redacted]","token":"[redacted]"}')
-        for cmd in ('cat <<PY\n' + sample + '\nPY', 'cat > demo.py <<PY\nprint(1)\nPY\ncat demo.py',
-                    'bash <<EOF\ncat example.py\nEOF'):
-            self.assertIsNone(hook.result_output(self.event(cmd, sample), self.env))
+        for cmd in ('cat <<PY\n' + sample + '\nPY', 'bash <<EOF\ncat example.py\nEOF'):
+            self.assertEqual(self.displayed(cmd, sample)[0], '{"email":"[email]","token":"[redacted]","token":"[redacted]"}')
+        self.assertIsNone(self.filtered(self.event('cat > demo.py <<PY\nprint(1)\nPY\ncat demo.py', sample), self.env))
 
     def test_mixed_logs_do_not_hide_unrelated_values_or_skip_adjacent_headers(self):
         raw = ('Authorization: Bearer fake\n[INFO] {"ip":"203.0.113.7","city":"Sample"}\n'
@@ -867,16 +894,21 @@ class BashResult(unittest.TestCase):
     def test_mixed_records_never_scan_arbitrary_source(self):
         data = 'response: {"access_token":"literal"}\n{\'email\': \'x@y.test\'}\n'
         listing = '-rw-r--r--@ 1 user group 2 Jan 12 12:00 a\n'
-        for cmd in ('cat sample.json', 'cat example.py && ls -la', 'rg token demo', 'git diff', 'git show HEAD:a',
+        for cmd in ('cat sample.json', 'rg token demo', 'git diff', 'git show HEAD:a',
                     'python3 -I -c \'print(open("sample.py").read())\'', "bash -lc 'cat sample.py'",
                     "sh -c 'git diff'", "node --eval 'console.log(fs.readFileSync(name))'",
-                    'python3 api.py && cat demo.py', 'python3 api.py #vps', 'cat <<EOF\n' + data + 'EOF'):
-            self.assertIsNone(hook.result_output(self.event(cmd, data + listing), self.env), cmd)
+                    'python3 api.py #vps'):
+            self.assertIsNone(self.filtered(self.event(cmd, data + listing), self.env), cmd)
+        self.assertEqual(self.displayed('cat example.py && ls -la', data + listing)[0],
+                         data + listing.replace('user group', '[owner] [group]'))
+        for cmd in ('python3 api.py && cat demo.py', 'cat <<EOF\n' + data + 'EOF'):
+            self.assertEqual(self.displayed(cmd, data + listing)[0], data.replace('literal', '[redacted]').replace(
+                'x@y.test', '[email]') + listing.replace('user group', '[owner] [group]'))
         code = ('config = {"token":"literal"}\nprint({"ip":"203.0.113.1"})\n'
                 'const x = {"email":"literal"};\nresponse = {"token":"literal"}\n')
-        self.assertIsNone(hook.result_output(self.event('python3 demo.py', code), self.env))
+        self.assertIsNone(self.filtered(self.event('python3 demo.py', code), self.env))
         invalid = "{'token': unknown()}\n{'email': 'incomplete'\n" + '[' * 4000
-        self.assertIsNone(hook.result_output(self.event('python3 demo.py', invalid), self.env))
+        self.assertIsNone(self.filtered(self.event('python3 demo.py', invalid), self.env))
 
     def test_mixed_and_inline_errors_do_not_rewrite_code(self):
         code = 'const sample = "Authorization: Bearer synthetic";\n' + self.project + '/literal\n'
@@ -898,8 +930,9 @@ class BashResult(unittest.TestCase):
         self.assertEqual(self.displayed('npm test', 'Error: https://user:opaque@host.invalid/')[0],
                          'Error: https://[redacted]@host.invalid/')
         self.assertEqual(self.displayed('python3 cwd.py', self.project + '\n')[0], '[project]\n')
-        for command in ('rg token worker.log src.py', 'cat worker.log script.py', 'rg token .'):
-            self.assertIsNone(hook.result_output(self.event(command, 'access_token=sample'), self.env))
+        for command in ('rg token worker.log src.py', 'cat worker.log script.py'):
+            self.assertEqual(self.displayed(command, 'access_token=sample')[0], 'access_token=[redacted]')
+        self.assertIsNone(self.filtered(self.event('rg token .', 'access_token=sample'), self.env))
 
     def test_preserve_raw_read_search_diff_and_mixed_output(self):
         for command in ('cat sample.py', 'cat sample.py >&2', 'rg -n .', 'sed -n 1p script', 'git grep Author',
@@ -909,7 +942,7 @@ class BashResult(unittest.TestCase):
                         'sudo cat sample.py', 'npx prettier sample.py', 'pnpm exec cat sample.py',
                         "find . -exec cat {} \\;", 'unknown', 'pwd #vps', "pwd '", "cat <<EOF\npwd\nEOF"):
             with self.subTest(command=command):
-                self.assertIsNone(hook.result_output(self.event(command, self.sample, self.sample), self.env))
+                self.assertIsNone(self.filtered(self.event(command, self.sample, self.sample), self.env))
 
     def test_unhandled_results_and_other_tools_have_no_replacement(self):
         event = self.event('pwd', self.project)
@@ -922,13 +955,177 @@ class BashResult(unittest.TestCase):
         self.assertIsNone(hook.result_output(event, {}))
 
 
+class StreamBoundary(unittest.TestCase):
+    def check_chunks(self, command, data, expected, sizes=(1, 17, 65536), fds=(1, 2)):
+        for fd in fds:
+            for size in sizes:
+                stream = mac_output.OutputFilter(command, dict(ENV, TZ='UTC')).stream(fd)
+                with self.subTest(fd=fd, size=size, command=command):
+                    out = b''.join(stream.feed(data[n:n + size]) for n in range(0, len(data), size))
+                    self.assertEqual(out + stream.feed(b'', eof=True), expected)
+
+    def test_review_mixed_git_headers_and_file_body(self):
+        data = (b'commit abcdef123\nAuthor:     Demo <demo@example.invalid>\n'
+                b'AuthorDate: Mon Dec 21 15:18:55 2026 +0800\nCommit:     Demo <demo@example.invalid>\n'
+                b'CommitDate: Mon Dec 21 15:18:55 2026 +0800\n\n    Date: literal\n')
+        safe = data.replace(b'Demo <demo@example.invalid>', b'[name] <[email]>').replace(
+            b'Mon Dec 21 15:18:55 2026 +0800', b'Mon Dec 21 07:18:55 2026 +0000')
+        patch = (b'diff --git a/x b/x\n@@ -1 +1 @@\n-Author: Literal <literal@example.invalid>\n'
+                 b'+Date: Mon Dec 21 15:18:55 2026 +0800\n')
+        for cmd in ('echo hi; git log -1', 'git diff --stat; git log -1', 'git log -1 >&2; false',
+                    'git show HEAD && echo ok', 'git log -1 | sed -n 1,6p'):
+            self.check_chunks(cmd, b'hi\n' + data + patch, b'hi\n' + safe + patch)
+        body = b'    worker {"token":"literal"}\n\nworker {"token":"fake"}\n'
+        self.check_chunks('git log -1; npm test', data + body, safe + body.replace(b'fake', b'[redacted]'))
+        self.check_chunks('echo latest; git log --date=iso', b'commit abcdef123\nDate:   2026-01-15 16:00:00 +0800\n',
+                          b'commit abcdef123\nDate:   2026-01-15 08:00:00 +0000\n')
+        body = b'{"password":"literal"}\nAuthor: Literal <literal@example.invalid>\n'
+        self.check_chunks('git log -1; cat data.json', data + body, safe + body, fds=(1,))
+        self.check_chunks('cat data.json; git log -1', body + data, body + safe, fds=(1,))
+        head = b'no newline' + b'commit ' + b'a' * 40 + b'\n'
+        self.check_chunks('cat file; git log -1', head + data.split(b'\n', 1)[1],
+                          head + safe.split(b'\n', 1)[1], fds=(1,))
+        self.check_chunks('git show HEAD:example.txt', data, data, fds=(1,))
+        hunk = (b'diff --git a/x b/x\n@@ -1,3 +1,3 @@\n worker {"password":"literal"}\n'
+                b' worker {"password":"literal",\n-old\n+new\n')
+        log = b'worker {"password":"fake"}\n'
+        for cmd in ('git diff; npm test', 'echo latest; git show HEAD; npm test'):
+            self.check_chunks(cmd, hunk + log, hunk + log.replace(b'fake', b'[redacted]'))
+
+    def test_review_only_metadata_around_files(self):
+        body = b'{"token":"literal","email":"a@example.invalid"}\r\nAPI_KEY=example\n'
+        root = ENV['MAC_PROJECT_DIR'].encode()
+        for command in ('cat data.json; pwd', 'cat data.json; pwd; false', 'cat data.json && pwd'):
+            self.check_chunks(command, body + root + b'\n', body + b'[project]\n', fds=(1,))
+            content = b'/Users/demo/literal\n{"email":"a@example.invalid"}'
+            self.check_chunks(command, content + root + b'\n', content + b'[project]\n', fds=(1,))
+        for command in ('git status --short; cat data.json', 'cat data.json | jq .', 'ls; cat data.json; false',
+                        'git init -q && git status --short; cat data.json'):
+            self.check_chunks(command, body, body, fds=(1,))
+        self.check_chunks('cat app.log | jq .', b'{"token":"fake"}', b'{"token":"[redacted]"}', fds=(1,))
+        self.check_chunks('printf data | jq .', b'{"token":"fake"}', b'{"token":"[redacted]"}', fds=(1,))
+
+    def test_review_diagnostics_hide_known_roots_on_merged_streams(self):
+        root = ENV['MAC_PROJECT_DIR'].encode()
+        data = (b'cat: ' + root + b'/missing.py: No such file or directory\n'
+                b'rg: ' + root + b'/missing.py: IO error for operation on ' + root + b'/missing.py: Permission denied\n'
+                b"python3: can't open file '" + root + b"/none': [Errno 2] No such file or directory\n"
+                b'ls: /Users/demo/private: Operation not permitted\n')
+        safe = data.replace(root, b'[project]').replace(b'/Users/demo', b'~')
+        for cmd in ('cat missing.py','ls -l x','rg token x','python3 missing.py'):
+            self.check_chunks(cmd, data, safe, fds=(2,))
+            self.check_chunks(cmd + ' 2>&1 || true', data, safe, fds=(1,))
+        self.check_chunks('cat fixture.txt', data, data, fds=(1,))
+        self.check_chunks('git status --short; cat fixture.txt', data + root + b'\n', data + root + b'\n', fds=(1,))
+        self.check_chunks('cat missing.py >&2', data, safe, fds=(2,))
+        self.check_chunks('pwd; cat missing.py 2>&1', root + b'\n' + data, b'[project]\n' + safe, fds=(1,))
+        literal = b'// test: ' + root + b'/file: No such file or directory\n'
+        self.check_chunks('cat source.js; pwd', literal + root + b'\n', literal + b'[project]\n', fds=(1,))
+
+    def test_review_log_envelopes_preserve_values_and_code(self):
+        payload = b'{"password":"fake","items":[{"email":"a@example.invalid"}],"amount":9.00}'
+        lines = (b'\x1b[32mINFO\x1b[0m worker ' + payload + b'\n[12:00:00] [INFO] ' + payload +
+                 b'\r\nworker ' + payload + b' | requestId=42\nError: invalid body=' + payload +
+                 b'\nresponse=' + payload + b'\nlevel=error msg="password: fake" order=17\n'
+                 b'2026-01-01 12:00:01 INFO response=' + payload.replace(b'{', b'{\n ') + b' done\n')
+        code = (b'const result = ' + payload + b';\nresponse = ' + payload + b'\nprint(' + payload +
+                b')\n+response=' + payload + b'\n# response=' + payload + b'\n')
+        safe = lines.replace(b'fake', b'[redacted]').replace(b'a@example.invalid', b'[email]')
+        for cmd in ('python3 task.py', 'npm test', 'printf log; false'):
+            self.check_chunks(cmd, lines + code, safe + code)
+        self.check_chunks('cat script.js', lines + code, lines + code, fds=(1,))
+
+    def test_review_unbalanced_text_does_not_swallow_next_lines(self):
+        for line in (b'build [queued\n', b'error: Unexpected token {\n', b'[\n', b'worker {\n',
+                     b'building [1/10\n', b'progress [===     \n'):
+            stream = mac_output.OutputFilter('npm start', ENV).stream(1)
+            out = stream.feed(line) + stream.feed(b'READY\n')
+            self.assertEqual(out, line + b'READY\n')
+            self.assertEqual(stream.feed(b'{"token":"fake"}\n'), b'{"token":"[redacted]"}\n')
+        data = b'error: Unexpected token {\n' + (b'x' * 4095 + b'\n') * 257 + b'READY\n'
+        self.check_chunks('npm start', data, data, sizes=(65536,))
+
+    def test_review_resumes_after_broken_or_slow_record(self):
+        for chunk in (1, 65536):
+            for line in (b'[INFO] READY\n', b'2026-01-15 08:00:00 READY\n', b'{"token":"fake"}\n'):
+                for timeout in (True, False):
+                    stream = mac_output.OutputFilter('npm start', ENV).stream(1)
+                    out = stream.feed(b'worker {\n')
+                    if timeout:
+                        out += stream.expire()
+                    for index in range(0, len(line), chunk):
+                        out += stream.feed(line[index:index + chunk])
+                    self.assertEqual(out, b'worker {\n' + line.replace(b'fake', b'[redacted]'))
+            stream = mac_output.OutputFilter('npm start', ENV).stream(2)
+            self.assertEqual(stream.feed(b'worker {\n  "access_token":"fake",\n'), b'')
+            self.assertEqual(stream.expire(), b'[redacted: incomplete output]\n')
+            tail = b'  "password":"other"\n}\nREADY\n'
+            out = b''.join(stream.feed(tail[n:n + chunk]) for n in range(0, len(tail), chunk))
+            self.assertEqual(out, b'READY\n')
+
+    def test_review_json_final_line_without_newline(self):
+        for record in (b'response={\n"token":"fake",\n"order": 123\n}',
+                       b'worker [\n{"token":"fake", "amount":9.00}\n] done'):
+            self.check_chunks('npm test', record, record.replace(b'fake', b'[redacted]'))
+        self.check_chunks('npm test', b'worker {"token":"fake"', b'[redacted: incomplete output]\n')
+        self.check_chunks('cat source.txt', b'worker {"token":"fake"', b'worker {"token":"fake"', fds=(1,))
+
+    def test_indented_headers_and_exceptions(self):
+        data = (b'  ERROR Authorization: Bearer fake\n  Cookie: session=fake\nworker TOKEN fake_token_123 accepted\n'
+                b'  File "/Users/demo/src/app.py", line 3\n    print("Cookie: session=literal")\n')
+        safe = (data.replace(b'Bearer fake', b'[redacted]').replace(b'session=fake', b'[redacted]')
+                .replace(b'fake_token_123', b'[redacted]').replace(b'/Users/demo', b'~'))
+        self.check_chunks('python3 app.py', data, safe)
+        diagnostic = b'  ERROR: request /home/demo/file\nERROR: failed: token=fake\n  ERROR: failed: token=fake\n'
+        for command in ('python3 app.py', 'printf error; false', 'npm test'):
+            self.check_chunks(command, diagnostic, diagnostic.replace(b'/home/demo', b'~').replace(b'fake', b'[redacted]'))
+
+    def test_structured_diagnostics_and_partial_lines(self):
+        data = ('工作日志 {\r\n  "token":"fake", "path":"/home/demo/src",\r\n'
+                '  "msg":"Cookie: session=fake","ok":true\r\n}\r\n'
+                'GET /api?token=fake&password=sample&status=2 200\n'
+                'worker token fake_token_123 accepted\n{"msg":"Authorization: Bearer demo"}\n'
+                'worker {"msg":"password: synthetic","order":123,"code":"token=literal"}').encode()
+        safe = data.replace(b'/home/demo', b'~')
+        for value in (b'session=fake', b'fake_token_123', b'Bearer demo', b'synthetic', b'fake', b'sample'):
+            safe = safe.replace(value, b'[redacted]')
+        self.check_chunks("printf data | sed -n '1p'", data, safe)
+        self.check_chunks('worker --unknown', data, safe)
+        self.check_chunks('python3 app.py', data, safe)
+
+    def test_source_listing_and_git_hunks_survive_arbitrary_splits(self):
+        root = ENV['MAC_PROJECT_DIR'].encode() + b'\n'
+        listing = b'total 8\n-rw-r--r--@ 1 alice staff 3 Jan 12 12:00 file\n'
+        masked = listing.replace(b'alice staff', b'[owner] [group]')
+        source = b'{"token":"literal"}'
+        self.check_chunks('pwd; ls -la; cat a', root + listing + source, b'[project]\n' + masked + source, fds=(1,))
+        self.check_chunks("cat a | sed -n '1,4p'", source, source, fds=(1,))
+        self.check_chunks("cat a | awk '{print}'", source, source, fds=(1,))
+        large = source * 6000
+        self.check_chunks('pwd; cat a', root + large, b'[project]\n' + large, (65536,), (1,))
+        diff = b'commit abcdef123\nAuthor: Demo <test@example.invalid>\ndiff --git a/a b/a\n+password=fake\n'
+        self.check_chunks('git show HEAD', diff, diff.replace(b'Demo <test@example.invalid>', b'[name] <[email]>'), fds=(1,))
+
+    def test_oversized_record_drops_its_tail_but_keeps_next_log(self):
+        payload = b'x' * mac_output.OutputStream.LIMIT
+        for start in (b'{\n  "payload":"', b'worker {"payload":"'):
+            data = start + payload + b'",\n  "token":"fake"\n}\norder 42\n'
+            self.check_chunks('python3 app.py', data, b'[redacted: oversized output]\norder 42\n', (65536,))
+        self.check_chunks('cat src.py', payload, payload, (65536,), (1,))
+
+    def test_normal_message_and_readonly_exception(self):
+        data = b'build completed order 123456 amount 99.80'
+        self.check_chunks("msg='build completed order 123456 amount 99.80'; echo \"$msg\"", data, data)
+        self.check_chunks('cat src.py', b'\x00\xfft=token', b'\x00\xfft=token', fds=(1,))
+
+
 class HookProcess(unittest.TestCase):
     def test_timing_is_opt_in_and_only_prints_numbers_to_stderr(self):
         event = dict(hook_event_name='PreToolUse', tool_name='Bash', tool_input={'command': 'hostname'})
         for stage in ('PreToolUse', 'PostToolUse'):
             event['hook_event_name'] = stage
             if stage == 'PostToolUse':
-                event['tool_response'] = {'stdout': 'private-test', 'stderr': ''}
+                event['tool_response'] = {'stdout': 'private-test', 'stderr': 'ControlSocket /home/demo/.ssh/test exists'}
             outputs = []
             for value in ('0', '1'):
                 result = subprocess.run([sys.executable, '-I', '-S', str(ROOT / 'scripts/vps/route-bash-hook.py')],

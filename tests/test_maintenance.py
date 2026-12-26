@@ -569,13 +569,21 @@ class Commands(Temporary):
             self.assertIn('仓库提交已变化', self.output.getvalue())
             self.assertTrue(all(c.args[2]['dry_run'] for c in remote.call_args_list))
 
+    def test_status_rejects_missing_mac_policy_before_using_cached_success(self):
+        with mock.patch.object(cvm, 'project_account', side_effect=FileNotFoundError('output_filter.py')), \
+                mock.patch.object(cvm, 'query') as query, contextlib.redirect_stderr(self.output):
+            self.assertEqual(cvm.main(['status']), 1)
+            query.assert_not_called()
+        self.assertNotIn('上次深度体检通过', self.output.getvalue())
+
     def test_status_on_healthy_hosts_and_cli_update(self):
         self.apply()
         report = files.status(self.payload())
         checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
                   'routing': 'Bash|Monitor'}
         checks['scope'] = cvm.digest(os.fsencode(self.root))
-        with mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
+        with mock.patch.object(cvm, 'project_account'), \
+                mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
                 mock.patch.object(cvm, 'payload', return_value=self.payload()), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, \
                 mock.patch.object(cvm, 'query', side_effect=[report, checks, ENV]) as query:
@@ -599,7 +607,8 @@ class Commands(Temporary):
                         deep_deployment=cvm.deployment_id(config, report, report, checks['peer'], ENV))
         record.write_text(json.dumps(previous))
         checks['scope'] = cvm.digest(os.fsencode(self.root))
-        with mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
+        with mock.patch.object(cvm, 'project_account'), \
+                mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
                 mock.patch.object(cvm, 'payload', return_value=self.payload()), \
                 mock.patch.object(cvm, 'launcher_module') as launcher, contextlib.redirect_stderr(self.output), \
                 mock.patch.object(cvm, 'query', side_effect=[
@@ -644,7 +653,7 @@ class Commands(Temporary):
     def test_deep_date_only_appears_for_a_verified_pair_and_cli(self):
         record = dict(deep_cli='current', deep_deployment='pair', deep_at='2026-01-02 03:04:05',
                       deep_privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                        mixed_output=True, bypass=False, tools=True, protected_files=True))
+                                        mixed_output=True, mac_output=True, bypass=False, tools=True, protected_files=True))
         cvm.show_deep_result(record, 'current', 'pair')
         cvm.show_deep_result(record, 'new', 'pair')
         cvm.show_deep_result(record, 'current', 'other')
@@ -657,6 +666,8 @@ class Commands(Temporary):
                         {k: v for k, v in record['deep_privacy'].items() if k != 'protected_files'},
                         dict(record['deep_privacy'], protected_files=False), dict(record['deep_privacy'], protected_files=1),
                         dict(record['deep_privacy'], tools=False), dict(record['deep_privacy'], tools=1),
+                        {k: v for k, v in record['deep_privacy'].items() if k != 'mac_output'},
+                        dict(record['deep_privacy'], mac_output=1), dict(record['deep_privacy'], mac_output=False),
                         dict(record['deep_privacy'], mixed_output=1), dict(record['deep_privacy'], mixed_output=False),
                         dict(record['deep_privacy'], redaction=1), dict(record['deep_privacy'], redaction=False),
                         dict(record['deep_privacy'], symlinks=False), dict(record['deep_privacy'], symlinks=1),
@@ -768,9 +779,9 @@ class Commands(Temporary):
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
-                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 19, 'parallel': [31, 32, 33]},
+                    'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
-                                    mixed_output=True, bypass=True, tools=True, protected_files=True)}
+                                    mixed_output=True, mac_output=True, bypass=True, tools=True, protected_files=True)}
 
         with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', side_effect=remote), \
                 mock.patch('os.kill', side_effect=ProcessLookupError):
@@ -793,7 +804,7 @@ class Commands(Temporary):
         for user in (dict(sandbox=False, vps_limits_off=True, symlinks=True), dict(sandbox=1, vps_limits_off=True, symlinks=True),
                      dict(sandbox=True, vps_limits_off=True), dict(sandbox=True, vps_limits_off=True, symlinks=False),
                      dict(sandbox=True, symlinks=True), dict(sandbox=True, vps_limits_off=False, symlinks=True)):
-            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True, tools=True, protected_files=True))
+            result = dict(privacy=dict(user, bypass=False, redaction=True, mixed_output=True, mac_output=True, tools=True, protected_files=True))
             with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), mock.patch.object(cvm, 'query', return_value=result), \
                     self.assertRaisesRegex(ValueError, '动态目录沙箱'):
                 cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
@@ -894,13 +905,15 @@ class Commands(Temporary):
         expected = dict(ENV, TZ='America/Los_Angeles')
         observed = dict(expected, offsets=['-0800', '-0700'], locale=expected['LC_ALL'], charmap='UTF-8',
                         clean=True, readable=False, workspace=True, private_defaults=True, tools=True)
+        for k in (*expected, 'locale'):
+            observed['observed_' + k] = observed.pop(k)
         with mock.patch.object(checks, 'invoke', return_value=json.dumps(observed)) as invoke:
             self.assertEqual(checks.check_tool_environment({}, expected), dict(sandbox=True, tools=True))
             self.assertNotIn(expected['TZ'], invoke.call_args.args[0][1])
             for key, wrong in [('TZ', 'Asia/Tokyo'), ('LANGUAGE', 'en_US:en'), ('LANG', 'C'),
                                ('LC_ALL', 'C'), ('locale', 'C'), ('charmap', 'ASCII'),
                                ('offsets', ['-0800', '-0800'])]:
-                invoke.return_value = json.dumps(dict(observed, **{key: wrong}))
+                invoke.return_value = json.dumps(dict(observed, **{key if key in observed else 'observed_' + key: wrong}))
                 with self.subTest(key=key), self.assertRaisesRegex(ValueError, key):
                     checks.check_tool_environment({}, expected)
             for fields, detail in [({'clean': False}, '白名单'), ({'readable': None}, '隔离结果'),
@@ -912,67 +925,46 @@ class Commands(Temporary):
                     checks.check_tool_environment({}, expected)
 
     def test_deep_rejects_missing_redaction_or_modified_source(self):
-        env = dict(MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/mount')
-        with self.assertRaisesRegex(ValueError, '脱敏自检'):
-            checks.check_result_hook(env, lambda _: '', 'UTC')
-        expected = dict(stdout='Author: [name] <[email]>\nAuthorDate: 2026-01-15 08:00:00 +0000\n'
-                               'CommitDate: 2026-07-15 08:00:00 +0000\n[project]/source.txt\n',
-                        stderr='Authorization: [redacted]', interrupted=False, isImage=False)
-        reply = json.dumps({'hookSpecificOutput': {'hookEventName': 'PostToolUse', 'updatedToolOutput': expected}})
+        env = dict(CVM_GRANT='b' * 64)
+        with self.assertRaisesRegex(ValueError, 'SSH 提示'):
+            checks.check_result_hook(env, lambda _: '')
         with self.assertRaisesRegex(ValueError, '改写了源码'):
-            checks.check_result_hook(env, lambda _: reply, 'UTC')
-        with self.assertRaisesRegex(ValueError, 'Git 时间'):
-            checks.check_result_hook(env, lambda _: reply, 'Asia/Tokyo')
-        with self.assertRaisesRegex(ValueError, 'Git 用户名'):
-            checks.check_result_hook(env, mock.Mock(side_effect=[reply, '', '']), 'UTC')
+            checks.check_result_hook(env, lambda _: '{}')
 
-    def test_deep_rejects_mixed_record_leaks_or_corrupted_listing_suffix(self):
-        hook = load('scripts/vps/route-bash-hook.py', 'check_mixed_output')
-        hook.MAC_RUN = checks.RUN
-        env = dict(MAC_PROJECT_DIR='/sample', MAC_PROJECT_MOUNT='/mount', HOME=str(self.root))
-        (self.root / '.claude').mkdir()
-        (self.root / '.claude/settings.json').write_text('{"env":{"TZ":"UTC"}}')
+        def wrong_stage(event):
+            if not event['tool_response']['stderr']:
+                return ''
+            response = dict(event['tool_response'], stderr='ControlSocket [ssh-path] already exists')
+            return json.dumps({'hookSpecificOutput': {'hookEventName': 'PreToolUse', 'updatedToolOutput': response}})
 
-        def simulate(event):
-            result = hook.result_output(event, env)
-            if shlex.split(event['tool_input']['command'])[1] == command:
-                if not result:
-                    result = {'hookSpecificOutput': {'hookEventName': 'PostToolUse',
-                                                     'updatedToolOutput': event['tool_response'].copy()}}
-                output = result['hookSpecificOutput']['updatedToolOutput']
-                for stream in ('stdout', 'stderr'):
-                    output[stream] = output[stream].replace(before, after)
-            return json.dumps(result) if result else ''
+        with self.assertRaisesRegex(ValueError, 'SSH 提示'):
+            checks.check_result_hook(env, wrong_stage)
 
-        for command, before, after in [('echo start && python3 api.py', '[ip]', '203.0.113.7'),
-                                       ('echo start && python3 api.py', '[email]', 'sample@example.invalid'),
-                                       ('mkdir -p demo && ls -la demo', '[owner]', 'test_user'),
-                                       ('set -eu\nls -la demo', '[group]', 'test_group'),
-                                       ('set -e\npython3 api.py', '[timezone]', 'XYZ'),
-                                       ('set -e\npython3 api.py', 'user {"access_token":"[redacted]"', 'user {"access_token":"fake"'),
-                                       ('set -e\npython3 api.py', 'stdout {"password":"[redacted]"', 'stdout {"password":"fake"'),
-                                       ('set -e\npython3 api.py', 'and [ip] as', 'and 2001:db8::7 as'),
-                                       ('set -e\npython3 api.py', 'in ~/src', 'in /Users/demo/src'),
-                                       ('set -e\npython3 api.py', 'literal', '[redacted]'),
-                                       ('command -v moli && moli --version', '[tools]', '/Users/demo'),
-                                       ('ls -la && cat sample.py', 'synthetic', '[redacted]')]:
-            with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '源码保真自检'):
-                checks.check_result_hook(env, simulate, 'UTC')
-        command = 'cat sample.txt'
-        for before, after in [('[ssh-path]', '/home/demo/.ssh/cvm-test'), ('synthetic', '[redacted]')]:
-            with self.subTest(field=before), self.assertRaisesRegex(ValueError, 'SSH 连接提示'):
-                checks.check_result_hook(env, simulate, 'UTC')
+    def test_deep_requires_mac_output_before_post_hook_on_both_streams(self):
+        samples = list(checks.output_samples('UTC'))
+        self.assertEqual([item[1] for item in samples[:2]], [0, 17])
+        for n in range(len(samples)):
+            for field in ('returncode', 'stdout', 'stderr'):
+                results = [subprocess.CompletedProcess([], *args[1:]) for args in samples]
+                setattr(results[n], field, 3 if field == 'returncode' else 'synthetic-leak')
+                with self.subTest(n=n, field=field), mock.patch.object(
+                        checks.subprocess, 'run', side_effect=results) as run, self.assertRaisesRegex(
+                            ValueError, 'Mac 回传样例 ' + str(n + 1)) as caught:
+                    checks.check_mac_output({}, 'UTC')
+                self.assertNotIn('synthetic-leak', str(caught.exception))
+                self.assertEqual(run.call_args.args[0], [checks.RUN, samples[n][0]])
 
-        loop = 'for n in a; do (python3 api.py); done'
-        function = 'emit() { if true; then printf %s sample; fi; }; { emit; } 1>&2'
-        for command, before, after in [(loop, 'Cookie: [redacted]', 'Cookie: session=synthetic'),
-                                       (loop, '[timezone]', 'TST +0900'),
-                                       (function, 'Authorization: [redacted]', 'Authorization: Bearer synthetic'),
-                                       (function, '[ssh-path]', '/home/demo/.ssh/cvm-test'),
-                                       (function, '"ok":true', '"ok":false'),
-                                       ('if true; then cat sample.py; fi', 'session=synthetic', '[redacted]')]:
-            with self.subTest(command=command, field=before), self.assertRaisesRegex(ValueError, '复合命令'):
-                checks.check_result_hook(env, simulate, 'UTC')
+    def test_deep_requires_live_ready_and_clean_exit(self):
+        popen = subprocess.Popen
+        for command in ('exit 0', 'echo synthetic-leak; exit 1', 'echo synthetic-leak; ' * 4 + 'read line',
+                        "printf 'build [queued\\nerror: Unexpected token {\\nREADY\\n'; read line; exit 2"):
+            def local(argv, **options):
+                self.assertEqual(argv[0], checks.RUN)
+                return popen(['/bin/bash', '-c', command], **options)
+            with self.subTest(command=command), mock.patch.object(checks.subprocess, 'Popen', side_effect=local), \
+                    self.assertRaisesRegex(ValueError, '持续输出') as caught:
+                checks.check_live_output({})
+            self.assertNotIn('synthetic-leak', str(caught.exception))
 
     @mock.patch.object(checks, 'PRIVATE_SAMPLES', ('probe.txt',))
     def test_private_projection_requires_permission_error_and_readable_template(self):
@@ -1056,7 +1048,7 @@ class Commands(Temporary):
         cwd = os.getcwd()
         self.addCleanup(os.chdir, cwd)
         os.chdir(mount)
-        with mock.patch.dict(os.environ, clear=True, HOME=str(home), PATH=os.environ['PATH']), mock.patch.multiple(
+        with mock.patch.dict(os.environ, clear=True, HOME=str(home), CVM_GRANT='b' * 64, PATH=os.environ['PATH']), mock.patch.multiple(
                 checks, HOOK=str(ROOT / 'scripts/vps/route-bash-hook.py'), RUN=str(runner),
                 WRAPPERS=wrappers, invoke=invoke), mock.patch.object(checks, 'disconnect', return_value=42):
             commands = {stage: ['/usr/bin/python3', '-I', '-S', checks.HOOK] for stage in ('PreToolUse', 'PostToolUse')}
@@ -1072,12 +1064,14 @@ class Commands(Temporary):
                 (path / 'reply.txt').unlink()
             with mock.patch.object(checks, 'check_tool_environment', return_value={'sandbox': True}), \
                     mock.patch.object(checks, 'BRIDGE', str(bridge)), mock.patch.object(checks, 'check_private_files'), \
-                    mock.patch.object(checks, 'check_mac_files'), mock.patch.object(checks, 'check_failed_command'):
+                    mock.patch.object(checks, 'check_mac_files'), mock.patch.object(checks, 'check_mac_output'), \
+                    mock.patch.object(checks, 'check_live_output') as live:
                 pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
+            live.assert_called_once()
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
             self.assertTrue(privacy['protected_files'])
-            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 19, 'parallel': 3})
+            self.assertEqual({k: len(v) for k, v in timings.items()}, {'PreToolUse': 6, 'PostToolUse': 3, 'parallel': 3})
             self.assertTrue(all(n >= 0 for values in timings.values() for n in values))
             self.assertEqual(pid, 42)
             self.assertTrue(privacy['sandbox'])

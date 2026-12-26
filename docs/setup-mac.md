@@ -28,6 +28,8 @@ LC_ALL=en_US.UTF-8 /usr/bin/python3 -c 'import locale; print(locale.setlocale(lo
 沿用运行 `claude` 的 Mac 账号。无需创建用户、改项目权限或登记目录。**首次切换前先获得机主同意**，按[迁移与回退](operations.md#升级部署)备份、核对旧授权并关闭旧连接。
 
 1. 本机管理员将同一版本、已审查的 [project_gate.py](../scripts/mac/project_gate.py) 单独安装在 `/Library/ClaudeMac/project_gate.py`。目录由 `root:wheel` 持有，权限 755，文件 644，不使用符号链接。若已存在，先备份并核对差异。不要从可被项目改写的路径运行强制命令。
+   - **v1.5.0 开发版** 还需将同一提交的 [output_filter.py](../scripts/mac/output_filter.py) 安装在 `/Library/ClaudeMac/output_filter.py`，同样为 `root:wheel`、权限 644。先安装过滤文件，再更新入口。两者均由管理员维护，`cvm install mac` 只更新用户侧文件。旧稳定版不需额外文件。
+   - 安装后对两个文件分别运行 `cmp scripts/mac/project_gate.py /Library/ClaudeMac/project_gate.py` 和 `cmp scripts/mac/output_filter.py /Library/ClaudeMac/output_filter.py`，退出码都应为 0。详见[升级与回退](operations.md#v150-mac-回传脱敏)。
 2. 为当前账号配置下节的项目专用公钥。保证同一把密钥没有其他普通授权，VPS 也不保留旧的宽权限回连。检查登录脚本不从项目目录加载代码。安装器不会替你改 SSH 或系统权限。
 3. 从具体目录启动。Mac 按真实路径、卷和目录身份绑定授权。同目录窗口共享一轮授权，不同项目各自隔离。父子目录不能同时授权，也不允许授权整盘、主目录、SSH 配置或启动器所在目录。不要把密钥、外部文件的硬链接或其他卷的挂载点放在项目里，`.gitignore` 不控制访问。
 
