@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shlex
 import subprocess
 import sys
@@ -210,9 +211,14 @@ def too_broad(project):
 def mounts():
     entries = {}
     for line in Path('/proc/self/mountinfo').read_text().splitlines():
-        fields, fs = line.split(' - ', 1)
-        name = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields.split()[4])
-        entries[Path(name)] = tuple(fs.split()[:2])
+        left, _, right = line.partition(' - ')
+        fields, fs = left.split(), right.split()
+        if len(fields) < 6 or not fields[4].startswith('/') or len(fs) < 3:
+            raise OSError('无法核实 VPS 挂载表。')
+        name = re.sub(r'\\([0-7]{3})', lambda match: chr(int(match[1], 8)), fields[4])
+        entries[Path(name)] = tuple(fs[:2])
+    if not entries:
+        raise OSError('VPS 挂载表为空。')
     return entries
 
 
@@ -252,33 +258,97 @@ def mount_source(key, peer):
     token = os.environ.get('CVM_GRANT', '')
     if not re.fullmatch('[0-9a-f]{64}', token):
         raise RuntimeError('SSHFS 缺少有效的 Mac 目录授权。')
-    return device_source(key, peer) + '-g' + hashlib.sha256(token.encode()).hexdigest()
+    return grant_source(key, peer, token.encode())
+
+
+def grant_source(key, peer, token):
+    return device_source(key, peer) + '-g' + hashlib.sha256(token).hexdigest()
+
+
+def belongs_to(control, point, mount, peer):
+    return (point.parent == control / 'projects' and owned(point, mount)
+            and mount[1].split('-g')[0] == device_source(point.name, peer))
+
+
+def release_idle_mount(control, point, mount, peer, *, on_exit=False):
+    """A delayed exit can only release its own generation. Never force or detach."""
+    if not belongs_to(control, point, mount, peer):
+        return False
+    try:
+        with (control / 'mounts' / (point.name + '.lock')).open('a') as lock:
+            # Concurrent exits must take turns. The first may still have
+            # observed the second CLI alive. Cleanup of other projects skips
+            # held locks so two simultaneous starts cannot deadlock.
+            fcntl.flock(lock, fcntl.LOCK_EX if on_exit else fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if project_busy(control, point, peer, mount[1]) or mounts().get(point) != mount:
+                return False
+            result = subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+            return result.returncode == 0 and point not in mounts()
+    except (OSError, subprocess.TimeoutExpired):
+        return False
 
 
 def release_idle_mounts(control, current, peer):
-    """Only normal unmounts of our own idle projects, never a lazy detach."""
-    projects = control / 'projects'
     for point, mount in mounts().items():
-        if point.parent != projects or point == current or not owned(point, mount):
-            continue
-        # A and B now share a parent directory. Never clean the other device's mounts.
-        if mount[1].split('-g')[0] != device_source(point.name, peer):
-            continue
+        if point != current:
+            release_idle_mount(control, point, mount, peer)
+
+
+def wait_for_exit(fd, control, session, source, peer):
+    """Wait on the exact process (including exec), never the terminal or a reused PID."""
+    events = select.poll()
+    events.register(fd, select.POLLIN)
+    if not any(event & (select.POLLIN | select.POLLHUP) for _, event in events.poll()):
+        return False
+    # Only this detached helper has a timeout, and only after CLI exit.
+    import signal
+    signal.alarm(45)
+    directory = lock_startup(control)
+    try:
+        return release_idle_mount(control, session, source, peer, on_exit=True)
+    finally:
+        os.close(directory)
+
+
+def watch_exit(control, session, peer, *, report=False):
+    """Arm before unshare. Keep the CLI's PID, TTY, exit status and signals intact."""
+    # Load the same launcher before acknowledging startup. The detached child
+    # receives the pidfd, never SSH handles, startup locks or the raw grant.
+    program = """
+import json, os, runpy, sys
+from pathlib import Path
+wait = runpy.run_path(sys.argv[1])['wait_for_exit']
+point, source, peer, report = json.load(sys.stdin)
+if os.fork():
+    os._exit(0)
+released = wait(int(sys.argv[2]), Path.cwd(), Path(point), ('fuse.sshfs', source), peer)
+if released and report:
+    os.write(1, b'released')
+"""
+    source = mount_source(session.name, peer)
+    try:
+        fd = os.pidfd_open(os.getpid())
         try:
-            with (control / 'mounts' / (point.name + '.lock')).open('a') as lock:
-                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                # Read PID records only after acquiring the startup lock.
-                if not project_busy(control, point, peer) and mounts().get(point) == mount:
-                    subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
-                                   stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
-        except (OSError, subprocess.TimeoutExpired):
-            continue
+            result = subprocess.run(
+                [sys.executable, '-I', '-S', '-c', program, os.path.abspath(__file__), str(fd)],
+                cwd=control, env={'PATH': '/usr/bin:/bin'}, pass_fds=(fd,), start_new_session=True,
+                input=json.dumps([str(session), source, peer, report]).encode(),
+                stdout=None if report else subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+            if result.returncode == 0:
+                return True
+        finally:
+            os.close(fd)
+    except (AttributeError, OSError, subprocess.TimeoutExpired):
+        pass
+    print('WARN  无法监听会话退出，请在退出后用 scripts/cvm sessions 核对挂载。', file=sys.stderr)
+    return False
 
 
-def project_busy(control, point, peer):
+def project_busy(control, point, peer, source):
     # A private mount view need not keep the host mount busy.
     return any(project_mount(control, os.fsencode(row['project']), peer) == point
-               for row in active_sessions(control, peer=peer))
+               for row in active_sessions(control, peer=peer, source=source))
 
 
 def probe_mount(session):
@@ -322,7 +392,7 @@ def mount_project(project, session, peer):
                 # Only a verified replacement generation of this exact device
                 # and directory can detach an old mount held by an orphan cwd.
                 expired = mount != expected and mount[1].startswith(device_source(key, peer) + '-g')
-                if mount == expected and project_busy(session.parent.parent, session, peer):
+                if mount == expected and project_busy(session.parent.parent, session, peer, source):
                     raise RuntimeError('%s，同一轮授权仍有会话，保留现有挂载。' % reason)
                 if expired:
                     # A delayed, already revoked start must not detach a newer mount.
@@ -448,7 +518,7 @@ def session_env(environ, wrappers, project=None, mount=None):
     return env
 
 
-def active_sessions(control, proc=Path('/proc'), *, prune=False, peer=''):
+def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source=None):
     """Look up only PIDs registered by our launcher. A random ID handles PID reuse."""
     sessions = []
     directory = (device_control(control, peer) if peer else control) / 'session-pids'
@@ -465,6 +535,17 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer=''):
             fields = ((process / 'environ').read_bytes().split(b'\0')
                       if process.stat().st_uid == os.geteuid() else [])
         except (FileNotFoundError, ProcessLookupError):
+            if source:
+                # pidfd becomes readable before the parent necessarily reaps
+                # the exited process. A zombie can no longer hold a session.
+                try:
+                    state = (process / 'stat').read_bytes().rpartition(b') ')[2].split()[:1]
+                except (FileNotFoundError, ProcessLookupError):
+                    if process.exists():
+                        raise OSError('无法核实登记进程的会话信息，保留挂载。')
+                else:
+                    if state not in ([b'Z'], [b'X']):
+                        raise OSError('无法核实登记进程的会话信息，保留挂载。')
             fields = []
         if b'CVM_SESSION_ID=' + record.name.encode() not in fields:
             if prune:
@@ -472,10 +553,21 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer=''):
             continue
         project = next((f.split(b'=', 1)[1] for f in fields if f.startswith(b'MAC_PROJECT_DIR=/')), None)
         if not project:
+            if source:
+                raise OSError('会话缺少项目路径，保留挂载。')
             continue
         mount = project_mount(control, project, peer)
         if b'MAC_PROJECT_MOUNT=' + os.fsencode(mount) in fields:
+            # An old Mosh process may still see a private copy of the previous
+            # generation. Missing or ambiguous grants still count as busy.
+            if source and '-g' in source:
+                grants = [f.partition(b'=')[2] for f in fields if f.startswith(b'CVM_GRANT=')]
+                if (len(grants) == 1 and re.fullmatch(rb'[a-f0-9]{64}', grants[0])
+                        and grant_source(mount.name, peer, grants[0]) != source):
+                    continue
             sessions.append({'pid': int(process.name), 'project': os.fsdecode(project)})
+        elif source:
+            raise OSError('会话挂载与项目路径不匹配，保留挂载。')
     return sorted(sessions, key=lambda item: (item['project'], item['pid']))
 
 
@@ -517,6 +609,17 @@ def launch_session(control, argv, env, *, peer=''):
             record.unlink(missing_ok=True)  # Only reached when exec fails.
 
 
+def lock_startup(control):
+    """Do not queue a loaded launcher behind a version change."""
+    directory = os.open(control, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    except BaseException:
+        os.close(directory)
+        raise
+    return directory  # close-on-exec
+
+
 def main():
     if os.geteuid() == 0:
         raise SystemExit('Use the root dispatcher to start Claude as the ordinary claude user.')
@@ -543,7 +646,19 @@ def main():
     env = session_env(base, wrappers)
     # No tool allowlist: retain the native harness, including file tools and agents.
     cli = str(Path.home() / '.local/bin/claude')
-    if project is not None or args == ['--check-routing']:
+    # The ordinary user's Claude settings choose the default permission mode.
+    # Explicit flags supplied by the caller retain the native CLI's precedence.
+    if project is None and args != ['--check-routing']:
+        os.chdir(control)
+        os.execve(cli, cli_command(cli, args, project=False), env)
+    # Serialize against maintenance/enrollment before checking version-specific hooks.
+    try:
+        directory = lock_startup(control)
+    except BlockingIOError:
+        raise SystemExit('VPS 正在维护，未启动 Claude。请在维护完成后重新打开项目。')
+    except OSError as error:
+        raise SystemExit('VPS 回连 Mac 失败，无法访问登记目录。%s' % error)
+    try:
         try:
             matcher = check_routing(cli, diagnostic=project is None)
         except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as error:
@@ -551,19 +666,6 @@ def main():
         if project is None:
             print('%s 路由 Hook 已注册，onFailure=block，Bash PostToolUse 已注册，CLI 版本符合要求' % matcher)
             return
-    # The ordinary user's Claude settings choose the default permission mode.
-    # Explicit flags supplied by the caller retain the native CLI's precedence.
-    if project is None:
-        os.chdir(control)
-        os.execve(cli, cli_command(cli, args, project=False), env)
-    # Enrollment takes an exclusive lock on the same directory. Independent
-    # launches share it only until exec, including the session PID registration.
-    try:
-        directory = os.open(control, os.O_RDONLY)
-    except OSError as error:
-        raise SystemExit('VPS 回连 Mac 失败，无法访问登记目录。%s' % error)
-    try:
-        fcntl.flock(directory, fcntl.LOCK_SH)
         os.environ['CVM_GRANT'] = base['CVM_GRANT'] = grant
         try:
             checked = subprocess.run(
@@ -577,7 +679,17 @@ def main():
         peer = checked.stdout.strip()
         if checked.returncode or not re.fullmatch(PEER_PATTERN, peer):
             raise SystemExit('VPS 回连 Mac 失败，未启动 Claude。' + (checked.stderr.strip() or '身份核验未通过'))
+        if args in (['--version'], ['-v']):
+            # The basic doctor checks the real entry and Mac grant. Only deep
+            # diagnostics need a fresh SSHFS projection.
+            os.chdir(control)
+            for key in ('SSH_CLIENT', 'SSH_CONNECTION', 'SSH_TTY', 'SSH_AUTH_SOCK'):
+                env.pop(key, None)
+            os.execve(cli, [cli, *args], env)
         session = project_mount(control, project.encode(), peer)
+        # Register before mounting so a failed probe or private namespace
+        # setup also gets a cleanup attempt, in the original namespace.
+        watch_exit(control, session, peer)
         try:
             mount_project(project, session, peer)
         except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
@@ -595,10 +707,7 @@ def main():
             fcntl.flock(starting, fcntl.LOCK_SH)
             env = session_env(base, wrappers, project, str(session))
             env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
-            if not {'--version', '-v', '--help', '-h'} & set(args):
-                return launch_session(control, command, env, peer=peer)
-            enter_project(session)
-            os.execve(command[0], command, env)
+            return launch_session(control, command, env, peer=peer)
     finally:
         os.close(directory)
 

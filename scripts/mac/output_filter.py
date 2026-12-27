@@ -718,23 +718,37 @@ def _field_mask(name, network):
 field_mask = lru_cache(maxsize=256)(_field_mask)
 
 
+@lru_cache(maxsize=128)
+def reference_role(name):
+    # Match the entire role, not a suffix like "QueryKey" in "secretQueryKey".
+    role = name[:-3].lower().replace('-', '_').removesuffix('_')
+    if role in ('primary', 'sort', 'foreign', 'partition', 'column', 'query', 'row', 'storage', 'group', 'data'):
+        return 'column'
+    if re.fullmatch(r'(?:table|list|form|ui|current|active|selected|default)?'
+                    r'(?:active|selected|filter|menu|config|option|panel|tab|item|row|field|column|sort|group|page)',
+                    role.replace('_', '')):
+        return 'ui'
+    return role
+
+
 def ordinary_value(name, value):
     """Do not exempt all values of an overloaded field, e.g. pass or cache_key."""
     if name.lower() == 'pass':
         return type(value) is int and value >= 0
-    if not isinstance(value, str) or not name.lower().endswith('key') or len(value) > 80:
+    if not isinstance(value, str) or len(name) > 100 or not name.lower().endswith('key') or len(value) > 80:
         return False
     # JSON and Python records do not get a second free-text scan. Never put
     # values into the field-name cache when checking a prospective reference.
-    if (re.search(TYPED, value) or re.search(r'(?i)secret|token|password|passwd|api[_-]?key|[a-f0-9]{16,}', value)
-            or value.startswith(('sk-', 'npm_', 'ghp_', 'hf_', 'glpat-', 'xoxb-'))):
+    if (value.startswith(('sk-', 'sk_', 'rk_', 'npm_', 'ghp_', 'hf_', 'glpat-', 'xoxb-', 'pypi-',
+                          'whsec_', 'ya29.', 'github_pat_')) or re.search(TYPED, value)
+            or re.search(r'(?i)secret|token|password|passwd|[a-f0-9]{16,}|'
+                         r'(?:api|private|access|master|signing|deploy)[_-]?key', value)):
         return False
-    # Match the entire role, not a suffix like "QueryKey" in "secretQueryKey".
-    role = name[:-3].lower().replace('-', '_').removesuffix('_')
+    role = reference_role(name)
     if role in ('hot', 'shortcut'):
         return bool(re.fullmatch(r'(?i)(?:(?:ctrl|cmd|alt|shift|meta|opt|control|command|option)\+){0,4}'
                                  r'(?:[a-z0-9]|f(?:[1-9]|1\d|2[0-4])|enter|escape|space|tab|backspace|delete)', value))
-    if role in ('primary', 'sort', 'foreign', 'partition', 'column', 'query', 'row', 'storage', 'group', 'data'):
+    if role == 'column':
         return len(value) <= 32 and bool(re.fullmatch(r'[a-z]{1,20}(?:[_A-Z][a-z]{1,19}){0,4}', value))
     if role in ('i18n', 'translation', 'event', 'routing'):
         return bool(re.fullmatch(r'[a-z][a-z_]{0,19}(?:\.[a-z][a-z_]{0,19}){0,5}', value))
@@ -749,6 +763,12 @@ def ordinary_value(name, value):
                 and not any(_field_mask(part, False) for part in re.split(r'[.:/]', value)[:-1]))
     if name in ('monkey', 'donkey', 'turkey'):
         return bool(re.fullmatch(r'[a-zA-Z]{1,8}', value))
+    # Only a UI/data role paired with a short field path or a numbered UI item.
+    # Never infer that an arbitrary key is safe just because its value is short.
+    if role == 'ui' and len(value) <= 32 and not value.endswith('_key'):
+        if re.fullmatch(r'(?:tab|panel|item|step|page)-[0-9]{1,4}', value):
+            return True
+        return bool(re.fullmatch(r'[a-z]{1,16}(?:[._A-Z][a-z]{1,16}){0,4}', value))
     return False
 
 
@@ -762,7 +782,8 @@ def masked_string(key, value, environ):
 
 def scalar(value, environ, decoder, depth, state):
     """A literal in an array or a nested, JSON-encoded log value."""
-    if not any(c in value for c in ('@', '.', ':', '_', '-', '/', '{', '[', 'AKIA', 'ASIA', 'AIza')):
+    prose = '为' in value or '是' in value or ((' ' in value or '\t' in value) and has_space_key(value.lower()))
+    if not prose and not any(c in value for c in ('@', '.', ':', '_', '-', '/', '{', '[', 'AKIA', 'ASIA', 'AIza')):
         return value
     if depth < 3 and value.lstrip().startswith(('{', '[')):
         try:
@@ -772,6 +793,8 @@ def scalar(value, environ, decoder, depth, state):
         else:
             return structured(value, environ, decoder, state, depth + 1)
     spans = []
+    if prose and not source_line(value):
+        credential_spans(value, spans, sentences_only=True)
     atoms(value, spans)
     if '/' in value and any(tag in value for tag in ('/Users/', '/home/', '/Volumes/', '/var/folders/',
                                                      environ['MAC_PROJECT_DIR'], environ['MAC_PROJECT_MOUNT'])):
@@ -1555,9 +1578,68 @@ SPACE_HINTS = ('token ', 'bearer ', 'user ', 'username ', 'password ', 'passwd '
                '令牌 ', '密钥 ', '口令 ', '密码 ', '授权码 ', '用户 ', '用户名 ', '账号 ', '姓名 ')
 SPACE_SUFFIXES = tuple(hint.rstrip() for hint in SPACE_HINTS)
 
+# Keep the verb and punctuation. Only the last capture (the actual value)
+# becomes a redaction span, including in a message nested in JSON.
+PROSE_VALUE = (r'''(?:(?:[Bb]earer|[Bb]asic)[ \t]+)?'''
+               r'''(?:“([^”]*)”|"((?:[^"\\]|\\.)*)"|'((?:[^'\\]|\\.)*)'|'''
+               r'''([^\s,;，；、。！？】）]+(?:[,;](?![\w.-]{1,100}[:=：])[^\s,;，；、。！？】）]+)*))''')
+CHANGE_EN = (
+    r'(?i)[ \t]+(?:(?:is|was)[ \t]*[:：=]|'
+    r'(?:(?:has[ \t]+been|was|is)[ \t]+)?(?:changed|set|reset|updated|issued|rotated|generated|refreshed)\b'
+    r'(?:[ \t]+to\b(?:[ \t]*[:：=])?|[ \t]*[:：=]|[ \t]*(?:[,，][ \t]*)?\bvalue[ \t]*[:：=]))'
+    r'[ \t]*' + PROSE_VALUE)
+CHANGE_ZH = (r'(密码|口令|密钥|令牌|授权码)\s*'
+             r'(?:(?:已(?:经)?\s*)?(?:被\s*)?(重置|修改|改|设置|设|更新|刷新|更换)\s*)?'
+             r'[为是]\s*(?:[:：]\s*)?' + PROSE_VALUE)
+
 
 def has_space_key(lower):
-    return '\t' in lower or ' ' in lower and any(word in lower for word in SPACE_HINTS)
+    if '\t' in lower:
+        return True
+    if ' ' in lower:
+        for word in SPACE_HINTS:
+            if word in lower:
+                return True
+    return False
+
+
+def credential_spans(line, spans, *, sentences_only=False):
+    """Use the same explicit assignments in log lines and JSON string values."""
+    handled = ()
+    if '为' in line or '是' in line:
+        handled = set()
+        for label in re.finditer(CHANGE_ZH, line):
+            handled.add(label.end(1))
+            if label[2] or label[label.lastindex] not in STATUS_TEXT:
+                spans.append((*label.span(label.lastindex), '[redacted]'))
+    for field in re.finditer(SPACE_KEY + '(?=' + VALUE + ')', line):
+        name = field[0].split()[0]
+        if not name.lower().endswith(SPACE_SUFFIXES) or (
+                name.lower() != 'bearer' and field_mask(name, False) not in ('[redacted]', 'identity')):
+            continue
+        end = field.start() + len(name)
+        if end in handled:
+            continue
+        changed = re.compile(CHANGE_EN).match(line, end)
+        if changed:
+            spans.append((*changed.span(changed.lastindex), '[redacted]'))
+            continue
+        if sentences_only:
+            continue
+        raw = field[field.lastindex]
+        if (raw in STATUS_TEXT or ordinary_value(name, raw) or diagnostic_label(line, field, name, raw)
+                or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
+                or field.lastindex == 3 and raw.lower() in ('as', 'from', 'null', 'desc', 'asc')
+                and re.compile(r'(?i)\b(?:select|order by)\b').search(line, 0, field.start())
+                or raw.startswith(('ORD-', '--')) or raw in ('=', 'authentication', 'failed')
+                or field[0].lower().startswith('bearer ') and 'authorization' in line[:field.start()].lower()):
+            continue
+        word = (raw.isalpha() and name.lower() not in ('user', '用户', 'username', '用户名', '姓名', '账号')
+                and raw.lower() not in ('count', 'type', 'length', 'policy', 'status', 'is', 'was', 'expired',
+                                        'expires', 'bearer', 'basic'))
+        if (word or field.lastindex != 3 or re.search(r'[_\d.-]', raw) or ' is ' in field[0] or ' was ' in field[0]
+                or field[0].lower().startswith('bearer ')):
+            spans.append((*field.span(field.lastindex), '[redacted]'))
 
 
 def diagnostic_label(line, field, name, raw):
@@ -1572,16 +1654,23 @@ def diagnostic_label(line, field, name, raw):
                 bool(re.fullmatch(r'(?:[\w.@+-]+/)*[\w.-]+\.(?:[cm]?[jt]sx?|py|go|rb|rs|java)', raw)))
     if label == 'auth':
         return bool(re.fullmatch('[1-5][0-9]{2}', raw))
+    if label == 'secret' and raw == 'not' and field.lastindex == 3:
+        return bool(re.match(r'\s+found\b', line[field.end(field.lastindex):]))
     if label == 'token':
         before = line[max(0, field.start() - 16):field.start()].lower().rstrip()
+        if raw == 'refresh' and field.lastindex == 3 and re.match(r'\s+works\b', line[field.end(field.lastindex):]):
+            return True
         if field.lastindex == 3 and raw == 'has' and re.match(r'\s+expired\b', line[field.end(field.lastindex):]):
             return True
-        if before.endswith('unexpected') and field.lastindex in (1, 2) and raw in ('export', 'import'):
+        if before.endswith('unexpected') and field.lastindex in (1, 2) and raw in ('export', 'import', 'const'):
             return True
         return (before.endswith('unexpected') and (raw == 'end' or len(raw) == 1 and not raw.isalnum()) or
                 before.endswith(('invalid', 'unexpected')) and raw == 'at' and
                 bool(re.match(r'\s+(?:position|line|column)\s+\d+', line[field.end(field.lastindex):])))
     if label == 'password':
+        if (field.lastindex == 3 and re.fullmatch(r'\(\d+(?:\.\d+)?(?:ms|s)\)', raw)
+                and re.match(r'(?:[✔✖✓✗]|(?:not )?ok \d+ - )', line.lstrip())):
+            return True
         return bool(re.match(r'(?i)(?:updated(?:\s+|$)|must\s+(?:be|contain|have|match)\b)',
                              line[field.start(field.lastindex):]))
     return False
@@ -1590,10 +1679,6 @@ def diagnostic_label(line, field, name, raw):
 def diagnostic_spans(line, spans, lower):
     if 'identified' in lower or 'insert' in lower:
         sql_spans(line, spans)
-    if '为' in line or '是' in line:
-        for label in re.finditer(r'(?:密码|口令|密钥|令牌|授权码)\s*[为是]\s*[:：]?\s*(?:“([^”]*)”|' + VALUE + ')', line):
-            if label[label.lastindex] not in STATUS_TEXT:
-                spans.append((*label.span(label.lastindex), '[redacted]'))
     if '\\"' in line:
         for field in re.finditer(r'\\"([\w.-]{1,80})\\"\s*:\s*\\"((?:[^"\\]|\\\\)*)\\"', line):
             rule = field_mask(field[1], False)
@@ -1611,26 +1696,8 @@ def diagnostic_spans(line, spans, lower):
     if '[' in line and not line.isascii():
         for field in re.finditer(r'(' + CHINESE_KEYS + r')\[([^\]]+)\]', line):
             spans.append((*field.span(2), '[redacted]'))
-    if has_space_key(lower):
-        for field in re.finditer(SPACE_KEY + '(?=' + VALUE + ')', line):
-            name = field[0].split()[0]
-            if not name.lower().endswith(SPACE_SUFFIXES) or (
-                    name.lower() != 'bearer' and field_mask(name, False) not in ('[redacted]', 'identity')):
-                continue
-            raw = field[field.lastindex]
-            if (raw in STATUS_TEXT or ordinary_value(name, raw) or diagnostic_label(line, field, name, raw)
-                    or address(raw) == '[ip]' or '=' in raw and not raw.endswith('=')
-                    or field.lastindex == 3 and raw.lower() in ('as', 'from', 'null', 'desc', 'asc')
-                    and re.compile(r'\b(?:select|order by)\b').search(lower, 0, field.start())
-                    or raw.startswith(('ORD-', '--')) or raw in ('=', 'authentication', 'failed')
-                    or field[0].lower().startswith('bearer ') and 'authorization' in line[:field.start()].lower()):
-                continue
-            word = (raw.isalpha() and name.lower() not in ('user', '用户', 'username', '用户名', '姓名', '账号')
-                    and raw.lower() not in ('count', 'type', 'length', 'policy', 'status', 'is', 'was', 'expired',
-                                            'expires', 'bearer', 'basic'))
-            if (word or field.lastindex != 3 or re.search(r'[_\d.-]', raw) or ' is ' in field[0] or ' was ' in field[0]
-                    or field[0].lower().startswith('bearer ')):
-                spans.append((*field.span(field.lastindex), '[redacted]'))
+    if has_space_key(lower) or '为' in line or '是' in line:
+        credential_spans(line, spans)
         for field in re.finditer(r'(?i)\b(?:cookie|authorization)\s+((?:bearer\s+|basic\s+)?\S+)', line):
             if '=' in field[1] or ' ' in field[1]:
                 spans.append((*field.span(1), '[redacted]'))
@@ -1710,7 +1777,9 @@ def log_filter(environ, text, kind, state, *, version=False):
         atoms(line, spans, local=lower.lstrip().startswith(('error:', 'warning:', 'fatal:')))
         result = replace_spans(line, spans, colors) if spans else original
         if ':' in result:
-            result = re.sub(DATE, r'\1[timezone]\3', result)
+            stamp = re.fullmatch(DATE, result)
+            if stamp:
+                result = stamp[1] + '[timezone]' + stamp[3]
         return mask_timestamp(result) if '+' in result or '-' in result else result
 
     def filter_line(line):

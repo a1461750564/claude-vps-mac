@@ -67,6 +67,7 @@ def memory(path=Path('/proc/meminfo')):
 
 def session_report(checksums):
     sessions = None
+    summary = None
     if verified(LAUNCHER, checksums) and verified(BRIDGE, checksums):
         launcher = runpy.run_path(LAUNCHER)
         # Resolve the sshd source locally. Listing sessions needs no outgoing SSH or mount.
@@ -76,7 +77,17 @@ def session_report(checksums):
             raise ValueError(str(error)) from error
         control = (HOME / 'claude-vps-mac').resolve()
         sessions = launcher['active_sessions'](control, peer=peer)
-    return {'sessions': sessions, 'memory': memory()}
+        active = {launcher['project_mount'](control, os.fsencode(row['project']), peer) for row in sessions}
+        try:
+            points = {point for point, mount in launcher['mounts']().items()
+                      if launcher['belongs_to'](control, point, mount, peer)}
+            # No stat on potentially disconnected SSHFS. Never report another
+            # Mac's project paths, grant digests or even its mount count.
+            summary = {'total': len(points), 'unmatched': len(points - active),
+                       'missing': len(active - points)}
+        except OSError:
+            pass
+    return {'sessions': sessions, 'mounts': summary, 'memory': memory()}
 
 
 def routing_matcher():
@@ -446,6 +457,16 @@ def runtime_samples():
          '{"routing_key":"orders.created","queryKey":"[redacted]","hmacKey":"[redacted]"}'),
         ("Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10",
          "Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10"),
+        ('password changed to fict-1 order=17', 'password changed to [redacted] order=17'),
+        ('Your temporary password is: fict-1', 'Your temporary password is: [redacted]'),
+        ('new token issued: fict-1, token refreshed, value=fict-1',
+         'new token issued: [redacted], token refreshed, value=[redacted]'),
+        ('密码已重置为 fict-1，订单号：17', '密码已重置为 [redacted]，订单号：17'),
+        ('{"message":"密码已改为：fict-1","ok":true}', '{"message":"密码已改为：[redacted]","ok":true}'),
+        ('filterKey: price activeKey: tab-2 menuKey=settings configKey: app.timeout MASTER_KEY=theme',
+         'filterKey: price activeKey: tab-2 menuKey=settings configKey: app.timeout MASTER_KEY=[redacted]'),
+        ('{"activeKey":"fict-1","tableFilterKey":"order_id"}',
+         '{"activeKey":"[redacted]","tableFilterKey":"order_id"}'),
         ('order,token\n17,fict-1', 'order,token\n17,[redacted]'),
     )
 
@@ -525,7 +546,7 @@ def output_samples():
     before, after = 'const token = "literal";\n', 'const token = "example";\n'
     # Match the runtime records above exactly, but require unmodified file contents.
     python_file = 'def login(user: str, password: str) -> bool:\n    return bool(user)\npassword = "fict-1"\n'
-    text_file = 'export API_TOKEN=fict-1\n# email=demo@example.invalid\n'
+    text_file = 'export API_TOKEN=fict-1\n# email=demo@example.invalid\npassword changed to fict-1 order=17\n'
     git_stamp = datetime(2026, 7, 15, 8, tzinfo=timezone.utc)
     # The temporary project is deleted by the Mac after the probe.
     yield ('set -e\nprintf %s ' + shlex.quote(data) + ' > cvm-raw.json\n'
@@ -769,14 +790,47 @@ def check_sshfs_links(session, token):
         raise ValueError('SSHFS 未拒绝测试链接 %s，请核对 contain_symlinks。' % name)
 
 
+def check_exit_cleanup(launcher, control, session, source, peer):
+    """Watch a short-lived process, then observe its mount before fallback cleanup."""
+    check(launcher['mounts']().get(session) == source, '退出检查前临时挂载已变化。')
+    program = """
+import runpy, sys
+from pathlib import Path
+watch = runpy.run_path(sys.argv[1])['watch_exit']
+if not watch(Path.cwd(), Path(sys.argv[2]), sys.argv[3], report=True):
+    sys.exit(1)
+"""
+    # Only this diagnostic shares its output pipe with the waiter. Require a
+    # receipt *after* the waiter drops its project lock, not just a missing
+    # mount (another concurrent launch might have collected it).
+    result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', program, LAUNCHER, str(session), peer],
+                            cwd=control, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+    check(result.returncode == 0, '无法启动 VPS 进程退出监听，请核对 pidfd 支持。')
+    current = launcher['mounts']().get(session)
+    check(current is None or current == source, '退出检查期间临时挂载来源变化。')
+    check(result.stdout == b'released' and current is None, '进程退出后未自动释放临时挂载。')
+
+
 def deep(request):
+    control = (HOME / 'claude-vps-mac').resolve()
+    directory = os.open(control, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        try:
+            fcntl.flock(directory, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ValueError('VPS 正在维护，请稍后重新深检。')
+        return deep_locked(request, control)
+    finally:
+        os.close(directory)
+
+
+def deep_locked(request, control):
     project, token = request['project'], request['token']
     check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
           '只允许检查本次创建的临时目录。')
     for path in (LAUNCHER, BRIDGE, RUN, HOOK, str(WRAPPERS / 'rg'), str(WRAPPERS / 'git')):
         check(verified(path, request['checksums']), '组件与仓库不同，跳过深度检查 ' + path)
     launcher = runpy.run_path(LAUNCHER)
-    control = (HOME / 'claude-vps-mac').resolve()
     check(re.fullmatch(launcher['PEER_PATTERN'], request['peer']), '无效的 Mac 回连身份。')
     session = launcher['project_mount'](control, project.encode(), request['peer'])
     binding = launcher['project_binding'](project.encode(), request['peer'])
@@ -809,6 +863,8 @@ def deep(request):
         sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=binding,
                                                    MAC_PROJECT_MOUNT=str(session)))
         pid, privacy, timings = exercise(project, session, binding, token, request['environment'], hook_commands)
+        os.chdir(HOME)
+        check_exit_cleanup(launcher, control, session, source, peer)
     finally:
         os.chdir(HOME)
         cleanup(launcher, control, session, source)

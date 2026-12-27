@@ -98,6 +98,59 @@ def check_sshfs():
             '请按 docs/setup-vps.md 第 1 节安装支持 contain_symlinks 的 SSHFS。')
 
 
+def check_namespace(launcher):
+    """Exercise the checkout's actual isolation code in a disposable child."""
+    require(isinstance(launcher, str) and launcher, '缺少待验证的 VPS 启动器。')
+    probe = """
+import os, sys
+from pathlib import Path
+scope = {'__name__': 'cvm_preflight'}
+exec(compile(sys.stdin.buffer.read(), '<launcher>', 'exec'), scope)
+project = Path.cwd()
+identity = os.geteuid(), os.getegid()
+scope['private_projects'](project)
+if (identity != (os.geteuid(), os.getegid()) or not os.path.samefile('.', project)
+        or list(project.parent.iterdir()) != [project] or (project / 'source').read_bytes() != b'input'):
+    sys.exit(1)
+(project / 'result').write_bytes(b'visible')
+"""
+    with tempfile.TemporaryDirectory(prefix='.cvm-check-', dir=HOME) as temp:
+        projects = Path(temp).resolve() / 'projects'
+        project = projects / 'one'
+        project.mkdir(parents=True)
+        sibling = projects / 'two'
+        sibling.mkdir()
+        (project / 'source').write_bytes(b'input')
+        try:
+            result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-S', '-c', probe],
+                                    cwd=project, env={'PATH': '/usr/bin:/bin'}, input=launcher.encode('utf-8'),
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=8)
+        except subprocess.TimeoutExpired:
+            raise ValueError('项目隔离预检超时，请检查 VPS 用户和挂载命名空间。') from None
+        receipt = project / 'result'
+        require(result.returncode == 0 and sibling.is_dir() and receipt.is_file()
+                and receipt.read_bytes() == b'visible',
+                'claude 账号未能隔离项目并读写临时文件，请检查 VPS 用户和挂载命名空间。')
+
+
+def check_runtime(launcher):
+    require(os.geteuid() != 0, '项目隔离预检必须以普通账号运行。')
+    try:
+        fd = os.open('/dev/fuse', os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            require(stat.S_ISCHR(os.fstat(fd).st_mode), '/dev/fuse 不是字符设备。')
+        finally:
+            os.close(fd)
+    except OSError:
+        raise ValueError('claude 账号无法打开 /dev/fuse，请核对 VPS 对 FUSE 的支持和设备权限。') from None
+    check_namespace(launcher)
+    try:
+        os.close(os.pidfd_open(os.getpid()))
+    except (AttributeError, OSError):
+        return False
+    return True
+
+
 def system_check():
     require(sys.version_info >= (3, 10), '需要 Debian 12 的系统 Python 3。')
     distro = platform.freedesktop_os_release()
@@ -452,6 +505,10 @@ def remote(request):
         return detach(request)
     if action == 'environment':
         return check_environment()
+    if action == 'runtime':
+        env = check_environment()
+        check_sshfs()
+        return dict(env, pidfd=check_runtime(request.get('launcher')))
     if action == 'access':
         os.environ['CVM_GRANT'] = token
         request['peer']['tailscale_ip'] = source_ip
@@ -463,12 +520,15 @@ def remote(request):
         if request['shared']:
             check_sshfs()
             require_unmounted(REGISTRATION.parent.resolve())
+            return {'ok': True, 'pidfd': check_runtime(request.get('launcher'))}
         return {'ok': True}
     facts = system_check()
     if action == 'inspect':
-        return dict(facts, source_ip=source_ip)
+        return dict(facts, source_ip=source_ip, pidfd=check_runtime(request.get('launcher')))
     require(facts['env'] == request['env'] and source_ip == request['peer']['tailscale_ip'],
             'VPS 环境或 Mac 来源已变化，请重新核对出口和连接。')
+    if action in ('prepare', 'add-mac'):
+        check_runtime(request.get('launcher'))
     if action in ('add-plan', 'add-mac'):
         require(facts['installed'], '请先从第一台 Mac 完成 VPS 部署。')
         check_environment()

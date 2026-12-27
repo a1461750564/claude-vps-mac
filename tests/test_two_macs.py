@@ -205,7 +205,7 @@ class TwoMacs(unittest.TestCase):
             with mock.patch('sys.argv', ['claude-mac', '--mac-project', PROJECT, '--grant', 'd' * 64, '--', '-c']), \
                     mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), mock.patch('os.geteuid', return_value=1000), \
                     mock.patch.object(launcher, 'check_routing', return_value='Bash|Monitor'), \
-                    mock.patch.object(launcher, 'private_projects'), \
+                    mock.patch.object(launcher, 'private_projects'), mock.patch.object(launcher, 'watch_exit'), \
                     mock.patch.object(launcher, 'mount_project') as mounted, mock.patch.object(launcher, 'release_idle_mounts'), \
                     mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, peer, '')), \
                     mock.patch.object(launcher, 'launch_session') as launch:
@@ -237,6 +237,11 @@ class TwoMacs(unittest.TestCase):
                              [{'pid': 401+i, 'project': PROJECT}])
 
     def test_status_and_sessions_only_query_the_callers_directory(self):
+        points = {}
+        for peer in (self.bind(0), self.bind(1)):
+            point = launcher.project_mount(self.control, PROJECT.encode(), peer)
+            points[point] = ('fuse.sshfs', launcher.mount_source(point.name, peer))
+        points[self.control / 'projects' / ('c' * 64)] = ('fuse.sshfs', 'foreign')
         for i in range(2):
             peer = self.bind(i)
             report = {'mac': [0, 'peer: ' + peer, '']}
@@ -245,9 +250,22 @@ class TwoMacs(unittest.TestCase):
             with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), \
                     mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True), \
                     mock.patch('runpy.run_path', side_effect=[vars(launcher), vars(bridge)]), \
+                    mock.patch.object(launcher, 'mounts', return_value=points), \
                     mock.patch.object(launcher, 'active_sessions', return_value=[]) as sessions:
-                self.assertEqual(checks.session_report({})['sessions'], [])
+                report = checks.session_report({})
+                self.assertEqual(report['sessions'], [])
+                self.assertEqual(report['mounts'], dict(total=1, unmatched=1, missing=0))
+                self.assertNotIn(peer, str(report))
                 sessions.assert_called_once_with(self.control, peer=peer)
+            with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), \
+                    mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True), \
+                    mock.patch('runpy.run_path', side_effect=[vars(launcher), vars(bridge)] * 3), \
+                    mock.patch.object(launcher, 'mounts', side_effect=[points, {}, OSError()]), \
+                    mock.patch.object(launcher, 'active_sessions', return_value=[
+                        dict(project=PROJECT, pid=20), dict(project=PROJECT, pid=21)]):
+                self.assertEqual(checks.session_report({})['mounts'], dict(total=1, unmatched=0, missing=0))
+                self.assertEqual(checks.session_report({})['mounts'], dict(total=0, unmatched=0, missing=1))
+                self.assertIsNone(checks.session_report({})['mounts'])
 
     def test_deep_uses_b_for_mount_parallel_commands_and_cleanup(self):
         peer = self.bind(1)
@@ -273,6 +291,7 @@ class TwoMacs(unittest.TestCase):
                 mock.patch.object(checks, 'private_ssh_probe') as probe, \
                 mock.patch.object(checks, 'invoke', side_effect=[peer, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch.object(checks, 'exercise', return_value=(42, {}, {})) as exercise, \
+                mock.patch.object(checks, 'check_exit_cleanup') as automatic, \
                 mock.patch.object(checks, 'cleanup') as cleanup, \
                 mock.patch.object(launcher, 'needs_mount_upgrade', return_value=False) as options, \
                 mock.patch.object(launcher, 'mount_project') as mount, mock.patch.object(launcher, 'mounts', return_value={}), \
@@ -289,6 +308,7 @@ class TwoMacs(unittest.TestCase):
         self.assertEqual(exercise.call_args.args[:3], (project, session, launcher.project_binding(project.encode(), peer)))
         source = ('fuse.sshfs', launcher.mount_source(session.name, peer))
         options.assert_called_once_with(session, source[1])
+        self.assertEqual(automatic.call_args.args[1:], (self.control, session, source, peer))
         self.assertEqual(cleanup.call_args.args[1:], (self.control, session, source))
 
     def test_enrollment_preserves_original_and_rejects_changed_or_third_mac(self):

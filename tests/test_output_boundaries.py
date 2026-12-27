@@ -272,6 +272,52 @@ class CredentialBoundaries(unittest.TestCase):
                 shown = output('python3 sample.py; exit 17', raw, fd, [width] * len(raw.encode()))
                 self.assertEqual(shown.decode(), raw.replace('fiction_782', '[redacted]'))
 
+    def test_changed_credentials_hide_the_value_and_keep_the_action(self):
+        phrases = ('password changed to fiction_782', 'password set to fiction_782',
+                   'password has been reset to fiction_782', 'Your temporary password is: fiction_782',
+                   'new token issued: fiction_782', 'token refreshed, value=fiction_782',
+                   '密码已重置为 fiction_782', '密码已改为：fiction_782',
+                   '数据库口令已经更新为“fiction_782”', 'accessToken was rotated to "fiction_782"',
+                   '密码 已重置为 fiction_782', 'TOKEN refreshed, value = fiction_782')
+        self.compare('\n'.join('INFO ' + text + ' order=17' for text in phrases))
+        self.compare('password changed to fiction_782, token issued: fiction_782 status=200\n'
+                     '密码已重置为 fiction_782，令牌已更新为：fiction_782，订单号：123\n'
+                     '\033[32mnew token\033[0m issued: \033[33mfiction_782\033[0m')
+        for text in phrases:
+            with self.subTest(message=text):
+                self.compare(json.dumps({'message': text, 'ok': True}, ensure_ascii=False))
+                self.compare(json.dumps({'text': text, 'items': [text]}, ensure_ascii=False))
+        self.compare('✔ changes password (2.75ms)\nok 1 - reset password (15ms)\n'
+                     '✔ save password (1.2ms) token=fiction_782')
+        for value in ("a'bcdef", 'fake&more#1', 'demo_1+2==', 'demo"345', 'demo,a;b'):
+            self.assertEqual(output('printf data', 'password set to ' + value, 1, []), b'password set to [redacted]')
+        self.assertEqual(output('echo data', 'password changed to "demo phrase" status=200', 2, []),
+                         b'password changed to "[redacted]" status=200')
+        self.compare('{"items":["new token issued: Bearer fiction_782"]}')
+        self.compare("password set to fiction_782,order=17;ok=true\n"
+                     "new token issued: fiction_782;status=401\n"
+                     "secret rotated to fiction_782,token=fiction_782")
+        source_record = json.dumps({'source': 'password changed to fiction_782', 'code': phrases[0]})
+        self.assertEqual(output('echo data', source_record, 1, []), source_record.encode())
+        self.compare("token refresh works\nsecret not found\nUnexpected token 'const'\n"
+                     "token refresh works password=fiction_782\npassword is too short\ntoken has expired")
+        source = 'print("password changed to fiction_782")\n'
+        self.assertEqual(output('cat sample.py', source, 1, [1]), source.encode())
+
+    def test_reference_shapes_and_unknown_key_roles(self):
+        self.compare('filterKey: price\nactiveKey: tab-2\nmenuKey=settings\nconfigKey: app.timeout')
+        refs = dict(filter_key='unitPrice', activeKey='panel-4', menuKey='settings',
+                    config_key='app.network.timeout', selectedRowKey='order_id', tableFilterKey='status')
+        self.compare(json.dumps(refs))
+        self.compare(repr(refs))
+        for name in (*refs, 'active_key', 'menu_key', 'configKey'):
+            self.compare(f'{name}=fiction_782')
+            for value in ('sk-' + 'a' * 28, 'ghp_' + 'b' * 36, 'secret', 'abc123xyz', 'abc.def456',
+                          'sk_live_test', 'private_key', 'master_key', 'whsec_sample', 'rk_live_sample'):
+                self.assertEqual(output('echo data', f'{name}={value}', 1, []).decode(), f'{name}=[redacted]')
+        for name in ('deployKey', 'MASTER_KEY', 'clientSecretKey', 'secretFilterKey', 'shippingKey'):
+            self.assertEqual(output('echo data', f'{name}=price', 1, []).decode(), f'{name}=[redacted]')
+
     def test_f18_f19_field_families(self):
         keys = ('支付密码 数据库密码 确认密码 原密码 刷新令牌 接口密钥 签名密钥 授权码 管理口令 '
                 'adminPass SMTP_PASS RABBITMQ_DEFAULT_PASS ENCRYPTION_KEY --db-pass root_pwd jwt REDIS_AUTH '

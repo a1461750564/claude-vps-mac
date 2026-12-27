@@ -1,6 +1,7 @@
 import base64
 import contextlib
 import errno
+import fcntl
 import io
 import json
 import os
@@ -51,7 +52,79 @@ class Files(Temporary):
     def test_status_distinguishes_other_healthy_version_from_matching_repository(self):
         self.assertEqual(self.apply(), 0)
         self.assertTrue(files.status(self.payload())['matches_repository'])
-        self.assertFalse(files.status(self.payload('new'))['matches_repository'])
+        changed = self.payload('new')
+        changed['commit'] = 'old'
+        report = files.status(changed)
+        self.assertFalse(report['matches_repository'])
+        self.assertEqual(report['repository_changes'], [str(self.entry)])
+        self.assertEqual(set(report['files'].values()), {'正常'})
+        self.assertFalse(cvm.show_host('Mac', report))
+        self.assertIn(str(self.entry), self.output.getvalue())
+        # A new label on the same files (e.g. a README-only change) is fine.
+        self.assertTrue(cvm.show_host('Mac', files.status(dict(self.payload(), commit='docs'))))
+
+    def test_status_and_preview_reject_bad_history_without_losing_other_versions(self):
+        self.apply()
+        self.apply('middle', 'upgrade')
+        self.apply('new', 'upgrade')
+        latest = self.payload('new')
+        obj = self.state / 'objects' / files.digest(b'old')
+        before = files.snapshot(latest)
+        for case in ('missing', 'wrong bytes', 'link to identical bytes'):
+            with self.subTest(case=case):
+                obj.unlink(missing_ok=True)
+                if case == 'wrong bytes':
+                    obj.write_bytes(b'wrong')
+                if case == 'link to identical bytes':
+                    target = self.root / 'copy'
+                    target.write_bytes(b'old')
+                    obj.symlink_to(target)
+                report = files.status(latest)
+                self.assertEqual(report['versions'], ['middle'])
+                self.assertIn('old', report['unavailable_versions'])
+                self.assertTrue(cvm.show_host('VPS', report))
+                self.assertEqual(self.apply('old', 'rollback', dry=True), 3)
+                self.assertEqual(self.apply('middle', 'rollback', dry=True), 0)
+                self.assertEqual(files.snapshot(latest), before)
+
+    def test_status_checks_shared_archive_once_and_rechecks_next_time(self):
+        self.apply()
+        self.assertEqual(files.apply(dict(self.payload(), action='upgrade', commit='alias')), 0)
+        self.apply('new', 'upgrade')
+        with mock.patch.object(files, 'digest', wraps=files.digest) as hashed:
+            self.assertEqual(files.status(self.payload('new'))['versions'], ['alias', 'old'])
+        self.assertEqual(hashed.call_args_list.count(mock.call(b'old')), 1)
+        (self.state / 'objects' / files.digest(b'old')).write_bytes(b'changed')
+        self.assertEqual(files.status(self.payload('new'))['versions'], [])
+
+    def test_rollback_confirmation_binds_the_selected_archive_not_just_its_label(self):
+        self.apply()
+        self.apply('new', 'upgrade')
+        request = self.payload('old', 'rollback')
+        request['snapshot'] = files.snapshot(request)
+        self.assertEqual(files.apply(dict(request, dry_run=True)), 0)
+        old = next((self.state / 'versions').glob('*.json'))
+        item = files.read(old)
+        replacement = files.digest(b'unconfirmed')
+        (self.state / 'objects' / replacement).write_bytes(b'unconfirmed')
+        item['files'][str(self.entry)] = replacement
+        old.unlink()
+        files.save(old.with_name(files.digest(json.dumps(item, sort_keys=True).encode()) + '.json'), item)
+        self.assertEqual(files.apply(request), 3)
+        self.assertEqual(self.entry.read_text(), 'new')
+        self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_common_versions_require_complete_installs_but_accept_partial_upgrade(self):
+        self.apply()
+        mac = files.status(self.payload('new'))
+        self.apply('new', 'upgrade')
+        vps = files.status(self.payload('new'))
+        self.assertEqual(cvm.common_versions(mac, vps), ['old'])
+        self.assertEqual(cvm.common_versions(mac, mac), [])
+        self.assertEqual(cvm.common_versions(vps, vps), ['old'])
+        self.assertIsNone(cvm.common_versions(mac, dict(vps, pending='upgrade new')))
+        self.entry.write_bytes(b'local changes')
+        self.assertIsNone(cvm.common_versions(files.status(self.payload('new')), vps))
 
     def test_upgrade_rollback_and_uninstall_preserve_adopted_native_symlink(self):
         self.entry.parent.mkdir()
@@ -144,6 +217,12 @@ class Files(Temporary):
                 self.assertIn('v0.3.0', files.status(data)['versions'])
                 self.assertTrue(status.is_file())
                 rollback = dict(data, action='rollback', commit='v0.3.0', adopt=False)
+                if preexisting == 'personal':
+                    original = next(p for p in (state / 'backups').rglob(status.name) if p.read_text() == 'personal')
+                    original.write_text('changed')
+                    self.assertNotIn('v0.3.0', files.status(data)['versions'])
+                    self.assertEqual(files.apply(dict(rollback, dry_run=True)), 3)
+                    original.write_text('personal')
                 self.assertEqual(files.apply(dict(rollback, dry_run=True)), 0)
                 self.assertEqual(files.apply(rollback), 0)
                 self.assertEqual(files.metadata(status), initial)
@@ -224,6 +303,7 @@ class Files(Temporary):
         self.assertEqual(self.apply('new', 'upgrade'), 0)
         self.assertEqual(len(files.versions(self.state)), 2)
         self.assertNotIn('old', files.status(self.payload())['versions'])
+        self.assertIn('old', files.status(self.payload())['unavailable_versions'])
         self.assertEqual(self.apply('old', 'rollback'), 3)
         self.assertEqual(self.entry.read_text(), 'new')
 
@@ -309,12 +389,38 @@ class Files(Temporary):
         self.assertEqual(self.apply('old', 'rollback'), 0)
         self.assertEqual(self.entry.read_text(), 'old')
 
+    def test_interrupted_rollback_needs_the_original_target_even_after_file_replacement(self):
+        self.apply()
+        self.apply('new', 'upgrade')
+        real_replace = files.replace
+
+        def interrupted(path, *args):
+            real_replace(path, *args)
+            if path == self.entry:
+                raise OSError('interrupted')
+
+        with mock.patch.object(files, 'replace', side_effect=interrupted):
+            self.assertEqual(self.apply('old', 'rollback'), 3)
+        self.assertEqual(self.entry.read_bytes(), b'old')
+        obj = self.state / 'objects' / files.digest(b'old')
+        obj.write_bytes(b'changed')
+        self.assertEqual(self.apply('old', 'rollback'), 3)
+        self.assertEqual(files.status(self.payload())['pending'], 'rollback old')
+        obj.write_bytes(b'old')
+        self.assertEqual(self.apply('old', 'rollback'), 0)
+        self.assertIsNone(files.status(self.payload())['pending'])
+
     def test_ssh_status_payload_is_read_only(self):
         self.apply()
+        self.apply('new', 'upgrade')
+        (self.state / 'objects' / files.digest(b'old')).unlink()
+        before = files.snapshot(self.payload())
         command = shlex.split(cvm.remote_command('status'))
         result = subprocess.run([sys.executable, *command[1:]], input=json.dumps(self.payload()),
                                 capture_output=True, text=True, check=True, timeout=10)
         self.assertEqual(json.loads(result.stdout), files.status(self.payload()))
+        self.assertIn('old', json.loads(result.stdout)['unavailable_versions'])
+        self.assertEqual(before, files.snapshot(self.payload()))
 
     def test_new_manual_edit_invalidates_confirmed_plan(self):
         self.apply()
@@ -348,6 +454,152 @@ class Files(Temporary):
         self.assertIn('预览后文件或安装记录已变化', self.output.getvalue())
         self.assertEqual(self.entry.read_text(), 'old')
         self.assertEqual(json.loads(manifest.read_text()), changed)
+
+
+class MaintenanceGuard(Temporary):
+    def setUp(self):
+        super().setUp()
+        self.control = self.root / 'legacy home'
+        self.control.mkdir()
+        link = self.root / 'control'
+        link.symlink_to(self.control)
+        self.proc = self.root / 'proc'
+        self.table = self.proc / 'self/mountinfo'
+        self.table.parent.mkdir(parents=True)
+        self.table.write_text('1 1 0:1 / / rw - ext4 root rw\n')
+        for patch in (mock.patch.multiple(files, CONTROL=link, PROC=self.proc),
+                      mock.patch.object(files.pwd, 'getpwnam', return_value=pwd.getpwuid(os.geteuid()))):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.assertEqual(self.apply(), 0)
+        self.assertEqual(self.apply('new', 'upgrade'), 0)
+        self.before = files.snapshot(self.payload())
+
+    def rollback(self, dry):
+        return files.apply(self.payload('old', 'rollback', dry), remote=True)
+
+    def blocked(self):
+        for dry in (True, False):
+            for action in ('rollback', 'install', 'upgrade'):
+                request = self.payload('old' if action == 'rollback' else 'next', action, dry)
+                self.assertEqual(files.apply(request, remote=True), 3, action)
+                self.assertEqual(files.snapshot(self.payload()), self.before)
+                self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_only_initial_setup_can_run_without_a_control_directory(self):
+        request = dict(self.payload('next', dry=True), initial_registration=True)
+        with mock.patch.object(files, 'CONTROL', self.root / 'absent'):
+            self.blocked()
+            self.assertEqual(files.apply(request, remote=True), 0)
+            self.assertFalse(files.CONTROL.exists())
+            files.CONTROL.symlink_to('nowhere')
+            self.assertEqual(files.apply(request, remote=True), 3)
+        self.table.write_text('')
+        self.assertEqual(files.apply(request, remote=True), 3)
+
+    def test_upgrade_or_reinstall_rechecks_sessions_after_successful_preview(self):
+        for action in ('upgrade', 'install'):
+            with self.subTest(action=action):
+                request = self.payload('next', action, dry=True)
+                self.assertEqual(files.apply(request, remote=True), 0)
+                process = self.proc / '42'
+                process.mkdir(exist_ok=True)
+                record = self.control / 'devices' / ('b-' + 'c' * 64) / 'session-pids' / ('42-' + 'd' * 32)
+                record.parent.mkdir(parents=True, exist_ok=True)
+                record.touch()
+                (process / 'environ').write_bytes(b'CVM_SESSION_ID=' + record.name.encode() + b'\0')
+                self.assertEqual(files.apply(dict(request, dry_run=False), remote=True), 3)
+                self.assertEqual(files.snapshot(self.payload()), self.before)
+                self.assertFalse((self.state / 'pending.json').exists())
+                record.unlink()
+                self.assertEqual(files.apply(request, remote=True), 0)
+
+    def test_recheck_after_preview_and_ignore_unrelated_mounts(self):
+        def mount(path):
+            point = str(self.control / path).replace(' ', r'\040')
+            self.table.write_text(f'1 2 3:4 / {point} rw - fuse.sshfs test rw\n')
+
+        mount('projects-old/x')
+        self.assertEqual(self.rollback(True), 0)
+        for path in ('projects/one', 'devices/b-other/projects/two'):
+            mount(path)
+            self.blocked()
+        self.assertIn('仍有项目挂载', self.output.getvalue())
+        mount('unrelated')
+        self.assertEqual(self.rollback(False), 0)
+        self.assertEqual(self.entry.read_text(), 'old')
+
+    def test_live_private_sessions_block_both_peers_but_not_reused_pids(self):
+        process = self.proc / '42'
+        process.mkdir()
+        env = process / 'environ'
+        for base in (self.control, self.control / 'devices' / ('b-' + 'a' * 64)):
+            record = base / 'session-pids' / ('42-' + 'b' * 32)
+            record.parent.mkdir(parents=True)
+            record.touch()
+            env.write_bytes(b'CVM_SESSION_ID=' + record.name.encode() + b'\0')
+            self.blocked()
+            self.assertIn('活跃项目会话', self.output.getvalue())
+            env.write_bytes(b'CVM_SESSION_ID=42-other\0')
+            self.assertEqual(self.rollback(True), 0)
+            self.assertTrue(record.exists())
+            env.unlink()
+            self.blocked()
+            self.assertIn('无法核实已登记', self.output.getvalue())
+            record.unlink()
+
+    def test_unverified_mounts_or_sessions_stop_before_writes(self):
+        original = self.table.read_bytes()
+        for table in (b'', b'bad data\n', original + b'1 2 3 / relative rw - foo bar rw\n'):
+            self.table.write_bytes(table)
+            self.blocked()
+        self.table.unlink()
+        self.blocked()
+        self.table.write_bytes(original)
+        (self.control / 'session-pids').symlink_to(self.root)
+        self.blocked()
+
+    def test_startup_and_restore_hold_conflicting_locks(self):
+        fd = os.open(self.control, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        self.blocked()
+        self.assertIn('正在启动', self.output.getvalue())
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        real_plan = files.apply_plan
+
+        def verify_lock(*args):
+            with self.assertRaises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            return real_plan(*args)
+
+        with mock.patch.object(files, 'apply_plan', side_effect=verify_lock):
+            for action in ('install', 'upgrade'):
+                for dry in (True, False):
+                    self.assertEqual(files.apply(self.payload('new', action, dry), remote=True), 0)
+            self.assertEqual(self.rollback(True), 0)
+            self.assertEqual(self.rollback(False), 0)
+        fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+    def test_deep_rejects_missing_guard(self):
+        with mock.patch.object(cvm, 'file_manager', return_value={'maintenance_guard': lambda *_: contextlib.nullcontext()}):
+            with self.assertRaisesRegex(ValueError, '未拦截'):
+                cvm.check_maintenance_guard(self.root / 'legacy home')
+
+    def test_deep_rejects_mount_only_guard(self):
+        with mock.patch.object(files, 'check_sessions'), mock.patch.object(cvm, 'file_manager', return_value=vars(files)):
+            with self.assertRaisesRegex(ValueError, '第二台 Mac'):
+                cvm.check_maintenance_guard(self.control)
+
+    def test_deep_probe_and_rollback_never_overlap(self):
+        (self.root / 'claude-vps-mac').symlink_to(self.control)
+        with mock.patch.object(checks, 'HOME', self.root), \
+                mock.patch.object(checks, 'deep_locked', side_effect=lambda *_: self.blocked()) as probe:
+            checks.deep({})
+            with files.maintenance_guard(self.control, self.proc, os.geteuid()):
+                with self.assertRaisesRegex(ValueError, '维护'):
+                    checks.deep({})
+            probe.assert_called_once()
 
 
 class Detach(Temporary):
@@ -404,6 +656,12 @@ class Detach(Temporary):
     def test_two_host_upgrade_interruption_retry_rollback_and_uninstall(self):
         real_payload = cvm.payload
         version = 'old'
+        control = self.root / 'control'
+        control.mkdir()
+        table = self.root / 'proc/self/mountinfo'
+        table.parent.mkdir(parents=True)
+        idle = '1 1 0:1 / / rw - ext4 root rw\n'
+        table.write_text(idle)
 
         def sandbox(target, dry_run, adopt):
             data = real_payload(target, dry_run, adopt)
@@ -423,6 +681,11 @@ class Detach(Temporary):
                 return subprocess.CompletedProcess([], 0, json.dumps(server.detach(data)), '')
             self.assertIn(action, ('snapshot', 'apply'))
             command = shlex.split(cvm.remote_command(action))
+            if action == 'apply':
+                # Only substitute the VPS filesystem and account in the remote program.
+                command[3] = (command[3].replace("Path('/home/claude/claude-vps-mac')", "Path('control')")
+                              .replace("Path('/proc')", "Path('proc')")
+                              .replace("pwd.getpwnam('claude').pw_uid", 'os.geteuid()'))
             return subprocess.run([sys.executable, *command[1:]], input=json.dumps(data), capture_output=True,
                                   text=True, cwd=self.root, timeout=10)
 
@@ -451,6 +714,29 @@ class Detach(Temporary):
             for host in ('mac', 'vps'):
                 for entry in sandbox(host, True, False)['files']:
                     self.assertTrue(files.matches(files.metadata(Path(entry['path'])), files.desired(entry)))
+            obj = self.root / 'mac/state/objects' / files.digest(b'old')
+
+            def lose_mac_backup(_):
+                obj.write_bytes(b'damaged')
+                return 'rollback'
+
+            with mock.patch('builtins.input', side_effect=lose_mac_backup) as confirm:
+                self.assertEqual(cvm.main(['rollback', 'old']), 1)
+                confirm.assert_called_once()
+            self.assertEqual(versions(), ['new', 'new'])
+            obj.write_bytes(b'old')
+
+            def new_session(_):
+                point = str(control / 'projects/one').replace(' ', r'\040')
+                table.write_text(idle + f'2 1 0:2 / {point} rw - fuse.sshfs test rw\n')
+                return 'rollback'
+
+            with mock.patch('builtins.input', side_effect=new_session) as confirm:
+                self.assertEqual(cvm.main(['rollback', 'old']), 1)
+                confirm.assert_called_once()
+            self.assertEqual(versions(), ['new', 'new'])
+            self.assertEqual(cvm.main(['rollback', 'old', '--dry-run']), 1)
+            table.write_text(idle)
             self.assertEqual(cvm.main(['rollback', 'old']), 0, self.output.getvalue())
             self.assertEqual(versions(), ['old', 'old'])
             self.assertEqual(native.read_text(), 'old')
@@ -490,6 +776,7 @@ class Commands(Temporary):
         path = self.root / 'config'
         path.write_text(json.dumps(config))
         report = {'sessions': [{'project': '/tmp/a\x1b[31m', 'pid': n} for n in [13, 16]], 'memory': [128, 4096]}
+        report['mounts'] = {'total': 2, 'unmatched': 1, 'missing': 0}
         with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(path)), mock.patch(
                 'subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(report), '')) as run:
             self.assertEqual(cvm.main(['sessions']), 0)
@@ -502,6 +789,8 @@ class Commands(Temporary):
             self.assertEqual(shlex.split(argv[-1])[-1], 'sessions')
         out = self.output.getvalue()
         self.assertIn('1 个，共 2 个会话', out)
+        self.assertIn('项目挂载 2 个', out)
+        self.assertIn('1 个挂载未匹配', out)
         self.assertIn('13, 16', out)
         self.assertNotIn('\x1b', out)
         self.assertIn('冲突', out)
@@ -516,6 +805,15 @@ class Commands(Temporary):
         self.assertEqual(checks.memory(mem), [512, 4032])
         mem.write_text('MemFree:  100 kB\n')
         self.assertIsNone(checks.memory(mem))
+
+    def test_mount_information_cannot_be_inferred_from_zero_sessions(self):
+        self.assertFalse(cvm.show_sessions(dict(sessions=[], memory=None, mounts=None)))
+        self.assertIn('无法核实本机对应的 VPS 挂载', self.output.getvalue())
+        self.assertNotIn('挂载 0 个', self.output.getvalue())
+        self.assertTrue(cvm.show_sessions(dict(sessions=[], memory=None,
+                                               mounts=dict(total=1, unmatched=1, missing=0))))
+        self.assertIn('1 个挂载未匹配', self.output.getvalue())
+        self.assertNotIn('可安全卸载', self.output.getvalue())
 
     def test_two_channels_overlap_and_a_rejected_second_channel_is_reported(self):
         bridge = self.root / 'bridge'
@@ -576,11 +874,46 @@ class Commands(Temporary):
             query.assert_not_called()
         self.assertNotIn('上次深度体检通过', self.output.getvalue())
 
+    def test_status_rejects_different_code_on_either_host_before_showing_cached_success(self):
+        self.apply()
+        good = self.payload()
+        changed = dict(self.payload('changed'), commit=good['commit'])
+        checks = dict(mac=True, peer='a' * 64, cli='2.1.400', sessions=[], memory=[3500, 4000],
+                      routing='Bash|Monitor', mounts=dict(total=0, unmatched=0, missing=0),
+                      scope=cvm.digest(os.fsencode(self.root)))
+        for mac, vps in ((changed, good), (good, changed)):
+            with self.subTest(mac_changed=mac is changed), mock.patch.object(cvm, 'project_account'), \
+                    mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
+                    mock.patch.object(cvm, 'installation_plans', return_value=dict(mac=mac, vps=vps)), \
+                    mock.patch.object(cvm, 'launcher_module') as launcher, \
+                    mock.patch.object(cvm, 'query', side_effect=[files.status(vps), checks, ENV]), \
+                    mock.patch.object(cvm, 'show_deep_result') as show:
+                launcher.return_value.route_status.return_value = ('OK', 'utun1')
+                launcher.return_value.check_login.return_value = ('OK', 'daily')
+                launcher.return_value.load_config.return_value = ('alias', '100.64.1.5', 'key', True, 'daily')
+                self.assertEqual(cvm.main(['status']), 1)
+                show.assert_not_called()
+        self.assertIn('安装清单与当前仓库不同', self.output.getvalue())
+
+    def test_deep_rejects_a_checker_that_returns_stale_history(self):
+        manager = cvm.file_manager()
+        real_status = manager['status']
+        cached = []
+
+        def stale(data):
+            if not cached:
+                cached.append(real_status(data))
+            return cached[0]
+
+        with mock.patch.object(cvm, 'file_manager', return_value=dict(manager, status=stale)):
+            with self.assertRaisesRegex(ValueError, '模拟备份'):
+                cvm.check_rollback_history(self.root)
+
     def test_status_on_healthy_hosts_and_cli_update(self):
         self.apply()
         report = files.status(self.payload())
         checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
-                  'routing': 'Bash|Monitor'}
+                  'routing': 'Bash|Monitor', 'mounts': dict(total=0, unmatched=0, missing=0)}
         checks['scope'] = cvm.digest(os.fsencode(self.root))
         with mock.patch.object(cvm, 'project_account'), \
                 mock.patch.object(cvm, 'check_directory', return_value=contextlib.nullcontext(str(self.root))), \
@@ -600,7 +933,7 @@ class Commands(Temporary):
         self.apply()
         report = files.status(self.payload())
         checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
-                  'routing': 'Bash|Monitor'}
+                  'routing': 'Bash|Monitor', 'mounts': dict(total=0, unmatched=0, missing=0)}
         config = ('alias', '100.64.1.5', 'key', True, 'daily')
         record = self.state / 'doctor.json'
         previous = dict(deep_at='previous', deep_cli=checks['cli'],
@@ -682,7 +1015,8 @@ class Commands(Temporary):
         self.assertTrue(all(line.startswith('WARN') and record['deep_at'] not in line for line in lines[5:]))
 
     def test_deep_result_tracks_admin_files_and_ssh_probe_outside_manifests(self):
-        sources = [self.root / 'scripts' / name for name in ('mac/project_gate.py', 'mac/output_filter.py', 'cvm_checks.py')]
+        sources = [self.root / 'scripts' / name for name in
+                   ('mac/project_gate.py', 'mac/output_filter.py', 'cvm_checks.py', 'cvm_files.py', 'setup_vps.py')]
         (self.root / 'scripts/mac').mkdir(parents=True)
         for path in sources:
             path.write_bytes(b'initial')
@@ -857,6 +1191,7 @@ class Commands(Temporary):
         self.assertEqual(set(self.root.iterdir()), {project, launcher, bridge})
 
     def test_deep_stops_on_peer_change_or_cli_update_and_cleans_up(self):
+        (self.root / 'claude-vps-mac').mkdir()
         token = 'b' * 32
         request = {'project': '/tmp/cvm-check-' + token, 'token': token, 'checksums': {},
                    'peer': 'a' * 64, 'cli': '2.1.358', 'environment': ENV}
@@ -878,6 +1213,7 @@ class Commands(Temporary):
                     'a' * 64, 'a' * 64, 'a' * 64, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
+                mock.patch.object(checks, 'check_exit_cleanup'), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
             with mock.patch.dict(launcher, cli_command=lambda cli, args, project: [cli, 'extra'] if project else [cli, *args]):
                 with self.assertRaisesRegex(ValueError, '追加提示'):
@@ -1006,6 +1342,10 @@ class Commands(Temporary):
                          "SyntaxError: Unexpected token '}' at line 7", 'jwt: enabled auth 200 jwt=[redacted]',
                          'hotkey: ctrl+k sortKey: createdAt cacheKey=user:12 user=[redacted] APP_KEY=[redacted]',
                          '{"routing_key":"orders.created","queryKey":"[redacted]","hmacKey":"[redacted]"}',
+                         'password changed to [redacted] order=17', '密码已重置为 [redacted]，订单号：17',
+                         'new token issued: [redacted], token refreshed, value=[redacted]',
+                         'filterKey: price activeKey: tab-2 menuKey=settings configKey: app.timeout MASTER_KEY=[redacted]',
+                         '{"activeKey":"[redacted]","tableFilterKey":"order_id"}',
                          "Unexpected token 'export'\npassword is too short\ntoken has expired\npass: 10"):
             self.assertIn(expected, samples[0][2])
         self.assertEqual(commands['diff cvm-before.js cvm-after.js'],
@@ -1024,6 +1364,7 @@ class Commands(Temporary):
         read, _, stdout, stderr = next(s for s in samples if s[0].startswith('echo "== a"; cat a.py; echo ---; cat b.txt'))
         self.assertTrue(stdout.startswith('== a\ndef login(user: str, password: str) -> bool:\n'))
         self.assertIn('password = "fict-1"\n---\nexport API_TOKEN=fict-1\n# email=demo@example.invalid\n', stdout)
+        self.assertIn('password changed to fict-1 order=17\n', stdout)
         self.assertIn('"token":"fake_token"', stdout)
         for command in (create, read):
             result = subprocess.run(['/bin/bash', '--noprofile', '--norc', '-c', command],

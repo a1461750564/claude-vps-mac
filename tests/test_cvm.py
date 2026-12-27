@@ -113,7 +113,8 @@ class Apply(unittest.TestCase):
         argv = shlex.split(cvm.remote_command('apply'))
         self.assertEqual(argv[1:3] + argv[4:], ['-I', '-c', 'apply'])
         self.assertEqual(argv[3], (ROOT / 'scripts/cvm_files.py').read_text())
-        payload = {'state': str(self.state), 'commit': 'c1', 'dry_run': False, 'adopt': False,
+        argv[3] = argv[3].replace("Path('/home/claude/claude-vps-mac')", "Path('control')")
+        payload = {'state': str(self.state), 'commit': 'c1', 'dry_run': False, 'adopt': False, 'initial_registration': True,
                    'files': [entry(self.target)]}
         result = subprocess.run([sys.executable] + argv[1:], input=json.dumps(payload), capture_output=True,
                                 text=True, timeout=30, cwd=str(self.root))
@@ -292,7 +293,14 @@ class Main(unittest.TestCase):
             report['manifest']['commit'] = data['commit']
             record = Path(data['state']) / 'doctor.json'
             probe = subprocess.CompletedProcess([], 0, json.dumps(report), '')
-            ok = subprocess.CompletedProcess([], 0, json.dumps(ENV), '')
+            ok = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, pidfd=True)), '')
+            unsupported = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, pidfd=False)), '')
+            for incomplete in (unsupported, subprocess.CompletedProcess([], 0, json.dumps(ENV), '')):
+                remote.side_effect = [probe, incomplete]
+                self.assertEqual(cvm.main(['doctor', '--deep']), 1)
+                self.assertIn('退出监听', out.getvalue())
+                run.assert_not_called()
+                deep.assert_not_called()
             wrong = subprocess.CompletedProcess([], 1, '', 'settings.json 中缺少 TZ')
             remote.side_effect = [probe, wrong]
             self.assertEqual(cvm.main(['doctor']), 1)
@@ -300,6 +308,10 @@ class Main(unittest.TestCase):
             run.assert_not_called()
             deep.assert_not_called()
             self.assertFalse(record.exists())
+            remote.side_effect = [probe, unsupported]
+            self.assertEqual(cvm.main(['doctor']), 0, out.getvalue())
+            self.assertIn('WARN  VPS 退出监听', out.getvalue())
+            run.reset_mock()
             manifest = report['manifest']
             wrong_scope = dict(report, mac=[0, report['mac'][1].replace('scope: ', 'scope: wrong-'), ''])
             remote.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(wrong_scope), ''), ok]
@@ -308,6 +320,7 @@ class Main(unittest.TestCase):
             run.assert_not_called()
             deep.assert_not_called()
             after = dict(manifest, pending=None, files=dict.fromkeys(manifest['files'], '正常'),
+                         matches_repository=True, repository_changes=[], unavailable_versions={},
                          manifest_digest=cvm.digest(json.dumps(manifest, sort_keys=True).encode()))
             remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
             self.assertEqual(cvm.main(['doctor', '--deep']), 0, out.getvalue())
@@ -317,6 +330,11 @@ class Main(unittest.TestCase):
             self.assertIn('动态目录沙箱', out.getvalue())
             self.assertIn('bypassPermissions', out.getvalue())
             self.assertNotIn(ENV['TZ'], record.read_text())
+            remote.side_effect = [probe, unsupported]
+            position = out.tell()
+            self.assertEqual(cvm.main(['doctor']), 0, out.getvalue())
+            self.assertNotIn('上次深度体检通过', out.getvalue()[position:])
+            self.assertIn('暂不显示上次深度体检结果', out.getvalue()[position:])
             changed = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, TZ='America/New_York')), '')
             remote.side_effect = [probe, ok, changed]
             self.assertEqual(cvm.main(['doctor', '--deep']), 1)
@@ -370,7 +388,7 @@ class Main(unittest.TestCase):
                     if case == 'wrong link':
                         link.symlink_to('other')
                 remote.side_effect = [subprocess.CompletedProcess([], 0, json.dumps(item), '')
-                                      for item in [report, ENV]]
+                                      for item in [report, dict(ENV, pidfd=True)]]
                 record = state / 'doctor.json'
                 record.write_text('{"deep_at":"previous"}')
                 self.assertEqual(cvm.main(['doctor', '--deep']), 1, out.getvalue())
@@ -385,7 +403,7 @@ class Main(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
                 mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(cvm, 'vps', side_effect=[subprocess.CompletedProcess([], 0, json.dumps(report), ''),
-                                                           subprocess.CompletedProcess([], 0, json.dumps(ENV), '')]), \
+                                                           subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, pidfd=True)), '')]), \
                 mock.patch.object(cvm, 'run') as run, mock.patch.object(cvm, 'deep_check') as check:
             module.return_value.load_config.return_value = ('alias', '100.64.1.2', 'host', True, 'daily')
             module.return_value.check_login.return_value = ('OK', 'daily')
@@ -446,6 +464,35 @@ class Main(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 cvm.install('vps', False, False)
         self.assertIn('scripts/cvm', run.call_args[0][0])
+
+    def test_upgrade_rechecks_runtime_before_first_write(self):
+        config = ('alias', '100.64.1.2', 'host')
+        account = mock.Mock(pw_name='example', pw_dir='/Users/example')
+        plans = {name: {'commit': 'preview'} for name in ('vps', 'mac')}
+        checked = []
+
+        def transport(config, action, data, capture):
+            if action == 'setup':
+                self.assertEqual(data['launcher'], (ROOT / 'scripts/vps/claude-mac.py').read_text())
+                checked.append(data['action'])
+                if len(checked) > 1:
+                    return subprocess.CompletedProcess([], 1, '', '项目隔离预检失败')
+                return subprocess.CompletedProcess([], 0, '{"ok": true, "pidfd": true}', '')
+            self.assertEqual(action, 'apply')
+            self.assertTrue(data['dry_run'])
+            return subprocess.CompletedProcess([], 0)
+
+        with mock.patch.object(cvm, 'launcher_config', return_value=config), \
+                mock.patch.object(cvm, 'project_account', return_value=(account, ROOT)), \
+                mock.patch.object(cvm, 'require_clean', return_value='preview'), \
+                mock.patch.object(cvm, 'installation_plans', return_value=plans), \
+                mock.patch.object(cvm, 'deployment_snapshot', return_value={'mac': 'm', 'vps': 'v'}), \
+                mock.patch.object(cvm, 'apply', side_effect=lambda data: self.assertTrue(data['dry_run'])), \
+                mock.patch.object(cvm, 'vps', side_effect=transport), mock.patch('sys.stdin.isatty', return_value=True), \
+                mock.patch('builtins.input', return_value='upgrade'), contextlib.redirect_stdout(io.StringIO()), \
+                self.assertRaisesRegex(ValueError, '隔离预检失败'):
+            cvm.maintain('upgrade', False)
+        self.assertEqual(checked, ['access', 'access'])
 
     def test_standalone_install_and_upgrade_block_unsafe_access(self):
         with mock.patch.object(cvm, 'require_clean'), mock.patch.object(cvm, 'launcher_config', return_value=('a','b','c')), \

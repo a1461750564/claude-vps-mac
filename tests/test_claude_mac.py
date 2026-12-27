@@ -49,6 +49,7 @@ class StateDirectory(unittest.TestCase):
                         mock.patch.object(claude_mac.os, 'geteuid', return_value=1000), \
                         mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64, '--', *cli_args]), \
                         mock.patch.object(claude_mac, 'check_routing', return_value='Bash|Monitor'), \
+                        mock.patch.object(claude_mac, 'watch_exit') as watch, \
                         mock.patch.object(claude_mac, 'active_sessions', return_value=[]), \
                         mock.patch.object(claude_mac.subprocess, 'run',
                                           return_value=subprocess.CompletedProcess([], 0, PEER, '')), \
@@ -64,7 +65,9 @@ class StateDirectory(unittest.TestCase):
                     isolate.assert_called_once_with(expected)
                     release.assert_called_once_with(actual.resolve(), expected, PEER)
                     mount.assert_called_once_with(project, expected, PEER)
+                    watch.assert_called_once_with(actual.resolve(), expected, PEER)
                     env = execute.call_args[0][2]
+                    self.assertIn('CVM_SESSION_ID', env)
                     self.assertEqual(env['MAC_PROJECT_MOUNT'], str(expected))
                     self.assertEqual(env['MAC_PROJECT_DIR'], project)
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
@@ -78,6 +81,35 @@ class StateDirectory(unittest.TestCase):
 
     def test_new_deployment_uses_the_project_state_directory(self):
         self.run_project_session(linked=False)
+
+    def test_version_only_still_verifies_mac_but_never_changes_any_mount(self):
+        for flag in ('--version', '-v'):
+            project = '/Volumes/Example/Test'
+            with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp, \
+                    mock.patch.dict(os.environ, HOME=tmp, SSH_CONNECTION='sample'), \
+                    mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64, '--', flag]), \
+                    mock.patch('os.geteuid', return_value=1000), mock.patch('os.chdir'), \
+                    mock.patch.object(claude_mac, 'check_routing') as routing, \
+                    mock.patch.object(claude_mac, 'mount_project') as mount, \
+                    mock.patch.object(claude_mac, 'release_idle_mounts') as release, \
+                    mock.patch.object(claude_mac, 'watch_exit') as watch, \
+                    mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)) as check, \
+                    mock.patch('os.execve', side_effect=Exec) as execute:
+                (Path(tmp) / 'claude-vps-mac').mkdir()
+                with self.assertRaises(Exec):
+                    claude_mac.main()
+                routing.assert_called_once()
+                self.assertEqual(check.call_args.args[0], ['/usr/local/bin/mac-project', 'check', project])
+                mount.assert_not_called()
+                release.assert_not_called()
+                watch.assert_not_called()
+                cli, args, env = execute.call_args.args
+                self.assertEqual(args, [cli, flag])
+                self.assertTrue({'MAC_PROJECT_DIR', 'CVM_GRANT', 'SSH_CONNECTION'}.isdisjoint(env))
+
+    def test_version_or_help_in_prompt_still_registers_a_real_session(self):
+        self.run_project_session(False, '--', '--version')
+        self.run_project_session(False, '-p', '--help')
 
     def test_state_alias_preserves_actual_mount_and_session_paths(self):
         self.run_project_session(True, '-c')
@@ -149,8 +181,26 @@ class StateDirectory(unittest.TestCase):
                 claude_mac.main()
             run.assert_not_called()
 
+    def test_rollback_busy_never_queues_old_launcher_or_starts_cli(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
+                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64, '--']), \
+                mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing') as routing, \
+                mock.patch.object(claude_mac, 'mount_project') as mount:
+            control = Path(tmp) / 'claude-vps-mac'
+            control.mkdir()
+            directory = os.open(control, os.O_RDONLY)
+            try:
+                fcntl.flock(directory, fcntl.LOCK_EX)
+                with self.assertRaisesRegex(SystemExit, '维护'):
+                    claude_mac.main()
+                routing.assert_not_called()
+                mount.assert_not_called()
+            finally:
+                os.close(directory)
+
     def test_no_cli_after_private_view_failure(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
+                mock.patch.object(claude_mac, 'watch_exit') as watch, \
                 mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64, '--']), \
                 mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
                 mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)), \
@@ -160,6 +210,7 @@ class StateDirectory(unittest.TestCase):
             (Path(tmp) / 'claude-vps-mac').mkdir()
             claude_mac.main()
         execute.assert_not_called()
+        watch.assert_called_once()
 
     def test_failed_or_ambiguous_peer_check_never_mounts_or_starts_cli(self):
         temp = tempfile.TemporaryDirectory()

@@ -31,6 +31,87 @@ CONFIG = {'ssh_alias': 'CLAUDE-VPS', 'tailscale_host': '100.64.1.3', 'host_key_a
 
 
 class Preflight(unittest.TestCase):
+    def test_probe_requires_an_isolated_child_and_leaves_no_sample(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, 'HOME', Path(tmp)), \
+                mock.patch.dict(os.environ, CVM_GRANT='not-for-probe'):
+            for source in ('def private_projects(project): pass', 'raise SystemExit(0)'):
+                with self.subTest(source=source), self.assertRaisesRegex(ValueError, '命名空间'):
+                    server.check_namespace(source)
+            # Stand in for a private view and restore the sibling at child exit.
+            server.check_namespace("""
+import atexit, os
+def private_projects(project):
+    assert 'CVM_GRANT' not in os.environ
+    sibling = project.parent / 'two'
+    moved = sibling.rename(project.parent.parent / 'held')
+    atexit.register(moved.rename, sibling)
+""")
+            with mock.patch.object(subprocess, 'run', side_effect=subprocess.TimeoutExpired('probe', 8)), \
+                    self.assertRaisesRegex(ValueError, '超时'):
+                server.check_namespace('unused')
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    @unittest.skipUnless(sys.platform == 'linux' and os.environ.get('CVM_TEST_NAMESPACE') == '1',
+                         'requires unprivileged Linux namespaces')
+    def test_real_runtime_isolation_probe(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(server, 'HOME', Path(tmp)):
+            server.check_namespace((ROOT / 'scripts/vps/claude-mac.py').read_text())
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_runtime_requires_ordinary_user_and_open_device_and_closes_descriptors(self):
+        with mock.patch.object(os, 'geteuid', return_value=0) as uid, \
+                mock.patch.object(os, 'open', side_effect=PermissionError) as device, \
+                mock.patch.object(server, 'check_namespace') as isolate:
+            with self.assertRaisesRegex(ValueError, '普通账号'):
+                server.check_runtime('source')
+            device.assert_not_called()
+            uid.return_value = 1000
+            with self.assertRaisesRegex(ValueError, '/dev/fuse'):
+                server.check_runtime('source')
+            isolate.assert_not_called()
+            device.side_effect = None
+            device.return_value = 100
+            with mock.patch.object(os, 'fstat', return_value=mock.Mock(st_mode=stat.S_IFREG)) as info, \
+                    mock.patch.object(os, 'close') as close, \
+                    mock.patch.object(os, 'pidfd_open', create=True, return_value=101) as pidfd:
+                with self.assertRaisesRegex(ValueError, '字符设备'):
+                    server.check_runtime('source')
+                close.assert_called_once_with(100)
+                isolate.assert_not_called()
+                info.return_value.st_mode = stat.S_IFCHR
+                self.assertTrue(server.check_runtime('source'))
+                pidfd.assert_called_once_with(os.getpid())
+                isolate.assert_called_once_with('source')
+                self.assertEqual(close.call_args_list[-2:], [mock.call(100), mock.call(101)])
+                pidfd.side_effect = PermissionError
+                self.assertFalse(server.check_runtime('source'))
+
+    def test_vps_rechecks_runtime_before_writing_or_registering(self):
+        with mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
+                mock.patch.object(server, 'system_check', return_value=dict(env=ENV, installed=True)), \
+                mock.patch.object(server, 'check_runtime', side_effect=ValueError('命名空间')) as check, \
+                mock.patch.object(server, 'settings_step') as write, mock.patch.object(server, 'add_mac') as add, \
+                mock.patch.object(server, 'verify_peer') as connect:
+            for action in ('inspect', 'prepare', 'add-mac'):
+                with self.subTest(action=action), self.assertRaisesRegex(ValueError, '命名空间'):
+                    server.remote(dict(action=action, address='test', peer=PEER, env=ENV, launcher='candidate'))
+            self.assertEqual(check.call_args_list, [mock.call('candidate')] * 3)
+            write.assert_not_called()
+            add.assert_not_called()
+            connect.assert_not_called()
+
+    def test_only_doctor_checks_runtime_when_reading_environment(self):
+        with mock.patch.object(server, 'as_claude'), mock.patch.object(server, 'check_environment', return_value=ENV), \
+                mock.patch.object(server, 'check_sshfs') as sshfs, \
+                mock.patch.object(server, 'check_runtime', return_value=True) as check, \
+                mock.patch.object(cvm, 'query', side_effect=lambda config, action, req: server.remote(req)):
+            config = ('alias', CONFIG['tailscale_host'])
+            self.assertEqual(cvm.verified_environment(config), ENV)
+            check.assert_not_called()
+            self.assertEqual(cvm.verified_environment(config, runtime=True), (ENV, True))
+            check.assert_called_once_with((ROOT / 'scripts/vps/claude-mac.py').read_text())
+            sshfs.assert_called_once_with()
+
     def test_sshfs_requires_explicit_containment_support_before_setup(self):
         for code, output in [(0, '  -o contain_symlinks    reject absolute symlinks\n'),
                              (0, '  -o no_contain_symlinks   allow symlinks\n'),
@@ -58,15 +139,16 @@ class Preflight(unittest.TestCase):
             path = str(reg.parent.resolve()).replace(' ', r'\040')
             mounts.write_text('1 2 3:4 / %s/projects/old rw - fuse.sshfs x rw\n' % path)
             req = dict(action='access', address=CONFIG['tailscale_host'], peer=dict(PEER),
-                       bridge='sample', project='/example', shared=True)
+                       bridge='sample', launcher='sample', project='/example', shared=True)
             with mock.patch.multiple(server, REGISTRATION=reg, MOUNTINFO=mounts), \
                     mock.patch.object(server, 'as_claude', return_value=PEER['tailscale_ip']), \
                     mock.patch.object(server, 'check_sshfs') as sshfs, \
+                    mock.patch.object(server, 'check_runtime', return_value=True) as runtime, \
                     mock.patch.object(server, 'check_access') as access:
                 with self.assertRaisesRegex(ValueError, '挂载'):
                     server.remote(req)
                 mounts.write_text('')
-                self.assertEqual(server.remote(req), {'ok': True})
+                self.assertEqual(server.remote(req), {'ok': True, 'pidfd': True})
                 with self.assertRaisesRegex(ValueError, '登记'):
                     server.remote(dict(req, peer=dict(PEER, user='other')))
                 self.assertEqual(access.call_count, 2)
@@ -75,6 +157,7 @@ class Preflight(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'contain_symlinks'):
                     server.remote(req)
                 self.assertEqual(server.remote(dict(req, shared=False)), {'ok': True})
+                runtime.assert_called_once_with('sample')
 
     def test_vps_checks_as_ordinary_user_before_program_calls(self):
         request = dict(action='prepare', address=CONFIG['tailscale_host'], peer=PEER, env=ENV)
@@ -428,7 +511,7 @@ class Wizard(unittest.TestCase):
         self.path = Path(temp.name) / 'launcher.json'
         self.actions = []
         self.facts = dict(env=ENV, memory=7900, arch='x86_64', free=[10000, 10000], source_ip=PEER['tailscale_ip'],
-                          installed=False, mosh=False)
+                          installed=False, mosh=False, pidfd=True)
         self.report = {'inspect': self.facts, 'peer': {'new_peer': True},
                        'plan': {'digest': None, 'changed': True, 'bypass': False},
                        'prepare': {'version': '2.1.314', 'digest': 'updated', 'backup': None},
@@ -452,6 +535,10 @@ class Wizard(unittest.TestCase):
                 commit=data['commit'], pending=None, files={'bridge': '正常'},
                 matches_repository=self.report.get('matches', True))), '')
         self.assertEqual(action, 'setup')
+        if data['action'] in ('inspect', 'prepare', 'add-mac'):
+            self.assertEqual(data['launcher'], (ROOT / 'scripts/vps/claude-mac.py').read_text())
+        else:
+            self.assertNotIn('launcher', data)
         self.actions.append(data['action'])
         if data['action'] == 'peer':
             self.peer = data['peer']
@@ -472,6 +559,17 @@ class Wizard(unittest.TestCase):
                                   cvm.installation_plans)
         self.output = output.getvalue()
         return result
+
+    def test_no_exit_monitor_warns_but_missing_evidence_stops_setup(self):
+        self.facts['pidfd'] = False
+        self.assertEqual(self.run_setup(dry=True), 0, self.output)
+        self.assertIn('无法打开 pidfd', self.output)
+        self.actions.clear()
+        del self.facts['pidfd']
+        self.assertEqual(self.run_setup(), 1)
+        self.assertEqual(self.actions, ['inspect'])
+        self.assertFalse(self.path.exists())
+        self.assertIn('缺少退出监听', self.output)
 
     def test_dry_run_and_cancel_stop_before_any_write(self):
         self.answers[-1] = 'cancel'
@@ -610,6 +708,8 @@ class Wizard(unittest.TestCase):
         mac, vps, vps_write, mac_write = self.install.call_args_list
         self.assertIs(mac.kwargs['prepared'], mac_write.kwargs['prepared'])
         self.assertIs(vps.kwargs['prepared'], vps_write.kwargs['prepared'])
+        self.assertIs(vps.kwargs['prepared']['initial_registration'], True)
+        self.assertNotIn('initial_registration', mac.kwargs['prepared'])
         self.assertEqual([call.kwargs['snapshot'] for call in self.install.call_args_list],
                          ['mac1', 'vps1', 'vps1', 'mac1'])
         self.assertEqual(json.loads(self.path.read_text()), dict(CONFIG, mosh=False, session_ssh_alias='CLAUDE-SESSION'))

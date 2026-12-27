@@ -108,7 +108,10 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
             raise ValueError('启动器配置已变化，请重新预检。')
 
     def remote(action):
-        response = vps(config, 'setup', dict(request, action=action), capture=True)
+        data = dict(request, action=action)
+        if action in ('inspect', 'prepare', 'add-mac'):
+            data['launcher'] = (root / 'scripts/vps/claude-mac.py').read_text()
+        response = vps(config, 'setup', data, capture=True)
         if response.returncode:
             if response.returncode == 255:
                 reason = launcher.ssh_failure(response.returncode, response.stderr, config[1])
@@ -118,6 +121,11 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
 
     print('[2/6] 检查 VPS 与 Claude 出口环境')
     facts = remote('inspect')
+    if not isinstance(facts, dict) or not isinstance(facts.get('pidfd'), bool):
+        raise ValueError('VPS 缺少退出监听检查结果，请重新预检。')
+    print('普通账号打开 FUSE，SSHFS 支持链接保护，临时项目隔离读写通过。')
+    if not facts['pidfd']:
+        print('WARN  VPS 无法打开 pidfd，退出后请用 scripts/cvm sessions 核对挂载。')
     env = facts['env']
     print('Debian 12 %s，内存 %d MiB，/ 和 /home/claude 可用空间分别为 %d、%d MiB。' %
           (facts['arch'], facts['memory'], *facts['free']))
@@ -161,6 +169,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
             raise ValueError('请先从第一台 Mac 将 VPS 升级到本仓库版本并核对 status。')
     else:
         print('[4/6] 预览官方 CLI 和两端桥接文件')
+        plans['vps']['initial_registration'] = request['new_peer']
         print('沿用现有 CLI，正式执行时核对版本。' if facts['installed'] else
               '将用 claude 普通账号从 https://claude.ai/install.sh 安装官方 CLI。')
     print('桥接版本', plans['mac']['commit'])
@@ -207,7 +216,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     if dry_run:
         print('[6/6] 预览结束。未写入部署文件，未执行 CLI、登录或 doctor，实际验收待完成。')
         return 0
-    print('请核实磁盘余量、退出已有会话。将执行上述计划及 doctor（含挂载和空闲挂载清理）。')
+    print('请核实磁盘余量、退出已有会话。将执行上述计划及基础体检，不挂载 Mac 项目。')
     if input('输入 setup 确认执行，其他输入取消  ').strip() != 'setup':
         print('已取消，未写入。')
         return 1

@@ -38,6 +38,18 @@ apt-get update
 apt-get install --no-install-recommends python3 openssh-client git ripgrep curl ca-certificates locales iproute2 sshfs fuse3 mosh
 ```
 
+### 检查项目隔离和退出监听
+
+使用 v1.8.0 时，先准备好双向 SSH，再从 Mac 仓库运行 `scripts/cvm setup --dry-run`。已有部署准备升级时用 `scripts/cvm upgrade --dry-run`。检查由 VPS 普通账号 `claude` 执行。
+
+| 检查 | 如何判断 | 不通过时 |
+| --- | --- | --- |
+| FUSE | 用读写方式打开并关闭 `/dev/fuse`，核对设备类型 | 检查 VPS 是否提供设备，普通账号是否有使用权限。无法打开会停止安装。 |
+| 目录隔离 | 在账号主目录新建两个临时项目。子进程调用待安装启动器的隔离代码，只能在项目列表里看到自己的目录，并且能读写样本。父进程核对写入结果和另一目录，随后删除样本。 | 检查服务商是否允许普通账号使用用户和挂载命名空间，以及主目录能否写入。隔离失败会停止安装。 |
+| 退出监听 | 用 `pidfd_open` 打开当前进程的句柄并关闭 | 安装和基础体检提醒，深检判失败。检查内核及宿主环境是否允许进程退出监听。退出会话后用 [`scripts/cvm sessions`](operations.md#退出后核对挂载) 核对。 |
+
+预检只在子进程中临时挂载测试目录，不挂载 Mac 项目，不更改系统策略。通过后仍要用 `scripts/cvm doctor --deep` 验证实际 SSHFS 读写和进程退出后的自动卸载。
+
 ### 检查 SSHFS 链接保护
 
 在 VPS 运行以下命令。最后一条应输出 `-o contain_symlinks` 选项。

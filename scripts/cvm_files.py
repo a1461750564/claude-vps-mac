@@ -1,5 +1,6 @@
 """One host's bridge files. Sent over SSH as source, with the fixed destination list on stdin."""
 import base64
+from contextlib import contextmanager, nullcontext
 import datetime
 import fcntl
 import hashlib
@@ -176,26 +177,45 @@ def archive(state, manifest, current):
 def versions(state):
     history = []
     for path in sorted((state / 'versions').glob('*.json')):
+        ensure(stat.S_ISREG(path.lstat().st_mode), '历史清单不是普通文件 ' + str(path))
         item = read(path)
-        ensure(digest(json.dumps(item, sort_keys=True).encode()) == path.stem, '历史清单校验失败 ' + str(path))
+        ensure(item and isinstance(item.get('commit'), str) and item['commit'].strip()
+               and isinstance(item.get('files'), dict)
+               and digest(json.dumps(item, sort_keys=True).encode()) == path.stem,
+               '历史清单校验失败 ' + str(path))
         history.append(item)
     return history
 
 
-def restore_version(state, version, desired_files):
-    selected = [item for item in versions(state) if item['commit'] == version]
-    ensure(len(selected) == 1, '没有唯一匹配的本机安装记录，请用 cvm status 查看可回退版本。')
-    recorded = selected[0]['files']
-    ensure(compatible(version, recorded, desired_files), '目标版本的文件清单不同，请按文档逐项回退。')
+def checked_version(state, item, targets, manifest, verified):
+    """Status and rollback verify the same files. Cache only within one read."""
+    recorded = item['files']
+    ensure(compatible(item['commit'], recorded, targets), '目标版本的文件清单不同，请按文档逐项回退。')
     for path, old in recorded.items():
-        info = desired_files[path]
+        info = targets[path]
         if info['value'].startswith('link:'):
             ensure(old == info['value'], '历史链接目标异常 ' + path)
         else:
-            ensure(re.fullmatch('[a-f0-9]{64}', old) and digest((state / 'objects' / old).read_bytes()) == old,
-                   '历史文件校验失败 ' + path)
-            info['value'] = old
+            ensure(isinstance(old, str) and re.fullmatch('[a-f0-9]{64}', old), '历史文件摘要异常 ' + path)
+            if old not in verified:
+                obj = state / 'objects' / old
+                safe_parent(obj)
+                data = metadata(obj)
+                verified[old] = bool(data and data['value'] == old)
+            ensure(verified[old], '历史文件缺失或校验失败 ' + path)
+    # The only compatible change in layout is the status line added after v0.3.0.
+    known = manifest.get('files', {})
+    for name in known.keys() - recorded.keys():
+        rollback_original(state, name, manifest.get('origins', {}).get(name, 'legacy'))
     return recorded
+
+
+def restore_version(state, version, targets, manifest):
+    if version == manifest.get('commit'):
+        return manifest['files']
+    selected = [item for item in versions(state) if item['commit'] == version]
+    ensure(len(selected) == 1, '没有唯一匹配的本机安装记录，请用 cvm status 查看可回退版本。')
+    return checked_version(state, selected[0], targets, manifest, {})
 
 
 def original(state, path, origin):
@@ -205,6 +225,31 @@ def original(state, path, origin):
     source = state / 'backups' / origin['backup'] / path.lstrip('/')
     ensure(matches(metadata(source), origin['info']), '原文件备份已变化或丢失 ' + path)
     return origin['info'], source
+
+
+def rollback_original(state, name, origin):
+    ensure(origin != 'legacy', '缺少状态栏安装前记录，无法自动回退 ' + name)
+    return original(state, name, origin)[0]
+
+
+def rollback_history(state, manifest, targets, current):
+    by_version = {}
+    for item in versions(state):
+        by_version.setdefault(item['commit'], []).append(item)
+    available, unavailable, verified = [], {}, {}
+    known = manifest.get('files', {})
+    for version, records in sorted(by_version.items()):
+        try:
+            ensure(len(records) == 1, '同名版本有多份清单')
+            recorded = checked_version(state, records[0], targets, manifest, verified)
+            for name in recorded.keys() - known.keys():
+                if known and current[name]:
+                    ensure(current[name]['value'] == recorded[name], '未接管的文件有冲突 ' + name)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            unavailable[version] = str(error)
+        else:
+            available.append(version)
+    return available, unavailable
 
 
 def progress(state, journal, name, current):
@@ -229,25 +274,26 @@ def status(payload):
     targets = {entry['path']: desired(entry) for entry in payload['files']}
     manifest = installed_manifest(state, {name: info['value'] for name, info in targets.items()})
     expected = manifest.get('files', {})
-    files = {}
+    files, observed = {}, {}
     for name, want in targets.items():
         safe_parent(Path(name))
-        current = metadata(Path(name))
+        current = observed[name] = metadata(Path(name))
         if pending and name in pending['steps']:
             files[name] = progress(state, pending, name, current)
         elif name in expected:
             files[name] = '正常' if matches(current, dict(want, value=expected[name])) else '偏离清单'
         elif current and not expected:
             files[name] = '未接管'
-    labels = [item['commit'] for item in versions(state)]
+    changes = [name for name, info in targets.items() if expected.get(name) != info['value']]
+    available, unavailable = rollback_history(state, manifest, targets, observed)
     return {'commit': manifest.get('commit'), 'installed_at': manifest.get('installed_at'),
-            'matches_repository': expected == {name: info['value'] for name, info in targets.items()},
+            'matches_repository': not changes, 'repository_changes': changes if manifest else [],
             'manifest_digest': digest(json.dumps(manifest, sort_keys=True).encode()) if manifest else None,
-            'files': files, 'versions': sorted(name for name in labels if labels.count(name) == 1),
+            'files': files, 'versions': available, 'unavailable_versions': unavailable,
             'pending': pending and pending['operation']}
 
 
-def snapshot(payload):
+def snapshot(payload, rollback_files=None):
     """Bind setup and maintenance to the files and records the user saw."""
     state = Path(payload['state'])
     paths = [Path(entry['path']) for entry in payload['files']]
@@ -256,6 +302,15 @@ def snapshot(payload):
     for path in paths:
         safe_parent(path)
         observed.append(metadata(path))
+    # Both hosts are rechecked before either writes. A label alone cannot
+    # identify the rollback bytes that were shown at confirmation time.
+    if payload.get('action') == 'rollback':
+        if rollback_files is None:
+            targets = {entry['path']: desired(entry) for entry in payload['files']}
+            manifest = installed_manifest(state, {name: info['value'] for name, info in targets.items()})
+            if manifest:
+                rollback_files = restore_version(state, payload['commit'], targets, manifest)
+        observed.append(rollback_files)
     return digest(json.dumps(observed, sort_keys=True).encode())
 
 
@@ -267,7 +322,7 @@ def plan(payload):
     targets = {entry['path']: desired(entry) for entry in payload['files']}
     for name in targets:
         safe_parent(Path(name))
-    if 'snapshot' in payload:
+    if 'snapshot' in payload and action != 'rollback':
         ensure(payload['snapshot'] == snapshot(payload), '预览后文件或安装记录已变化，请重新预览。')
     requested = {name: info['value'] for name, info in targets.items()}
     manifest = installed_manifest(state, requested)
@@ -282,11 +337,20 @@ def plan(payload):
                 ensure(item['files'] == requested, '目标版本已有不同的历史清单，停止升级。')
     operation = action if action == 'uninstall' else action + ' ' + version
     pending = read(state / 'pending.json')
+    if action == 'rollback':
+        ensure(known, '缺少安装记录，请先使用 cvm setup。')
+        requested = restore_version(state, version, targets, manifest)
+        if 'snapshot' in payload:
+            ensure(payload['snapshot'] == snapshot(payload, requested), '预览后文件、安装记录或回退目标已变化，请重新预览。')
+        for name, value in requested.items():
+            targets[name]['value'] = value
     if pending:
         paths = set(pending['steps']) | set(pending['unchanged'])
         ensure(pending['operation'] == operation and paths == set(targets),
                '有未完成的操作 ' + pending['operation'] + '，请先运行 cvm status。')
         ensure(not pending.get('adopt') or payload['adopt'], '上次为接管安装，请重新核对 --adopt。')
+        if action == 'rollback':
+            ensure(pending['result']['files'] == requested, '中断后回退目标已变化，保留现状。')
         if action in ('install', 'upgrade'):
             ensure(pending['result']['files'] == requested, '中断后安装内容已变化，请用原版本继续。')
             for name, info in targets.items():
@@ -306,13 +370,7 @@ def plan(payload):
                '缺少安装记录或卸载后入口有变化，请人工核对。')
         print('已卸载，不再改动文件。')
         return None, current, manifest
-    ensure(action not in ('upgrade', 'rollback') or known, '缺少安装记录，请先使用 cvm setup。')
-    if action == 'rollback' and version != manifest.get('commit'):
-        requested = restore_version(state, version, targets)
-    elif action == 'rollback':
-        requested = known
-        for name, value in known.items():
-            targets[name]['value'] = value
+    ensure(action != 'upgrade' or known, '缺少安装记录，请先使用 cvm setup。')
     if known and len(known) < len(targets) and action in ('upgrade', 'install'):
         print('v0.3.0 旧清单不含中文状态栏，回退时将恢复该路径的安装前状态。')
     when = stamp()
@@ -331,11 +389,12 @@ def plan(payload):
         if retiring:
             origin = origins.pop(name)
             if action == 'rollback':
-                ensure(origin != 'legacy', '缺少状态栏安装前记录，无法自动回退 ' + name)
+                want = rollback_original(state, name, origin)
                 print('回退不修改用户设置，请先核对 statusLine 注册。')
-            if origin == 'legacy':
-                print('旧清单缺少安装前记录，将备份并移出桥接文件，原生入口须人工核对 ' + name)
-            want, _ = original(state, name, origin)
+            else:
+                if origin == 'legacy':
+                    print('旧清单缺少安装前记录，将备份并移出桥接文件，原生入口须人工核对 ' + name)
+                want, _ = original(state, name, origin)
             kind = 'restore' if want else 'remove'
         else:
             kind = 'new' if have is None else 'update'
@@ -425,28 +484,138 @@ def apply_plan(payload, prepared=None):
     return 0
 
 
-def apply(payload):
-    state = Path(payload['state'])
-    try:
-        if payload['dry_run']:
-            return apply_plan(payload)
-        prepared = None
-        if not state.exists():
-            prepared = plan(payload)
-            if not prepared[0]:
-                return 0
-            state.mkdir(mode=0o700, parents=True)
-        fd = os.open(state, os.O_RDONLY)
+CONTROL = Path('/home/claude/claude-vps-mac')
+PROC = Path('/proc')
+
+
+class MountedProject(ValueError):
+    """Even an idle SSHFS can be reused by an incompatible launcher."""
+
+
+class ActiveProject(ValueError):
+    """A running project may only be mounted in its own namespace."""
+
+
+def check_mounts(control, mountinfo):
+    # Linux escapes spaces, tabs, newlines and backslashes in mountinfo. Never
+    # traverse the mount itself: even an unreachable SSHFS must block maintenance.
+    rows = mountinfo.read_bytes().splitlines()
+    invalid = '无法核实 VPS 挂载表，停止维护。'
+    ensure(rows, invalid)
+    for row in rows:
+        left, sep, right = row.partition(b' - ')
+        fields = left.split()
+        ensure(sep and len(fields) >= 6 and fields[4].startswith(b'/') and len(right.split()) >= 3, invalid)
+        point = Path(os.fsdecode(re.sub(rb'\\([0-3][0-7]{2})', lambda m: bytes([int(m[1], 8)]), fields[4])))
+        if any(point.is_relative_to(control / d) for d in ('projects', 'devices')):
+            raise MountedProject('仍有项目挂载，停止维护。请退出所有 Mac 的项目会话，按 docs/operations.md 释放空闲挂载。')
+
+
+def check_sessions(directory, proc, uid):
+    # A session may retain a private mount after the host mount disappears.
+    # Inspect only launcher registrations, never execute a user-owned launcher as root.
+    @contextmanager
+    def child(parent, name):
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            if prepared and (read(state / 'manifest.json') or read(state / 'pending.json')):
-                raise ValueError('安装状态已改变，请重新预览。')
-            return apply_plan(payload, prepared)
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        except FileNotFoundError:
+            yield None
+            return
+        try:
+            ensure(os.fstat(fd).st_uid == uid, '会话记录目录属主异常，停止维护。')
+            yield fd
         finally:
             os.close(fd)
-    except (OSError, ValueError, KeyError, TypeError) as error:
+
+    def check_peer(parent):
+        with child(parent, 'session-pids') as records:
+            names = os.listdir(records) if records is not None else ()
+        for record in names:
+            match = re.fullmatch(r'([1-9][0-9]*)-[a-f0-9]{32}', record)
+            if not match:
+                continue
+            process = proc / match[1]
+            try:
+                if process.stat().st_uid != uid:
+                    continue
+                fields = (process / 'environ').read_bytes().split(b'\0')
+            except (FileNotFoundError, ProcessLookupError):
+                ensure(not process.exists(), '无法核实已登记的项目进程，停止维护。')
+                continue  # exited; never prune another session's records
+            if b'CVM_SESSION_ID=' + record.encode() in fields:
+                raise ActiveProject('仍有活跃项目会话，停止维护。请在对应窗口用 /exit 退出。')
+
+    check_peer(directory)
+    with child(directory, 'devices') as devices:
+        if devices is not None:
+            for peer in os.listdir(devices):
+                if re.fullmatch('b-[a-f0-9]{64}', peer):
+                    with child(devices, peer) as secondary:
+                        if secondary is not None:
+                            check_peer(secondary)
+
+
+@contextmanager
+def maintenance_guard(control, proc, uid):
+    # Resolve the documented legacy state link. The launcher holds LOCK_SH on
+    # this directory until exec. Keep our lock through the full VPS file plan.
+    control = control.resolve(strict=True)
+    fd = os.open(control, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        ensure(os.fstat(fd).st_uid == uid, 'VPS 登记目录属主异常，停止维护。')
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as error:
+            raise ValueError('项目会话正在启动或登记正在切换，停止维护。') from error
+        check_mounts(control, proc / 'self/mountinfo')
+        check_sessions(fd, proc, uid)
+        yield
+    finally:
+        os.close(fd)
+
+
+def needs_maintenance_guard(payload):
+    action = payload.get('action', 'install')
+    # The first setup writes the bridge before it creates the registration.
+    # Only that flow can have no control directory. A dangling link is an error.
+    if action == 'install' and payload.get('initial_registration') is True:
+        try:
+            CONTROL.lstat()
+        except FileNotFoundError:
+            return False
+    return action in ('install', 'upgrade', 'rollback')
+
+
+def apply(payload, *, remote=False):
+    try:
+        guard = nullcontext()
+        if remote and needs_maintenance_guard(payload):
+            guard = maintenance_guard(CONTROL, PROC, pwd.getpwnam('claude').pw_uid)
+        with guard:
+            return apply_files(payload)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError) as error:
         print(error)
         return 3
+
+
+def apply_files(payload):
+    state = Path(payload['state'])
+    if payload['dry_run']:
+        return apply_plan(payload)
+    prepared = None
+    if not state.exists():
+        prepared = plan(payload)
+        if not prepared[0]:
+            return 0
+        state.mkdir(mode=0o700, parents=True)
+    fd = os.open(state, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if prepared and (read(state / 'manifest.json') or read(state / 'pending.json')):
+            raise ValueError('安装状态已改变，请重新预览。')
+        return apply_plan(payload, prepared)
+    finally:
+        os.close(fd)
 
 
 if __name__ == '__main__':
@@ -457,4 +626,4 @@ if __name__ == '__main__':
         except (OSError, ValueError, KeyError, TypeError) as error:
             sys.exit(str(error))
     else:
-        sys.exit(apply(data))
+        sys.exit(apply(data, remote=True))
