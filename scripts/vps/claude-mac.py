@@ -534,14 +534,18 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source
         try:
             fields = ((process / 'environ').read_bytes().split(b'\0')
                       if process.stat().st_uid == os.geteuid() else [])
-        except (FileNotFoundError, ProcessLookupError):
-            if source:
-                # pidfd becomes readable before the parent necessarily reaps
-                # the exited process. A zombie can no longer hold a session.
+        except (FileNotFoundError, ProcessLookupError, PermissionError) as error:
+            if source or isinstance(error, PermissionError):
+                # pidfd can fire before waitpid. Linux may deny environ for
+                # the zombie even to the launcher. Never infer exit from EACCES.
                 try:
                     state = (process / 'stat').read_bytes().rpartition(b') ')[2].split()[:1]
                 except (FileNotFoundError, ProcessLookupError):
-                    if process.exists():
+                    try:
+                        process.stat()
+                    except (FileNotFoundError, ProcessLookupError):
+                        pass
+                    else:
                         raise OSError('无法核实登记进程的会话信息，保留挂载。')
                 else:
                     if state not in ([b'Z'], [b'X']):

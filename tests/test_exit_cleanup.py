@@ -123,6 +123,38 @@ class ExitCleanup(unittest.TestCase):
                 self.assertEqual(bool(launcher.active_sessions(self.control, proc, peer=PEER,
                                                               source=self.source[1])), busy)
 
+    def test_denied_environ_only_allows_release_after_confirmed_exit(self):
+        proc = self.control / 'proc'
+        process = proc / '14'
+        process.mkdir(parents=True)
+        records = self.control / 'session-pids'
+        records.mkdir()
+        record = records / ('14-' + '1' * 32)
+        record.touch()
+        read = Path.read_bytes
+
+        def denied(path):
+            if path == process / 'environ':
+                raise PermissionError('exiting process')
+            return read(path)
+
+        with mock.patch.object(Path, 'read_bytes', denied):
+            for source in (None, self.source[1]):
+                for state in ('S', 'R', 'D', 'T', '', 'Z', 'X'):
+                    with self.subTest(state=state, checking_mount=bool(source)):
+                        (process / 'stat').write_text('14 (test) Z ) ' + state + ' 1 2')
+                        if state in ('Z', 'X'):
+                            self.assertEqual(launcher.active_sessions(self.control, proc, peer=PEER, source=source), [])
+                        else:
+                            with self.assertRaises(OSError):
+                                launcher.active_sessions(self.control, proc, peer=PEER, source=source)
+                        self.assertTrue(record.exists())
+            (process / 'stat').unlink()
+            with self.assertRaises(OSError):
+                launcher.active_sessions(self.control, proc, peer=PEER, source=self.source[1])
+            process.rmdir()
+            self.assertEqual(launcher.active_sessions(self.control, proc, peer=PEER, source=self.source[1]), [])
+
     def test_deep_receipt_comes_from_detached_waiter_after_unlock(self):
         path = self.control / 'probe.py'
         path.write_text((ROOT / 'scripts/vps/claude-mac.py').read_text() + r"""

@@ -44,7 +44,7 @@ Bash 命令优先用项目相对路径，或写成 `cat "$MAC_PROJECT_DIR/README
 
 以下行为适用于 v1.8.0。正常退出用 `/exit`。最后一个本地启动器退出时，Mac 收回目录授权。VPS 在使用这次授权的最后一个 Claude 进程退出后，尝试卸载对应的 SSHFS。直接关掉 Mosh 窗口时，VPS 进程可能要等到超时才退出。
 
-在 Mac 仓库运行 `scripts/cvm sessions` 或 `scripts/cvm status`。两者都只统计当前 Mac 能确认归属的挂载，不读取挂载内的文件，也不会触发清理。
+在 Mac 仓库运行 `scripts/cvm sessions` 或 `scripts/cvm status`。两者都只统计当前 Mac 能确认归属的挂载，不读取挂载内的文件，也不会触发清理。收到退出通知后，如果 Linux 暂时拒绝读取进程环境，清理程序会核对进程状态。只有已退出或已消失的进程可以忽略。状态无法核实时保留挂载。
 
 | 查询结果 | 处理方式 |
 | --- | --- |
