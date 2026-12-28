@@ -78,8 +78,10 @@ v1.8.0 增加[分平台必测项](../tests/ci_platform.py)。平台不符、用�
 
 | 系统 | 命令 | 验证范围 |
 | --- | --- | --- |
-| macOS | `CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin` | 真实沙箱、两个项目并行隔离、最后一个窗口退出后授权失效、受限 SFTP 读写 |
+| macOS | `DEVELOPER_DIR=/Library/Developer/CommandLineTools CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin` | 真实沙箱、两个项目并行隔离、最后一个窗口退出后授权失效、受限 SFTP 读写 |
 | Linux | `python3 -B -W error::ResourceWarning tests/ci_platform.py linux` | 真实进程退出和 `pidfd` 通知、最后一个进程退出后才清理、清理回执。挂载表和卸载动作使用测试替身。 |
+
+macOS 运行器默认的 Xcode 目录名带版本号，沙箱可能拒绝启动其中的 Python。上面的命令只为该测试进程选择已安装的 Apple Command Line Tools，不修改全局工具链或沙箱权限。
 
 在 Mac 项目会话里运行时，模拟 VPS 的测试使用临时 HOME、独立环境变量和临时配置文件。若能创建 `.env.example`，却没有权限创建 `.env`，依赖该样本的 4 项测试会明确跳过。请在普通 Mac 终端运行完整测试，在沙箱外准备虚构凭据，再让受限进程尝试打开。不要为测试放开沙箱权限，也不要使用项目真实凭据。实际 `doctor --deep` 仍要求样本存在，检查失败会报错。
 

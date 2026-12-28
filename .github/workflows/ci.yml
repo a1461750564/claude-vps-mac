@@ -31,5 +31,7 @@ jobs:
         run: /usr/bin/python3 -W error::ResourceWarning -m unittest discover -s tests -v
       - name: macOS sandbox, window lifetime and SFTP
         env:
+          # The runner selects a versioned Xcode bundle outside the sandbox's tool paths.
+          DEVELOPER_DIR: /Library/Developer/CommandLineTools
           CVM_TEST_SANDBOX: '1'
         run: /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin
