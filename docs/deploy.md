@@ -29,14 +29,12 @@
 
 ## 安装与验收
 
-**v2.0.0 本地候选版**　尚未发布，下面的克隆命令仍指向稳定版。切换前看[候选版升级与回退](operations.md#v200-升级与回退)。本轮沿用原 Mac 受限入口、开发工具设置、SSH 授权和 Claude 权限模式。
+首次安装请用 Git 获取 [v2.0.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v2.0.0)，保留 `.git` 供安装器校验。共用 VPS 的各台 Mac 选用同一标签。
 
-首次安装请用 Git 获取 [v1.8.1](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.8.1)，保留 `.git` 供安装器校验。共用 VPS 的各台 Mac 选用同一标签。
-
-**已有部署**　按[升级步骤](../README.md#升级到-v181)逐台核对 Mac 的 `output_filter.py` 并更新 `project_gate.py`，再更新共享 VPS。[v1.8.1 的窗口凭据](operations.md#v181-升级与回退)与旧版不兼容。旧版 SSH 授权和账号级限制请先看[迁移与回退](operations.md#v150-mac-回传脱敏)。
+**已有部署**　从 v1.8.1 升级可保留原 Mac 受限入口、SSH 授权和 Claude 权限模式。按[升级步骤](../README.md#升级到-v200)更新共享 VPS 和各台 Mac。更早版本请先核对[窗口凭据与受限入口](operations.md#v181-升级与回退)和[旧版 SSH 授权与账号级限制](operations.md#v150-mac-回传脱敏)。
 
 ```bash
-git clone --branch v1.8.1 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v2.0.0 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 
@@ -52,7 +50,7 @@ cd claude-vps-mac
 
 ### 自动识别安装方式
 
-适用于 v2.0.0 候选代码。先完成上面三项准备。启动器已有配置时沿用原文件。缺少配置时，向导通过 `ssh -G` 查看 `CLAUDE-VPS` 和 `CLAUDE-SESSION` 的实际配置。交互终端可以填写其他别名。两者应指向同一 Tailscale IPv4、端口与已核实的 `HostKeyAlias`，分别使用管理账号和日常账号。旧模板填了公网地址时，在终端确认私网地址或先准备启动器配置。
+先完成上面三项准备。启动器已有配置时沿用原文件。缺少配置时，向导通过 `ssh -G` 查看 `CLAUDE-VPS` 和 `CLAUDE-SESSION` 的实际配置。交互终端可以填写其他别名。两者应指向同一 Tailscale IPv4、端口与已核实的 `HostKeyAlias`，分别使用管理账号和日常账号。旧模板填了公网地址时，在终端确认私网地址或先准备启动器配置。
 
 ```bash
 scripts/cvm setup --auto --dry-run
@@ -120,7 +118,7 @@ v1.8.0 在向导确认后、写入 VPS 设置或登记第二台 Mac 前重新检
 
 ## 接入更多 Mac
 
-首次增加设备，按下方[接入第二台 Mac](#接入第二台-mac)操作。**从第三台开始需要 v1.8.3 或支持这套登记的更新版本**。先[更新共享 VPS](operations.md#v200-升级与回退)，不要在旧版上手改登记。
+首次增加设备，按下方[接入第二台 Mac](#接入第二台-mac)操作。**接入第三台及后续设备，请先把所有设备升级到 v2.0.0**。先[更新共享 VPS](operations.md#v200-升级与回退)，不要在旧版上手改登记。
 
 1. 在已接入的 Mac 上用 `scripts/cvm sessions` 看[全服余量](operations.md#多会话与容量)。可以先登记，之后轮流用。增加并发前每次只多开一个窗口。
 2. 每次接入一台。沿用下方 B 的准备步骤，新 Mac 使用自己的 Tailscale 地址、双向 SSH 授权和受限入口。各台启动器填同一个 VPS 私网地址。不要复制私钥。

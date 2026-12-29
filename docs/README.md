@@ -2,7 +2,7 @@
 
 [项目首页](../README.md) · [配置模板](../examples/README.md) · [更新日志](../CHANGELOG.md)
 
-**v2.0.0 候选版**　[自动识别安装](deploy.md#自动识别安装方式) · [断线后继续工作](operations.md#断线后继续工作) · [容量采样](operations.md#多会话与容量) · [设备管理](operations.md#设备管理) · [切换 VPS](operations.md#切换-vps) · [升级与回退](operations.md#v200-升级与回退)
+**v2.0.0**　[自动识别安装](deploy.md#自动识别安装方式) · [断线后继续工作](operations.md#断线后继续工作) · [容量采样](operations.md#多会话与容量) · [设备管理](operations.md#设备管理) · [切换 VPS](operations.md#切换-vps) · [升级与回退](operations.md#v200-升级与回退)
 
 ## 第一次部署
 
@@ -14,7 +14,7 @@
 | 2 | [VPS 系统](setup-vps.md#1-系统与网络前提)和[普通账号](setup-vps.md#2-普通账号与官方订阅登录) | 确认实际出口、时区、语言、时间同步和挂载条件，已有普通账号 `claude` |
 | 3 | Mac 上的[管理 SSH](setup-mac.md#3-mac-到-vps-的管理入口)和[日常 SSH](setup-mac.md#日常-ssh-入口) | 从 Mac 经 Tailscale 能分别登录管理账号和 `claude` |
 | 4 | [VPS 回连](setup-vps.md#4-vps-到-mac-的-ssh)与 [Mac 授权](setup-mac.md#2-授权-vps-公钥) | 已核对主机公钥、回连账号和 `mac-project` 别名 |
-| 5 | [Mac 部署向导](deploy.md#使用向导) | 先预览，再确认安装，完成官方登录和基础体检 |
+| 5 | [Mac 部署向导](deploy.md#自动识别安装方式) | 先预览，再确认安装，完成官方登录和基础体检 |
 | 6 | [临时项目验收](operations.md#首次验收) | 验证实际文件改动和命令所在主机，再开始使用自己的项目 |
 
 已有本机 `claude` 时，先看[入口共存](setup-mac.md#与本机原生-cli-共存)。需要逐项手工配置时，走[分步安装](deploy.md#分步安装)。

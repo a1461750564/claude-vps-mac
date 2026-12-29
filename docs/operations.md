@@ -120,6 +120,8 @@ v2.0.0 可将当前 Mac 切到**已经部署同版桥接、已登录 Claude 且�
 
 [第三台及后续设备](deploy.md#接入更多-mac)与已有设备共用 VPS 登录和额度。每台分别深检，确认 `status` 显示对应的 Mac A、Mac B、Mac 3 等标识。按下节步骤为每台准备不同的标记。先单独验证，资源允许时再逐台增加并发。退出一台后，其他机器的标记和已打开的文件仍应可用。最后核对全服窗口数、各台挂载，清理本次临时项目。
 
+v2.0.0 请使用[设备管理](#设备管理)移除登记。下方手工步骤仅适用于旧版。
+
 **v1.8.3 手工移除一台编号设备**　先退出各台项目，核对没有后台任务或旧挂载，备份当前登记、SSH 配置和授权。以第三台为例，核对并关闭它的复用连接 `ssh -S ~/.ssh/cvm-m3-%C -O exit mac-project-3`，撤销对应的双向 SSH 授权、专用别名和入口。在原登记里只去掉 `mac-3`，保留文件属主、权限和其他编号。若用接入前的备份，先确认没有后续新增或变更的设备。复查其余机器的深检和状态。不要运行全服卸载。
 
 v1.8.3 保留编号设备期间不能删除 `primary` 或 `secondary`。需要恢复旧版时，先逐台撤回所有编号设备。仅剩 A、B 后，才适用下节的撤回 B 步骤。
@@ -466,7 +468,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ### v2.0.0 升级与回退
 
-适用于从 v1.8.1 至 v1.8.3 更新到已提交、已核对的 v2.0.0 代码。候选版尚未发布。更早版本先完成下方相应的受限入口和授权迁移。
+适用于从 v1.8.1 或中间测试版本升级到 [v2.0.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v2.0.0)。更早版本先完成下方相应的受限入口和授权迁移。
 
 1. 各台在原版本运行 `scripts/cvm status`，记录安装标识，备份本机启动器配置、VPS 的登记和个人设置。退出全部会话和后台任务，确认旧进程与挂载已释放。
 2. 各台使用同一份目标代码。先在一台 Mac 运行 `scripts/cvm upgrade --dry-run`。核对后运行 `scripts/cvm upgrade`。其余设备逐台运行 `scripts/cvm install mac --dry-run` 和 `scripts/cvm install mac`。本次沿用 v1.8.1 的管理员维护入口、输出过滤器、密钥和权限模式。
@@ -484,7 +486,7 @@ test -f "$EXISTING_STATE_DIR/mac-connection.json" &&
 
 ### v1.8.2 升级与回退
 
-适用于从 v1.8.1 升级到已提交、已核对的 v1.8.2。当前候选版尚未发布。Mac 受限入口和输出过滤器沿用 v1.8.1，无需改动个人偏好、免确认模式或 SSH 配置。
+适用于从 v1.8.1 升级到已提交、已核对的 v1.8.2。该版本已并入 v2.0.0，未单独发布。Mac 受限入口和输出过滤器沿用 v1.8.1，无需改动个人偏好、免确认模式或 SSH 配置。
 
 1. 在各台 Mac 的原版仓库运行 `scripts/cvm status`，记录版本和备份。退出项目窗口和后台任务，用 `scripts/cvm sessions` 核对两台 Mac 的进程和挂载均已清理。若有占用，按[退出核对步骤](#退出后核对挂载)处理。
 2. 各台 Mac 使用同一份目标代码。第一台运行 `scripts/cvm upgrade --dry-run`，确认 VPS 只更新 `claude-mac`、`mac-run`、`mac-project` 和 Git 包装，核对后执行 `scripts/cvm upgrade`。第二台只需预览并执行 `scripts/cvm install mac --dry-run`、`scripts/cvm install mac`，同步本机安装记录。
