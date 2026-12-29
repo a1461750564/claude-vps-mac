@@ -138,9 +138,9 @@ def ssh_failure(code, stderr, address):
     return 'SSH 预检失败，无法确认是网络故障'
 
 
-def lease(root, *, temporary=False):
+def lease(root, *, temporary=False, window=False):
     gate = runpy.run_path('/Library/ClaudeMac/project_gate.py')
-    return gate['grant'](root, temporary=temporary)
+    return gate['grant'](root, temporary=temporary, window=window)
 
 
 def main():
@@ -175,7 +175,7 @@ def main():
             sys.stderr.write('%s，本次使用私网 SSH。\n' % reason)
             use_mosh = False
     try:
-        with lease(root, temporary=args in (['--version'], ['-v'])) as token:
+        with lease(root, temporary=args in (['--version'], ['-v']), window=True) as token:
             remote = [home + '/.local/bin/claude-mac', '--mac-project', root, '--grant', token, '--', *args]
             env = os.environ.copy()
             if use_mosh:

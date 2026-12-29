@@ -73,7 +73,8 @@ def private_projects(project):
             device.return_value = 100
             with mock.patch.object(os, 'fstat', return_value=mock.Mock(st_mode=stat.S_IFREG)) as info, \
                     mock.patch.object(os, 'close') as close, \
-                    mock.patch.object(os, 'pidfd_open', create=True, return_value=101) as pidfd:
+                    mock.patch.object(os, 'pidfd_open', create=True, return_value=101) as pidfd, \
+                    mock.patch.object(server.signal, 'pidfd_send_signal', create=True) as send:
                 with self.assertRaisesRegex(ValueError, '字符设备'):
                     server.check_runtime('source')
                 close.assert_called_once_with(100)
@@ -83,6 +84,10 @@ def private_projects(project):
                 pidfd.assert_called_once_with(os.getpid())
                 isolate.assert_called_once_with('source')
                 self.assertEqual(close.call_args_list[-2:], [mock.call(100), mock.call(101)])
+                send.assert_called_once_with(101, 0)
+                send.side_effect = PermissionError
+                self.assertFalse(server.check_runtime('source'))
+                self.assertEqual(close.call_args_list[-1], mock.call(101))
                 pidfd.side_effect = PermissionError
                 self.assertFalse(server.check_runtime('source'))
 
@@ -560,9 +565,9 @@ class Wizard(unittest.TestCase):
         self.output = output.getvalue()
         return result
 
-    def test_no_exit_monitor_warns_but_missing_evidence_stops_setup(self):
+    def test_no_exit_monitor_or_missing_evidence_stops_setup(self):
         self.facts['pidfd'] = False
-        self.assertEqual(self.run_setup(dry=True), 0, self.output)
+        self.assertEqual(self.run_setup(dry=True), 1)
         self.assertIn('无法打开 pidfd', self.output)
         self.actions.clear()
         del self.facts['pidfd']

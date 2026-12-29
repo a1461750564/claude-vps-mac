@@ -2,6 +2,14 @@
 
 [文档导航](README.md) · [稳定版验收清单](#稳定版验收清单) · [开发与测试](#开发与测试) · [本地验证结果](#本地验证结果) · [搜索路由测量](#搜索路由测量)
 
+## v1.8.1 窗口退出与断线恢复
+
+本地 macOS 测试使用临时项目、真实启动器文件锁、受限命令和 SFTP。两个窗口同时打开，断开再恢复监听，强制结束其中一个。核对关闭回执、旧命令被拒、旧后台任务停止、另一窗口仍能写入和读取。关闭最后一个窗口后，原 SFTP 退出。
+
+本机性能对照使用相同的系统 Python 和临时项目，在 v1.8.0 和候选版之间交替启动受限入口，运行相同的短命令。各预热 3 次，记录 25 次。中位数分别为 128.53 毫秒、128.25 毫秒，P90 分别为 133.01 毫秒、134.67 毫秒。样本不含 SSH 网络、窗口启动或模型响应。
+
+VPS 侧离线测试把真实 Mac 关闭回执送到本地运行的等待进程，并用模拟 SSH 回执做故障测试，覆盖无响应、错误窗口、意外断线、重连、正常退出及忽略退出信号。macOS 用管道模拟 Linux 进程退出通知，挂载表和进程命名空间使用测试样本。真实 Linux、双端深检、Mosh 断网恢复和 SSHFS 卸载仍需在配套升级后验证。
+
 ## v1.8.0 双端隔离与退出清理
 
 在已有部署的 Mac 和 VPS 上，用两个临时项目、三个会话进程验证。测试使用真实的 Mac 授权、沙箱、SSHFS 和 VPS 启动器，以测试进程代替交互式 Claude，不发送模型请求。
@@ -78,8 +86,8 @@ v1.8.0 增加[分平台必测项](../tests/ci_platform.py)。平台不符、用�
 
 | 系统 | 命令 | 验证范围 |
 | --- | --- | --- |
-| macOS | `DEVELOPER_DIR=/Library/Developer/CommandLineTools CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin` | 真实沙箱、两个项目并行隔离、最后一个窗口退出后授权失效、受限 SFTP 读写 |
-| Linux | `python3 -B -W error::ResourceWarning tests/ci_platform.py linux` | 真实进程退出和 `pidfd` 通知、最后一个进程退出后才清理、清理回执。挂载表和卸载动作使用测试替身。 |
+| macOS | `DEVELOPER_DIR=/Library/Developer/CommandLineTools CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin` | 真实沙箱、两个项目并行隔离、断开重连、单窗口撤权、后台清理、受限 SFTP 读写 |
+| Linux | `python3 -B -W error::ResourceWarning tests/ci_platform.py linux` | 真实进程退出、`pidfd` 通知和定向终止、最后一个进程退出后才清理、清理回执。挂载表和卸载动作使用测试替身。 |
 
 macOS 运行器默认的 Xcode 目录名带版本号，沙箱可能拒绝启动其中的 Python。上面的命令只为该测试进程选择已安装的 Apple Command Line Tools，不修改全局工具链或沙箱权限。
 

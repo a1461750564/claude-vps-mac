@@ -8,8 +8,11 @@ from pathlib import Path, PurePosixPath
 import re
 import select
 import shlex
+import signal
+import socket
 import subprocess
 import sys
+import time
 
 
 REQUIRED_MOUNT_OPTIONS = (
@@ -19,6 +22,7 @@ REQUIRED_MOUNT_OPTIONS = (
     'ssh_command=/usr/local/bin/mac-project sftp',
 )
 PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
+TICKET = r'[0-9a-f]{64}\.[0-9a-f]{32}'
 PROJECT_HINT = '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。'
 SETTINGS_LIMIT = 2 * 1024 * 1024
 
@@ -256,13 +260,21 @@ def device_source(key, peer):
 
 def mount_source(key, peer):
     token = os.environ.get('CVM_GRANT', '')
-    if not re.fullmatch('[0-9a-f]{64}', token):
+    if not re.fullmatch('[0-9a-f]{64}', token) and not re.fullmatch(TICKET, token):
         raise RuntimeError('SSHFS 缺少有效的 Mac 目录授权。')
     return grant_source(key, peer, token.encode())
 
 
 def grant_source(key, peer, token):
-    return device_source(key, peer) + '-g' + hashlib.sha256(token).hexdigest()
+    shared = token.partition(b'.')[0]
+    generation = shared[2:].decode() if shared.startswith(b'w-') else hashlib.sha256(shared).hexdigest()
+    return device_source(key, peer) + '-g' + generation
+
+
+def tool_ticket(ticket):
+    """The CLI can identify the mount generation but cannot request its SFTP transport."""
+    shared, _, window = ticket.partition('.')
+    return 'w-' + hashlib.sha256(shared.encode()).hexdigest() + '.' + window
 
 
 def belongs_to(control, point, mount, peer):
@@ -295,15 +307,154 @@ def release_idle_mounts(control, current, peer):
             release_idle_mount(control, point, mount, peer)
 
 
-def wait_for_exit(fd, control, session, source, peer):
-    """Wait on the exact process (including exec), never the terminal or a reused PID."""
+def exited(fd, timeout=None):
     events = select.poll()
     events.register(fd, select.POLLIN)
-    if not any(event & (select.POLLIN | select.POLLHUP) for _, event in events.poll()):
+    return any(event & (select.POLLIN | select.POLLHUP) for _, event in events.poll(timeout))
+
+
+def window_event(fd, peer, key, connection, ready=None):
+    """Only accept an exact closure receipt from the originating Mac.
+
+    EOF, loss of Tailscale, a stale SSH registration and timeouts are all
+    inconclusive. Monitor the pidfd even during connection setup and backoff.
+    """
+    command = ['/usr/local/bin/mac-project', 'watch', peer, key]
+    env = dict(PATH='/usr/bin:/bin', SSH_CONNECTION=connection)
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, env=env) as job:
+        try:
+            stream = job.stdout.fileno()
+            events = select.poll()
+            events.register(fd, select.POLLIN)
+            events.register(stream, select.POLLIN)
+            data = b''
+            live = ('live ' + key + '\n').encode()
+            closed = ('closed ' + key + '\n').encode()
+            deadline = time.monotonic() + 25
+            while True:
+                delay = max(0, int(1000 * (deadline - time.monotonic())))
+                readable = events.poll(delay)
+                if not readable or any(n == fd for n, _ in readable):
+                    return False
+                chunk = os.read(stream, 256)
+                if not chunk:
+                    return data == closed and job.wait(timeout=2) == 0
+                data += chunk
+                while data.startswith(live):
+                    data = data[len(live):]
+                    if ready:
+                        ready()
+                        ready = None
+                    deadline = time.monotonic() + 45
+                if not (live.startswith(data) or closed.startswith(data)):
+                    return False
+        finally:
+            if job.poll() is None:
+                job.kill()
+
+
+def follow_window(fd, peer, key, connection, startup=None):
+    delay = 1000
+    registration = startup
+
+    def confirm():
+        nonlocal startup
+        startup.sendall(b'1')
+        startup = None
+
+    while not exited(fd, 0):
+        try:
+            closed = window_event(fd, peer, key, connection, confirm if startup else None)
+        except (OSError, subprocess.TimeoutExpired):
+            closed = False
+        if startup is not None:
+            # Never start a project with an unconfirmed monitor. The parent
+            # aborts before mounting and its pidfd still drives final cleanup.
+            try:
+                startup.sendall(b'0')
+            except OSError:
+                pass
+            return
+        if closed:
+            if registration is not None:
+                # Do not interrupt sshfs while the launcher holds the mount
+                # lock. The private view is sent just before exec. EOF also
+                # wakes this poll if startup fails without registering a view.
+                barrier = select.poll()
+                barrier.register(registration, select.POLLIN)
+                barrier.register(fd, select.POLLIN)
+                if any(n == fd for n, _ in barrier.poll()):
+                    return
+            # This descriptor was opened by the launcher itself before exec.
+            # Never signal a process group, session list or numeric PID.
+            try:
+                signal.pidfd_send_signal(fd, signal.SIGTERM)
+                if not exited(fd, 2000):
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+            except ProcessLookupError:
+                return
+            except OSError:
+                pass  # Still wait for exit or retry via this same pidfd.
+            else:
+                return
+        if exited(fd, delay):
+            return
+        delay = min(15000, 2 * delay)
+
+
+def stop_remaining(namespace, proc=Path('/proc')):
+    """Reap only the CLI's private mount view. Never signal the host or another window."""
+    target = os.fstat(namespace)
+    if os.path.samestat(target, (proc / 'self/ns/mnt').stat()):
+        return
+    # Pin the mount namespace until the final pass to prevent inode reuse.
+    # Recheck after pidfd_open so PID recycling cannot select a different job.
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        found = False
+        for process in proc.iterdir():
+            if not process.name.isdecimal() or int(process.name) <= 1:
+                continue
+            path = process / 'ns/mnt'
+            try:
+                if process.stat().st_uid != os.geteuid() or not os.path.samestat(target, path.stat()):
+                    continue
+                child = os.pidfd_open(int(process.name))
+                try:
+                    if os.path.samestat(target, path.stat()):
+                        signal.pidfd_send_signal(child, sig)
+                        found = True
+                finally:
+                    os.close(child)
+            except OSError:
+                continue
+        if not found:
+            return
+        if sig == signal.SIGTERM:
+            time.sleep(0.3)
+
+
+def wait_for_exit(fd, control, session, source, peer, window=None, startup=None):
+    """Wait on the exact process (including exec), never the terminal or a reused PID."""
+    if window:
+        follow_window(fd, peer, *window, startup=startup)
+    if not exited(fd):
         return False
     # Only this detached helper has a timeout, and only after CLI exit.
-    import signal
     signal.alarm(45)
+    if startup is not None:
+        # A failed launch may have exited before entering the namespace.
+        try:
+            _, handles, _, _ = socket.recv_fds(startup, 1, 1)
+            for handle in handles:
+                try:
+                    stop_remaining(handle)
+                finally:
+                    os.close(handle)
+        except OSError:
+            pass
+        finally:
+            startup.close()
     directory = lock_startup(control)
     try:
         return release_idle_mount(control, session, source, peer, on_exit=True)
@@ -316,29 +467,49 @@ def watch_exit(control, session, peer, *, report=False):
     # Load the same launcher before acknowledging startup. The detached child
     # receives the pidfd, never SSH handles, startup locks or the raw grant.
     program = """
-import json, os, runpy, sys
+import json, os, runpy, socket, sys
 from pathlib import Path
 wait = runpy.run_path(sys.argv[1])['wait_for_exit']
-point, source, peer, report = json.load(sys.stdin)
+point, source, peer, report, window = json.load(sys.stdin)
 if os.fork():
     os._exit(0)
-released = wait(int(sys.argv[2]), Path.cwd(), Path(point), ('fuse.sshfs', source), peer)
+channel = socket.socket(fileno=int(sys.argv[3])) if window else None
+released = wait(int(sys.argv[2]), Path.cwd(), Path(point), ('fuse.sshfs', source), peer, window, channel)
 if released and report:
     os.write(1, b'released')
 """
     source = mount_source(session.name, peer)
+    ticket = os.environ['CVM_GRANT']
+    window = None
+    if re.fullmatch(TICKET, ticket):
+        window = [hashlib.sha256(ticket.encode()).hexdigest(), os.environ.get('SSH_CONNECTION', '')]
+    parent = child = None
     try:
         fd = os.pidfd_open(os.getpid())
         try:
+            if window:
+                signal.pidfd_send_signal(fd, 0)
+                parent, child = socket.socketpair()
+            fds = (fd, child.fileno()) if window else (fd,)
             result = subprocess.run(
-                [sys.executable, '-I', '-S', '-c', program, os.path.abspath(__file__), str(fd)],
-                cwd=control, env={'PATH': '/usr/bin:/bin'}, pass_fds=(fd,), start_new_session=True,
-                input=json.dumps([str(session), source, peer, report]).encode(),
+                [sys.executable, '-I', '-S', '-c', program, os.path.abspath(__file__), *map(str, fds)],
+                cwd=control, env={'PATH': '/usr/bin:/bin'}, pass_fds=fds, start_new_session=True,
+                input=json.dumps([str(session), source, peer, report, window]).encode(),
                 stdout=None if report else subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
             if result.returncode == 0:
-                return True
+                if not window:
+                    return True
+                child.close()
+                parent.settimeout(27)
+                if parent.recv(1) == b'1':
+                    channel, parent = parent, None
+                    return channel
         finally:
             os.close(fd)
+            if child is not None:
+                child.close()
+            if parent is not None:
+                parent.close()
     except (AttributeError, OSError, subprocess.TimeoutExpired):
         pass
     print('WARN  无法监听会话退出，请在退出后用 scripts/cvm sessions 核对挂载。', file=sys.stderr)
@@ -422,6 +593,7 @@ def mount_project(project, session, peer):
             ]
             env = dict(os.environ, MAC_PROJECT_PEER=project_binding(project.encode(), peer),
                        MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session))
+            env['CVM_GRANT'] = env['CVM_GRANT'].partition('.')[0]
             alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
             mounted = subprocess.run(
                 ['/usr/bin/sshfs', alias + ':' + project, str(session), '-o', ','.join(options)],
@@ -566,7 +738,7 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source
             # generation. Missing or ambiguous grants still count as busy.
             if source and '-g' in source:
                 grants = [f.partition(b'=')[2] for f in fields if f.startswith(b'CVM_GRANT=')]
-                if (len(grants) == 1 and re.fullmatch(rb'[a-f0-9]{64}', grants[0])
+                if (len(grants) == 1 and re.fullmatch(rb'[a-f0-9]{64}|(?:w-)?[a-f0-9]{64}\.[a-f0-9]{32}', grants[0])
                         and grant_source(mount.name, peer, grants[0]) != source):
                     continue
             sessions.append({'pid': int(process.name), 'project': os.fsdecode(project)})
@@ -582,7 +754,17 @@ def enter_project(session):
         raise SystemExit('VPS 无法隔离项目挂载，未启动 Claude。%s' % error)
 
 
-def launch_session(control, argv, env, *, peer=''):
+def register_view(monitor):
+    # Send from the launcher only, before exec closes the socket. Holding the
+    # namespace fd prevents its ID from being recycled during cleanup.
+    namespace = os.open('/proc/self/ns/mnt', os.O_RDONLY)
+    try:
+        socket.send_fds(monitor, [b'M'], [namespace])
+    finally:
+        os.close(namespace)
+
+
+def launch_session(control, argv, env, *, peer='', monitor=None):
     # Serialize the final check through exec. Python closes the lock on exec,
     # so neither the CLI nor its children keep a lock during the conversation.
     records = device_control(control, peer) if peer else control
@@ -604,6 +786,8 @@ def launch_session(control, argv, env, *, peer=''):
         # Only the parent user namespace can inspect sibling CLI environments.
         # Keep sessions.lock across unshare and exec to serialize simultaneous starts.
         enter_project(Path(env['MAC_PROJECT_MOUNT']))
+        if monitor is not None:
+            register_view(monitor)
         record = directory / ('%d-%s' % (os.getpid(), os.urandom(16).hex()))
         env['CVM_SESSION_ID'] = record.name
         record.touch(mode=0o600, exist_ok=False)
@@ -631,7 +815,7 @@ def main():
     project = None
     if args[:1] == ['--mac-project']:
         if (len(args) < 5 or args[2] != '--grant' or args[4] != '--'
-                or not re.fullmatch('[0-9a-f]{64}', args[3])):
+                or not re.fullmatch(TICKET, args[3])):
             raise SystemExit('缺少有效的 Mac 目录授权，请更新 Mac 启动器。')
         project, grant, args = args[1], args[3], args[5:]
         if not project.startswith('/') or '\x00' in project or '\n' in project:
@@ -670,7 +854,8 @@ def main():
         if project is None:
             print('%s 路由 Hook 已注册，onFailure=block，Bash PostToolUse 已注册，CLI 版本符合要求' % matcher)
             return
-        os.environ['CVM_GRANT'] = base['CVM_GRANT'] = grant
+        os.environ['CVM_GRANT'] = grant
+        base['CVM_GRANT'] = tool_ticket(grant)
         try:
             checked = subprocess.run(
                 ['/usr/local/bin/mac-project', 'check', project],
@@ -693,27 +878,36 @@ def main():
         session = project_mount(control, project.encode(), peer)
         # Register before mounting so a failed probe or private namespace
         # setup also gets a cleanup attempt, in the original namespace.
-        watch_exit(control, session, peer)
+        monitor = watch_exit(control, session, peer)
+        if not monitor:
+            raise SystemExit('无法监听窗口和会话退出，未挂载项目。请核对 Mac 受限入口、回连和 VPS pidfd 支持。')
         try:
-            mount_project(project, session, peer)
-        except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
-            raise SystemExit('Mac 项目挂载检查失败，未启动 Claude。%s' % error)
-        try:
-            command = cli_command(cli, args, project=True)
-        except (OSError, RuntimeError, ValueError) as error:
-            raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
-        release_idle_mounts(control, session, peer)
-        # The cwd pins the host mount until unshare. Keep the per-project lock
-        # from that point through PID registration and exec (close-on-exec).
-        locks = control / 'mounts'
-        locks.mkdir(mode=0o700, exist_ok=True)
-        with (locks / (session.name + '.lock')).open('a') as starting:
-            fcntl.flock(starting, fcntl.LOCK_SH)
-            env = session_env(base, wrappers, project, str(session))
-            env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
-            return launch_session(control, command, env, peer=peer)
+            return start_project(control, project, session, peer, monitor, cli, args, base, wrappers)
+        finally:
+            monitor.close()
     finally:
         os.close(directory)
+
+
+def start_project(control, project, session, peer, monitor, cli, args, base, wrappers):
+    try:
+        mount_project(project, session, peer)
+    except (OSError, RuntimeError, subprocess.TimeoutExpired) as error:
+        raise SystemExit('Mac 项目挂载检查失败，未启动 Claude。%s' % error)
+    try:
+        command = cli_command(cli, args, project=True)
+    except (OSError, RuntimeError, ValueError) as error:
+        raise SystemExit('CLI 参数与路由配置不兼容，未启动 Claude。%s' % error)
+    release_idle_mounts(control, session, peer)
+    # The cwd pins the host mount until unshare. Keep the per-project lock
+    # from that point through PID registration and exec (close-on-exec).
+    locks = control / 'mounts'
+    locks.mkdir(mode=0o700, exist_ok=True)
+    with (locks / (session.name + '.lock')).open('a') as starting:
+        fcntl.flock(starting, fcntl.LOCK_SH)
+        env = session_env(base, wrappers, project, str(session))
+        env['MAC_PROJECT_PEER'] = project_binding(project.encode(), peer)
+        return launch_session(control, command, env, peer=peer, monitor=monitor)
 
 
 if __name__ == '__main__':

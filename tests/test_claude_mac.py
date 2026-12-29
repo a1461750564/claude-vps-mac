@@ -47,9 +47,10 @@ class StateDirectory(unittest.TestCase):
             try:
                 with mock.patch.object(claude_mac.Path, 'home', return_value=home), \
                         mock.patch.object(claude_mac.os, 'geteuid', return_value=1000), \
-                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64, '--', *cli_args]), \
+                        mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64 + '.' + 'f' * 32, '--', *cli_args]), \
                         mock.patch.object(claude_mac, 'check_routing', return_value='Bash|Monitor'), \
                         mock.patch.object(claude_mac, 'watch_exit') as watch, \
+                        mock.patch.object(claude_mac, 'register_view') as register, \
                         mock.patch.object(claude_mac, 'active_sessions', return_value=[]), \
                         mock.patch.object(claude_mac.subprocess, 'run',
                                           return_value=subprocess.CompletedProcess([], 0, PEER, '')), \
@@ -66,8 +67,11 @@ class StateDirectory(unittest.TestCase):
                     release.assert_called_once_with(actual.resolve(), expected, PEER)
                     mount.assert_called_once_with(project, expected, PEER)
                     watch.assert_called_once_with(actual.resolve(), expected, PEER)
+                    register.assert_called_once_with(watch.return_value)
                     env = execute.call_args[0][2]
                     self.assertIn('CVM_SESSION_ID', env)
+                    self.assertNotIn('e' * 64, env['CVM_GRANT'])
+                    self.assertEqual(env['CVM_GRANT'], claude_mac.tool_ticket('e' * 64 + '.' + 'f' * 32))
                     self.assertEqual(env['MAC_PROJECT_MOUNT'], str(expected))
                     self.assertEqual(env['MAC_PROJECT_DIR'], project)
                     self.assertEqual(env['MAC_PROJECT_PEER'], PEER)
@@ -87,7 +91,7 @@ class StateDirectory(unittest.TestCase):
             project = '/Volumes/Example/Test'
             with self.subTest(flag=flag), tempfile.TemporaryDirectory() as tmp, \
                     mock.patch.dict(os.environ, HOME=tmp, SSH_CONNECTION='sample'), \
-                    mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64, '--', flag]), \
+                    mock.patch('sys.argv', ['claude-mac', '--mac-project', project, '--grant', 'e' * 64 + '.' + 'f' * 32, '--', flag]), \
                     mock.patch('os.geteuid', return_value=1000), mock.patch('os.chdir'), \
                     mock.patch.object(claude_mac, 'check_routing') as routing, \
                     mock.patch.object(claude_mac, 'mount_project') as mount, \
@@ -174,7 +178,7 @@ class StateDirectory(unittest.TestCase):
                 self.run_project_session(False, *options)
 
     def test_no_project_launch_with_an_old_or_missing_grant(self):
-        for flags in ([], ['--grant', 'bogus']):
+        for flags in ([], ['--grant', 'bogus'], ['--grant', 'a' * 64]):
             with mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', *flags, '--']), \
                     mock.patch('os.geteuid', return_value=1000), mock.patch('subprocess.run') as run, \
                     self.assertRaisesRegex(SystemExit, '授权'):
@@ -183,7 +187,7 @@ class StateDirectory(unittest.TestCase):
 
     def test_rollback_busy_never_queues_old_launcher_or_starts_cli(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
-                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64, '--']), \
+                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64 + '.' + 'f' * 32, '--']), \
                 mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing') as routing, \
                 mock.patch.object(claude_mac, 'mount_project') as mount:
             control = Path(tmp) / 'claude-vps-mac'
@@ -198,10 +202,23 @@ class StateDirectory(unittest.TestCase):
             finally:
                 os.close(directory)
 
+    def test_missing_window_confirmation_prevents_mount_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
+                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64 + '.' + 'e' * 32, '--']), \
+                mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)), \
+                mock.patch.object(claude_mac, 'watch_exit', return_value=False), \
+                mock.patch.object(claude_mac, 'mount_project') as mount, mock.patch('os.execve') as execute:
+            (Path(tmp) / 'claude-vps-mac').mkdir()
+            with self.assertRaisesRegex(SystemExit, '未挂载'):
+                claude_mac.main()
+            mount.assert_not_called()
+            execute.assert_not_called()
+
     def test_no_cli_after_private_view_failure(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, HOME=tmp), \
                 mock.patch.object(claude_mac, 'watch_exit') as watch, \
-                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64, '--']), \
+                mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'a' * 64 + '.' + 'f' * 32, '--']), \
                 mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
                 mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, PEER)), \
                 mock.patch.object(claude_mac, 'mount_project'), mock.patch.object(claude_mac, 'release_idle_mounts'), \
@@ -220,7 +237,7 @@ class StateDirectory(unittest.TestCase):
                        subprocess.CompletedProcess([], 0, 'unexpected output', ''),
                        subprocess.TimeoutExpired('mac-project', 25)]:
             with mock.patch.dict(os.environ, HOME=temp.name), \
-                    mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'e' * 64, '--']), \
+                    mock.patch('sys.argv', ['claude-mac', '--mac-project', '/Volumes/D/P', '--grant', 'e' * 64 + '.' + 'f' * 32, '--']), \
                     mock.patch('os.geteuid', return_value=1000), mock.patch.object(claude_mac, 'check_routing'), \
                     mock.patch('subprocess.run', side_effect=[result]) as run, mock.patch('os.execve') as execute, \
                     mock.patch.object(claude_mac, 'mount_project') as mount, self.assertRaisesRegex(SystemExit, '回连'):

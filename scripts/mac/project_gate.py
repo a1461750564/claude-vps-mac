@@ -474,7 +474,7 @@ def old_workspaces(state=STATE):
 
 
 @contextmanager
-def grant(project, state=STATE, *, temporary=False):
+def grant(project, state=STATE, *, temporary=False, window=False):
     root = approved_root(project, state)
     key = identity(root)
     work = workspace(key, state)
@@ -485,7 +485,7 @@ def grant(project, state=STATE, *, temporary=False):
         tools = None
         for entry in live_records(state):
             if entry['root'] == key:
-                if 'tools' not in entry:
+                if 'tools' not in entry or 'window' not in entry:
                     raise ValueError('当前项目仍有旧版会话，请先退出该项目的所有窗口再重开。')
                 token = entry['token']
                 tools = entry['tools']
@@ -502,17 +502,20 @@ def grant(project, state=STATE, *, temporary=False):
             tools = prepare_tools(work, discover_tools(HOME, root), sample=sample)
         if not temporary:
             write_private(work / 'project', str(root))
-        path = state / (secrets.token_hex(16) + '.lease')
+        label = secrets.token_hex(16)
+        ticket = token + '.' + label if window else token
+        path = state / (label + '.lease')
         handle = os.fdopen(os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600), 'wb')
         try:
             fcntl.flock(handle, fcntl.LOCK_EX)
-            handle.write(json.dumps(dict(root=key, token=token, workspace=work.name, tools=tools)).encode())
+            handle.write(json.dumps(dict(root=key, token=token, workspace=work.name, tools=tools,
+                                         window=label if window else '', pid=os.getpid())).encode())
             handle.flush()
         except BaseException:
             handle.close()
             raise
     try:
-        yield token
+        yield ticket
     finally:
         with registry(state):
             handle.close()
@@ -523,15 +526,69 @@ def grant(project, state=STATE, *, temporary=False):
                 shutil.rmtree(work)
 
 
-def authorized(token, state=STATE, *, with_tools=False):
-    if re.fullmatch('[0-9a-f]{64}', token):
+def authorization(ticket, state, *, sftp=False):
+    # Only the shared SFTP channel can outlive the window which created it.
+    # A bare maintenance ticket is valid only while its own probe holds a lock.
+    token, _, label = ticket.partition('.')
+    if re.fullmatch(r'[0-9a-f]{64}|(?:w-)?[0-9a-f]{64}\.[0-9a-f]{32}', ticket):
         with registry(state):
             for entry in live_records(state):
-                if secrets.compare_digest(entry['token'], token):
+                if (sftp and label) or (not sftp and entry['window'] != label):
+                    continue
+                expected = entry['token']
+                if token.startswith('w-'):
+                    expected = 'w-' + hashlib.sha256(expected.encode()).hexdigest()
+                if secrets.compare_digest(expected, token):
                     root = Path(entry['root'][0])
                     if entry['root'] == identity(root) and root.resolve(strict=True) == root:
-                        return (root, entry['tools']) if with_tools else root
+                        return root, entry
     raise ValueError('当前目录没有有效的启动器授权。')
+
+
+def authorized(token, state=STATE, *, with_tools=False):
+    root, entry = authorization(token, state)
+    return (root, entry['tools']) if with_tools else root
+
+
+def watch_launcher(events, pid):
+    # The lock is authoritative. NOTE_EXIT just wakes the guard promptly on
+    # SIGKILL, even if the launcher never had time to unlink its lease file.
+    try:
+        events.control([select.kevent(pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD,
+                                      select.KQ_NOTE_EXIT)], 0)
+    except ProcessLookupError:
+        return False  # The caller rechecks the lock after registration.
+    return True
+
+
+def watch_window(key, state):
+    """A read-only receipt. Neither the grant nor any project path leaves the gate."""
+    if not re.fullmatch('[0-9a-f]{64}', key):
+        raise ValueError('窗口标识无效。')
+
+    def owner():
+        with registry(state):
+            for entry in live_records(state, prune=False):
+                if entry.get('window'):
+                    digest = hashlib.sha256((entry['token'] + '.' + entry['window']).encode()).hexdigest()
+                    if secrets.compare_digest(digest, key):
+                        return entry['pid']
+
+    with closing(select.kqueue()) as events:
+        pid = owner()
+        if pid:
+            watch_launcher(events, pid)
+            events.control([select.kevent(0, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
+            if owner():
+                print('live ' + key, flush=True)
+                while True:
+                    ready = events.control(None, 2, 15)
+                    if any(e.filter == select.KQ_FILTER_READ for e in ready):
+                        return  # VPS watcher exited, even if the launcher lives on.
+                    if not owner():
+                        break
+                    print('live ' + key, flush=True)
+        print('closed ' + key, flush=True)
 
 
 # Only this SSH key's child processes enter the profile. No global sandbox or
@@ -693,26 +750,55 @@ def serve(original, state=STATE):
     if not args or ':' not in args[0]:
         raise ValueError('需要动态目录授权。')
     args[0], token = args[0].split(':', 1)
-    root, tools = authorized(token, state, with_tools=True)
+    if args[0] == 'cvm-watch-v1':
+        account = pwd.getpwuid(os.getuid())
+        if args[1:] != [account.pw_name, account.pw_dir]:
+            raise ValueError('窗口监听账号不匹配。')
+        return watch_window(token, state)
+    sftp = args[0] == 'cvm-sftp-v2'
+    root, entry = authorization(token, state, sftp=sftp)
     work = workspace(identity(root), state)
     if args[0] in ('cvm-tool-v2', 'cvm-search-v3'):
         check_workspace(work)
-    argv = plan(args, pwd.getpwuid(os.getuid()), root, work, tools=tools)
+    argv = plan(args, pwd.getpwuid(os.getuid()), root, work, tools=entry['tools'])
     env = environment(root, work, tools=args[0] == 'cvm-tool-v2')
-    child = subprocess.Popen(argv, cwd=root, env=env, start_new_session=True)
+    with closing(select.kqueue()) as events:
+        watching = watch_launcher(events, entry['pid'])
+        # Recheck after setting up the sandbox and exit event. Avoid a
+        # second directory scan and decoding tool metadata on each command.
+        if sftp or not watching or not entry['window']:
+            _, entry = authorization(token, state, sftp=sftp)
+        else:
+            with (state / (entry['window'] + '.lease')).open('rb') as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    pass
+                else:
+                    raise ValueError('窗口已关闭，未执行命令。')
+            if identity(root) != entry['root'] or root.resolve(strict=True) != root:
+                raise ValueError('授权目录已变化，未执行命令。')
+        child = subprocess.Popen(argv, cwd=root, env=env, start_new_session=True)
+        return guard_channel(child, events, token, state, sftp, entry['pid'])
+
+
+def guard_channel(child, events, token, state, sftp, owner):
     try:
         # Popen.wait(timeout) polls in steps up to 50 ms. A routed shell
         # should return as soon as its last filtered byte and status are ready.
-        with closing(select.kqueue()) as events:
-            watch = select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
-            try:
-                events.control([watch], 0)
-            except ProcessLookupError:
-                if child.poll() is None:
-                    raise
-            while child.poll() is None:
-                if not events.control(None, 1, 0.2):
-                    authorized(token, state)
+        watch = select.kevent(child.pid, select.KQ_FILTER_PROC, select.KQ_EV_ADD, select.KQ_NOTE_EXIT)
+        try:
+            events.control([watch], 0)
+        except ProcessLookupError:
+            if child.poll() is None:
+                raise
+        while child.poll() is None:
+            if any(e.ident == child.pid for e in events.control(None, 2, 0.2)):
+                continue
+            _, entry = authorization(token, state, sftp=sftp)
+            if sftp and owner != entry['pid']:
+                owner = entry['pid']
+                watch_launcher(events, owner)
         return child.returncode
     finally:
         # A direct protocol client can fork without using the normal guard.

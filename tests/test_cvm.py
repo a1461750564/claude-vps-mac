@@ -215,6 +215,31 @@ class Main(unittest.TestCase):
         self.account = patch.start()
         self.addCleanup(patch.stop)
 
+    def test_deep_uses_one_live_ticket_and_only_a_digest_for_the_closed_sibling(self):
+        live, closed = ['a' * 64 + '.' + c * 32 for c in 'bc']
+        held = []
+
+        @contextlib.contextmanager
+        def lease(project, *, temporary, window):
+            self.assertTrue(temporary and window)
+            held.append(closed if held else live)
+            try:
+                yield held[-1]
+            finally:
+                held.pop()
+
+        def send(*args, **kwargs):
+            self.assertEqual(held, [live])
+            data = json.loads(kwargs['input'])
+            self.assertEqual(data['_grant'], live)
+            self.assertEqual(data['closed_window'], hashlib.sha256(closed.encode()).hexdigest())
+            self.assertNotIn(closed, kwargs['input'])
+
+        with mock.patch.object(cvm, 'launcher_module') as module, mock.patch('subprocess.run', side_effect=send):
+            module.return_value.lease.side_effect = lease
+            cvm.vps(('alias', '100.64.1.2', 'host'), 'deep', {'project': 'sample'}, True)
+        self.assertEqual(held, [])
+
     def test_setup_only_grants_an_empty_sample_for_callback_steps(self):
         config = ('alias', '100.64.1.2', 'host')
         granted = []
@@ -309,8 +334,8 @@ class Main(unittest.TestCase):
             deep.assert_not_called()
             self.assertFalse(record.exists())
             remote.side_effect = [probe, unsupported]
-            self.assertEqual(cvm.main(['doctor']), 0, out.getvalue())
-            self.assertIn('WARN  VPS 退出监听', out.getvalue())
+            self.assertEqual(cvm.main(['doctor']), 1, out.getvalue())
+            self.assertIn('FAIL  VPS 退出监听', out.getvalue())
             run.reset_mock()
             manifest = report['manifest']
             wrong_scope = dict(report, mac=[0, report['mac'][1].replace('scope: ', 'scope: wrong-'), ''])
@@ -332,9 +357,9 @@ class Main(unittest.TestCase):
             self.assertNotIn(ENV['TZ'], record.read_text())
             remote.side_effect = [probe, unsupported]
             position = out.tell()
-            self.assertEqual(cvm.main(['doctor']), 0, out.getvalue())
+            self.assertEqual(cvm.main(['doctor']), 1, out.getvalue())
             self.assertNotIn('上次深度体检通过', out.getvalue()[position:])
-            self.assertIn('暂不显示上次深度体检结果', out.getvalue()[position:])
+            self.assertIn('FAIL  VPS 退出监听', out.getvalue()[position:])
             changed = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, TZ='America/New_York')), '')
             remote.side_effect = [probe, ok, changed]
             self.assertEqual(cvm.main(['doctor', '--deep']), 1)

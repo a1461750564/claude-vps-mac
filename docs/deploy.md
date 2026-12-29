@@ -29,12 +29,12 @@
 
 ## 安装与验收
 
-首次安装请用 Git 获取 [v1.5.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.5.0)，保留 `.git` 供安装器校验。共用 VPS 的两台 Mac 选用同一标签。已持有本地 v1.8.0 提交的用户跳过克隆，在同一提交上操作。
+首次安装请用 Git 获取 [v1.8.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.8.0)，保留 `.git` 供安装器校验。共用 VPS 的两台 Mac 选用同一标签。v1.8.1 候选版需按[配套升级步骤](operations.md#v181-升级与回退)同步更新各端。
 
 **已有部署**　按[升级步骤](../README.md#升级到-v180)逐台更新 Mac 的 `output_filter.py` 和 `project_gate.py`，再更新共享 VPS。旧版 SSH 授权和账号级限制请先看[迁移与回退](operations.md#v150-mac-回传脱敏)。
 
 ```bash
-git clone --branch v1.5.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.8.0 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 
@@ -144,7 +144,9 @@ scripts/cvm doctor --deep
 
 深检要求两端的安装清单完整、版本一致，文件内容、链接目标、属主和权限符合仓库要求，且没有未完成的操作。先核对日常登录、双向 SSH 和 `Bash|Monitor` 路由注册。深检会在 VPS 私有挂载命名空间内实际回连，报告 `/etc/ssh/ssh_config.d/*.conf` 是否存在，再在临时项目验证等长改写后的读取、命令和搜索路由、并发连接与断连清理。
 
-**v1.8.0**　退出清理需要 VPS 普通账号能使用 Python 的 `os.pidfd_open` 监听进程退出。深检结束前会启动一个短进程，确认清理进程报告成功，再核对临时挂载已消失。如果监听被系统限制，日常启动会提示并继续，深检会报错。请按[退出后核对挂载](operations.md#退出后核对挂载)检查，不要强制卸载。切换前仍须用旧版退出会话和核对旧挂载。
+**v1.8.1 窗口检查**　新项目会话挂载前，VPS 必须能监听进程退出、定向发送信号，并从发起会话的 Mac 收到窗口存活确认。检查失败时先核对两端版本、[VPS 预检](setup-vps.md#检查项目隔离和退出监听)和双向 SSH。
+
+`scripts/cvm doctor --deep` 在同一临时项目创建两份窗口授权，提前释放其中一份。VPS 用已关闭窗口的回执结束测试进程，再检查另一条监听连接、原挂载和后续读写。最后单独核对子进程退出、卸载回执与挂载表。任何一项不符都报错。此项不模拟 Mosh 断网。详见[退出后核对挂载](operations.md#退出后核对挂载)。
 
 深检还会检查 Git 快照开关。从 v1.5.0 起，深检通过 `mac-run` 直接核对 Mac 发给 VPS 的内容。以下检查都在临时项目内使用虚构数据。无需让模型查询真实设备信息，也不要提供真实密钥。
 

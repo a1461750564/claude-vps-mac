@@ -13,6 +13,7 @@ import runpy
 import selectors
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -790,25 +791,89 @@ def check_sshfs_links(session, token):
         raise ValueError('SSHFS 未拒绝测试链接 %s，请核对 contain_symlinks。' % name)
 
 
+def check_window_cleanup(launcher, peer, closed, session, source):
+    """Use actual Mac receipts and the real pidfd sender on a disposable process."""
+    ticket = os.environ['CVM_GRANT']
+    key = hashlib.sha256(ticket.encode()).hexdigest()
+    check(re.fullmatch(launcher['TICKET'], ticket) and re.fullmatch('[0-9a-f]{64}', closed)
+          and key != closed, '缺少独立的临时窗口标识。')
+    with subprocess.Popen([BRIDGE, 'watch', peer, key], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as live:
+        try:
+            with selectors.DefaultSelector() as ready:
+                ready.register(live.stdout, selectors.EVENT_READ)
+                expected = ('live ' + key + '\n').encode()
+                deadline = time.monotonic() + 20
+                while expected:
+                    check(ready.select(max(0, deadline - time.monotonic())), 'Mac 未确认临时窗口存活。')
+                    part = os.read(live.stdout.fileno(), len(expected))
+                    check(part and expected.startswith(part), 'Mac 返回了无效窗口标识。')
+                    expected = expected[len(part):]
+            # Even on loss of the watch channel the target exits by itself.
+            with subprocess.Popen(['/bin/sleep', '30'], env={}, stdin=subprocess.DEVNULL) as target:
+                try:
+                    fd = os.pidfd_open(target.pid)
+                    try:
+                        launcher['follow_window'](fd, peer, closed, os.environ['SSH_CONNECTION'])
+                    finally:
+                        os.close(fd)
+                    check(target.wait(timeout=4) == -signal.SIGTERM, '旧窗口未能定向回收 VPS 测试进程。')
+                finally:
+                    if target.poll() is None:
+                        target.kill()
+            check(live.poll() is None, '旧窗口退出时，同项目监听通道被中断。')
+            check(launcher['mounts']().get(session) == source, '窗口检查期间临时挂载变化。')
+        finally:
+            if live.poll() is None:
+                live.kill()
+
+
 def check_exit_cleanup(launcher, control, session, source, peer):
     """Watch a short-lived process, then observe its mount before fallback cleanup."""
     check(launcher['mounts']().get(session) == source, '退出检查前临时挂载已变化。')
     program = """
-import runpy, sys
+import os, runpy, subprocess, sys
 from pathlib import Path
-watch = runpy.run_path(sys.argv[1])['watch_exit']
-if not watch(Path.cwd(), Path(sys.argv[2]), sys.argv[3], report=True):
+launcher = runpy.run_path(sys.argv[1])
+point = Path(sys.argv[2])
+monitor = launcher['watch_exit'](Path.cwd(), point, sys.argv[3], report=True)
+if not monitor:
     sys.exit(1)
+if monitor is not True:
+    os.chdir(point)
+    launcher['enter_project'](point)
+    launcher['register_view'](monitor)
+    monitor.close()
+    # The child must be alive at parent exit. Its own timeout also bounds
+    # the lifetime of a failed probe. Check independently of the host mount.
+    child = subprocess.Popen(['/usr/bin/python3', '-I', '-S', '-c',
+                              'import time; print("child", flush=True); time.sleep(60)'],
+                             env={}, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    if child.stdout.readline() != b'child\\n':
+        sys.exit(2)
+    os.write(1, ('child=%d\\n' % child.pid).encode())
+    os._exit(0)
 """
     # Only this diagnostic shares its output pipe with the waiter. Require a
     # receipt *after* the waiter drops its project lock, not just a missing
     # mount (another concurrent launch might have collected it).
     result = subprocess.run(['/usr/bin/python3', '-I', '-B', '-c', program, LAUNCHER, str(session), peer],
-                            cwd=control, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+                            cwd=control, stdin=subprocess.DEVNULL, capture_output=True, timeout=50)
     check(result.returncode == 0, '无法启动 VPS 进程退出监听，请核对 pidfd 支持。')
     current = launcher['mounts']().get(session)
     check(current is None or current == source, '退出检查期间临时挂载来源变化。')
-    check(result.stdout == b'released' and current is None, '进程退出后未自动释放临时挂载。')
+    body = result.stdout
+    if '.' in os.environ.get('CVM_GRANT', ''):
+        line, _, body = body.partition(b'\n')
+        check(re.fullmatch(rb'child=[1-9][0-9]*', line), '未取得临时项目子进程标识。')
+        process = Path('/proc') / line.split(b'=')[1].decode() / 'stat'
+        try:
+            state = process.read_bytes().rpartition(b') ')[2].split()[:1]
+        except (FileNotFoundError, ProcessLookupError):
+            pass
+        else:
+            check(state in ([b'Z'], [b'X']), '临时项目子进程未退出。')
+    check(body == b'released' and current is None, '进程退出后未自动释放临时挂载。')
 
 
 def deep(request):
@@ -839,6 +904,7 @@ def deep_locked(request, control):
           and re.fullmatch('[0-9a-f]{64}', session.name) and re.fullmatch('[0-9a-f]{64}', binding),
           '项目工作目录或会话标识含设备标签。')
     env = launcher['session_env'](os.environ, str(WRAPPERS), project, str(session))
+    env['CVM_GRANT'] = launcher['tool_ticket'](os.environ['CVM_GRANT'])
     env['MAC_PROJECT_PEER'] = binding
     check(env.get('CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS') == '1', '项目启动环境未关闭 Git 快照。')
     settings = json.loads((HOME / '.claude/settings.json').read_bytes())
@@ -859,6 +925,7 @@ def deep_locked(request, control):
         check(not launcher['needs_mount_upgrade'](session, source[1]),
               '无法核实当前 SSHFS 进程的 contain_symlinks 或缓存参数，不能确认挂载可复用。')
         check_sshfs_links(session, token)
+        check_window_cleanup(launcher, peer, request.get('closed_window', ''), session, source)
         private_ssh_probe(session, env)
         sample = concurrent_channels(project, dict(os.environ, MAC_PROJECT_DIR=project, MAC_PROJECT_PEER=binding,
                                                    MAC_PROJECT_MOUNT=str(session)))
@@ -875,7 +942,7 @@ def deep_locked(request, control):
     privacy['bypass'] = check_file_tools(settings, request['cli'])
     privacy['vps_limits_off'] = True
     privacy['symlinks'] = True
-    return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings,
+    return {'pid': pid, 'memory': sample, 'privacy': privacy, 'hook_ms': timings, 'window_cleanup': True,
             'ssh_config_d': any(SSH_CONFIG_DIR.glob('*.conf'))}
 
 

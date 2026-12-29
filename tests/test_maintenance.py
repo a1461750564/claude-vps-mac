@@ -1127,7 +1127,7 @@ class Commands(Temporary):
             self.assertEqual(os.readlink(p / 'links/parent'), '../source.txt')
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
-            return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True,
+            return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True, 'window_cleanup': True,
                     'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
                                     mixed_output=True, mac_output=True, bypass=True, tools=True, protected_files=True)}
@@ -1137,6 +1137,7 @@ class Commands(Temporary):
             cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
         self.assertFalse(visited[0].exists())
         self.assertIn('Mac 工具时区', self.output.getvalue())
+        self.assertIn('同项目存活窗口读写正常', self.output.getvalue())
         self.assertIn('私有挂载命名空间内 SSH 回连成功', self.output.getvalue())
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
@@ -1213,7 +1214,7 @@ class Commands(Temporary):
                     'a' * 64, 'a' * 64, 'a' * 64, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
-                mock.patch.object(checks, 'check_exit_cleanup'), \
+                mock.patch.multiple(checks, check_exit_cleanup=mock.DEFAULT, check_window_cleanup=mock.DEFAULT), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
             with mock.patch.dict(launcher, cli_command=lambda cli, args, project: [cli, 'extra'] if project else [cli, *args]):
                 with self.assertRaisesRegex(ValueError, '追加提示'):

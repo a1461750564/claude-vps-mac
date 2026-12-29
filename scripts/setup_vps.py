@@ -11,6 +11,7 @@ import pwd
 import re
 import runpy
 import shlex
+import signal
 import shutil
 import stat
 import subprocess
@@ -145,7 +146,11 @@ def check_runtime(launcher):
         raise ValueError('claude 账号无法打开 /dev/fuse，请核对 VPS 对 FUSE 的支持和设备权限。') from None
     check_namespace(launcher)
     try:
-        os.close(os.pidfd_open(os.getpid()))
+        fd = os.pidfd_open(os.getpid())
+        try:
+            signal.pidfd_send_signal(fd, 0)
+        finally:
+            os.close(fd)
     except (AttributeError, OSError):
         return False
     return True
@@ -528,7 +533,7 @@ def remote(request):
     require(facts['env'] == request['env'] and source_ip == request['peer']['tailscale_ip'],
             'VPS 环境或 Mac 来源已变化，请重新核对出口和连接。')
     if action in ('prepare', 'add-mac'):
-        check_runtime(request.get('launcher'))
+        require(check_runtime(request.get('launcher')), 'VPS 不支持 pidfd 窗口回收，未写入。')
     if action in ('add-plan', 'add-mac'):
         require(facts['installed'], '请先从第一台 Mac 完成 VPS 部署。')
         check_environment()

@@ -1,9 +1,12 @@
 """Exercise the exit waiter without mounting, invoking SSH or contacting a VPS."""
 import fcntl
+import hashlib
 import io
 import json
 import os
 from pathlib import Path
+import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -18,6 +21,8 @@ checks = load('scripts/cvm_checks.py', 'exit_checks')
 PEER = 'a-' + 'b' * 64
 PROJECT = '/Volumes/Example/sample'
 GRANT = 'd' * 64
+TICKET = GRANT + '.' + 'a' * 32
+KEY = hashlib.sha256(TICKET.encode()).hexdigest()
 
 
 class ExitCleanup(unittest.TestCase):
@@ -36,6 +41,183 @@ class ExitCleanup(unittest.TestCase):
 
     def release(self):
         return launcher.release_idle_mount(self.control, self.point, self.source, PEER, on_exit=True)
+
+    def test_only_exact_successful_receipts_can_confirm_close(self):
+        reader, writer = os.pipe()
+        self.addCleanup(os.close, reader)
+        self.addCleanup(os.close, writer)
+        popen = subprocess.Popen
+        live, closed = 'live ' + KEY + '\n', 'closed ' + KEY + '\n'
+        for output, code, accept in (('', 0, False), (live, 0, False), (closed, 255, False),
+                                     (closed[:-1], 0, False), (closed.replace(KEY, GRANT), 0, False),
+                                     (closed + live, 0, False), ('banner\n' + closed, 0, False),
+                                     (closed, 0, True), (live * 2 + closed, 0, True)):
+            def bridge(argv, **kw):
+                self.assertEqual(argv, ['/usr/local/bin/mac-project', 'watch', PEER, KEY])
+                self.assertEqual(kw['env'], {'PATH': '/usr/bin:/bin', 'SSH_CONNECTION': 'source'})
+                program = ('import os,sys,time\nfor byte in %r:\n os.write(1,bytes([byte]))\n'
+                           ' time.sleep(.0001)\nsys.exit(%s)' % (output.encode(), code))
+                return popen([sys.executable, '-I', '-B', '-c', program], **kw)
+            with self.subTest(code=code, output=output), mock.patch('subprocess.Popen', side_effect=bridge):
+                self.assertIs(launcher.window_event(reader, PEER, KEY, 'source'), accept)
+
+    def test_live_monitor_retries_disconnect_without_signalling_an_open_window(self):
+        child, parent = socket.socketpair()
+        calls = []
+        def disconnected(fd, peer, key, connection, ready):
+            calls.append(key)
+            if ready:
+                ready()
+                return False
+            if len(calls) == 2:
+                raise OSError('transport unavailable')
+            return False
+
+        with child, parent, mock.patch.object(launcher, 'window_event', side_effect=disconnected), \
+                mock.patch.object(launcher, 'exited', side_effect=[False] * 5 + [True]) as poll, \
+                mock.patch.object(signal, 'pidfd_send_signal', create=True) as send:
+            launcher.follow_window(10, PEER, KEY, 'source', child)
+            self.assertEqual(parent.recv(1), b'1')
+            self.assertEqual(calls, [KEY] * 3)
+            self.assertEqual([call.args[1] for call in poll.call_args_list], [0, 1000, 0, 2000, 0, 4000])
+            send.assert_not_called()
+
+    def test_no_live_receipt_stops_startup_without_signalling(self):
+        for event in (True, False, OSError('down')):
+            child, parent = socket.socketpair()
+            with child, parent, mock.patch.object(launcher, 'window_event', side_effect=[event]), \
+                    mock.patch.object(launcher, 'exited', return_value=False), \
+                    mock.patch.object(signal, 'pidfd_send_signal', create=True) as send:
+                launcher.follow_window(10, PEER, KEY, 'source', child)
+                self.assertEqual(parent.recv(1), b'0')
+                send.assert_not_called()
+
+    def test_confirmed_close_targets_exact_process_and_escalates_only_if_needed(self):
+        # Linux must exercise real pidfd_send_signal. Darwin mirrors pidfd
+        # readiness using a pipe held open by this disposable process only.
+        for ignore in (False, True):
+            read, write = os.pipe()
+            with self.subTest(ignore=ignore), os.fdopen(read, 'rb') as pipe, os.fdopen(write, 'wb') as hold:
+                program = ('import time,signal\nif %r: signal.signal(signal.SIGTERM,signal.SIG_IGN)\n'
+                           'print("ready",flush=True)\ntime.sleep(10)' % ignore)
+                with subprocess.Popen([sys.executable, '-I', '-B', '-c', program], pass_fds=(write,),
+                                      stdout=subprocess.PIPE) as proc:
+                    hold.close()
+                    try:
+                        self.assertEqual(proc.stdout.readline(), b'ready\n')
+                        if sys.platform == 'linux':
+                            fd = os.pidfd_open(proc.pid)
+                            send = signal.pidfd_send_signal
+                        else:
+                            fd = os.dup(pipe.fileno())
+                            def send(target, sig):
+                                self.assertEqual(target, fd)
+                                proc.send_signal(sig)
+                        try:
+                            with mock.patch.object(signal, 'pidfd_send_signal', create=True, side_effect=send), \
+                                    mock.patch.object(launcher, 'window_event', return_value=True):
+                                launcher.follow_window(fd, PEER, KEY, 'source')
+                        finally:
+                            os.close(fd)
+                        self.assertEqual(proc.wait(timeout=3), -signal.SIGKILL if ignore else -signal.SIGTERM)
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+
+    def test_only_same_private_mount_view_is_reaped_even_on_pid_reuse(self):
+        proc = self.control / 'proc'
+        for name in ('self', '41', '42', '43', '44'):
+            (proc / name / 'ns').mkdir(parents=True)
+        host, view, other = [proc / name / 'ns/mnt' for name in ('self', '41', '42')]
+        for path in (host, view, other):
+            path.touch()
+        os.link(view, proc / '43/ns/mnt')
+        os.link(host, proc / '44/ns/mnt')
+        def pin(pid):
+            if pid == 43:
+                stale = proc / '43/ns/mnt'
+                stale.unlink()
+                os.link(other, stale)
+            self.assertIn(pid, (41, 43))
+            return os.open(proc / str(pid) / 'ns/mnt', os.O_RDONLY)
+        sent = []
+        def send(fd, sig):
+            self.assertTrue(os.path.samestat(os.fstat(fd), view.stat()))
+            sent.append(sig)
+        with view.open('rb') as private, host.open('rb') as shared, \
+                mock.patch.object(os, 'pidfd_open', create=True, side_effect=pin), \
+                mock.patch.object(signal, 'pidfd_send_signal', create=True, side_effect=send):
+            launcher.stop_remaining(shared.fileno(), proc)
+            self.assertFalse(sent)
+            launcher.stop_remaining(private.fileno(), proc)
+            self.assertEqual(sent, [signal.SIGTERM, signal.SIGKILL])
+
+    def test_detached_watcher_survives_reconnect_and_receives_view_before_release(self):
+        # Run a real detached waiter. No external SSH, mount or host signalling.
+        # A closed pipe on macOS mirrors Linux pidfd readiness after exec.
+        path = self.control / 'launcher.py'
+        path.write_text((ROOT / 'scripts/vps/claude-mac.py').read_text() + r"""
+if sys.platform != 'linux' and 'CVM_GRANT' in os.environ:
+    reader, writer = os.pipe()
+    os.set_inheritable(writer, True)
+    os.pidfd_open = lambda pid: reader
+    signal.pidfd_send_signal = lambda fd, sig: None
+
+def window_event(fd, peer, key, connection, ready=None):
+    assert not os.environ.get('CVM_GRANT') and connection == 'source'
+    assert key == Path('key').read_text()
+    if ready:
+        ready()
+        return False
+    Path('reconnected').touch()
+    assert exited(fd, 7000)
+    return False
+
+def stop_remaining(handle):
+    assert os.path.samestat(os.fstat(handle), Path('view').stat())
+    Path('reaped').touch()
+
+def release_idle_mount(control, point, mount, peer, *, on_exit):
+    assert on_exit and Path('reaped').exists() and belongs_to(control, point, mount, peer)
+    return True
+""")
+        program = """
+import os, runpy, sys, socket, time
+from pathlib import Path
+mod = runpy.run_path('launcher.py')
+channel = mod['watch_exit'](Path.cwd(), Path(sys.argv[1]), sys.argv[2], report=True)
+assert isinstance(channel, socket.socket)
+with open('view', 'rb') as view:
+    socket.send_fds(channel, [b'M'], [view.fileno()])
+deadline = time.monotonic() + 6
+while not Path('reconnected').exists() and time.monotonic() < deadline:
+    time.sleep(.01)
+assert Path('reconnected').exists()
+os.execv(sys.executable, [sys.executable, '-I', '-S', '-c', 'pass'])
+"""
+        (self.control / 'view').touch()
+        (self.control / 'key').write_text(KEY)
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', program, self.point, PEER],
+                                env=dict(os.environ, CVM_GRANT=TICKET, SSH_CONNECTION='source'),
+                                cwd=self.control, capture_output=True, timeout=12)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, b'released', result.stderr)
+
+    def test_deep_cannot_pass_if_child_is_still_live_or_unknown(self):
+        body = ('child=%d\nreleased' % os.getpid()).encode()
+        with mock.patch.dict(os.environ, CVM_GRANT=TICKET), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0, body)) as run, \
+                mock.patch.object(Path, 'read_bytes', return_value=b'12 (sample) S 1 2') as stat:
+            def check():
+                table = mock.Mock(side_effect=[{self.point: self.source}, {}])
+                checks.check_exit_cleanup({'mounts': table}, self.control, self.point, self.source, PEER)
+            with self.assertRaisesRegex(ValueError, '未退出'):
+                check()
+            stat.side_effect = ProcessLookupError
+            check()
+            run.return_value = subprocess.CompletedProcess([], 0, b'released')
+            with self.assertRaisesRegex(ValueError, '子进程标识'):
+                check()
 
     def test_delayed_exit_cannot_release_replacement_or_unverified_mount(self):
         with mock.patch.dict(os.environ, CVM_GRANT='e' * 64):
@@ -112,7 +294,8 @@ class ExitCleanup(unittest.TestCase):
         records.mkdir()
         marker = '19-' + '1' * 32
         (records / marker).touch()
-        for grants, busy in (([], True), ([GRANT], True), (['invalid'], True),
+        for grants, busy in (([], True), ([GRANT], True), ([TICKET], True), ([launcher.tool_ticket(TICKET)], True),
+                             ([launcher.tool_ticket('1' * 64 + '.' + 'a' * 32)], False), (['invalid'], True),
                              (['1' * 64, GRANT], True), (['1' * 64], False)):
             fields = ['CVM_SESSION_ID=' + marker, 'MAC_PROJECT_DIR=' + PROJECT,
                       'MAC_PROJECT_MOUNT=' + str(self.point)] + ['CVM_GRANT=' + grant for grant in grants]

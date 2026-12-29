@@ -1,5 +1,6 @@
 import contextlib
 import fcntl
+import hashlib
 import io
 import json
 import os
@@ -7,6 +8,7 @@ from pathlib import Path
 import pwd
 import re
 import selectors
+import signal
 import shlex
 import shutil
 import struct
@@ -409,7 +411,7 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
         for name, target in links.items():
             (self.root / name).symlink_to(target)
         window, token = self.window(self.root)
-        server = self.channel(token, self.root)
+        server = self.channel(token.partition('.')[0], self.root)
         self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
         for name, target in links.items():
             path = os.fsencode(self.root / name)
@@ -423,36 +425,132 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
     def test_live_windows_share_only_until_last_exit_then_reject_old_tools_and_sftp(self):
         first, token = self.window(self.root)
         second, same = self.window(self.root)
-        self.assertEqual(same, token)
-        server = self.channel(token, self.root)
+        self.assertNotEqual(same, token)
+        self.assertEqual(same.split('.')[0], token.split('.')[0])
+        server = self.channel(token.partition('.')[0], self.root)
         self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
         first.kill()
         first.wait(timeout=3)
         self.assertEqual(self.stat_packet(server, self.root), 105)
-        self.assertEqual(self.channel(token, self.root, 'print("ok")').communicate(timeout=5)[0], b'ok\n')
-        running = self.channel(token, self.root, 'import time; print("go", flush=True); time.sleep(60)')
+        self.assertEqual(self.channel(same, self.root, 'print("ok")').communicate(timeout=5)[0], b'ok\n')
+        with self.assertRaises(ValueError):
+            gate.authorized(token, self.state)
+        running = self.channel(same, self.root, 'import time; print("go", flush=True); time.sleep(60)')
         self.assertEqual(running.stdout.readline(), b'go\n')
         second.kill()
         second.wait(timeout=3)
         with self.assertRaises(ValueError):
             gate.authorized(token, self.state)
         third, fresh = self.window(self.root)
-        self.assertNotEqual(fresh, token)
+        self.assertNotEqual(fresh.partition('.')[0], token.partition('.')[0])
         self.assertNotEqual(server.wait(timeout=4), 0)
         self.assertNotEqual(running.wait(timeout=4), 0)
         for code in (None, 'print("bad")'):
-            rejected = self.channel(token, self.root, code)
+            rejected = self.channel(token.partition('.')[0] if code is None else launcher.tool_ticket(token), self.root, code)
             self.assertEqual(rejected.communicate(timeout=5)[0], b'')
             self.assertNotEqual(rejected.returncode, 0)
-        new = self.channel(fresh, self.root)
+        new = self.channel(fresh.partition('.')[0], self.root)
         self.assertEqual(self.sftp(new, struct.pack('>BI', 1, 3))[0], 2)
         self.assertEqual(self.stat_packet(new, self.root), 105)
         third.communicate(timeout=5)
         self.assertNotEqual(new.wait(timeout=4), 0)
 
+    def test_window_receipts_reconnect_and_revoke_only_the_dead_window(self):
+        first, ticket = self.window(self.root)
+        second, sibling = self.window(self.root)
+        key = hashlib.sha256(ticket.encode()).hexdigest()
+
+        def watch():
+            remote = ['cvm-watch-v1:' + key, self.account.pw_name, self.account.pw_dir]
+            return self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(remote))
+
+        def connected():
+            channel = watch()
+            with selectors.DefaultSelector() as ready:
+                ready.register(channel.stdout, selectors.EVENT_READ)
+                self.assertTrue(ready.select(5))
+            self.assertEqual(channel.stdout.readline(), ('live ' + key + '\n').encode())
+            return channel
+
+        # Dropping the receipt transport must not revoke the Mac lease.
+        self.assertEqual(connected().communicate(timeout=5), (b'', b''))
+        monitor = connected()
+        self.assertEqual(gate.authorized(ticket, self.state), self.root)
+        tool = launcher.tool_ticket(ticket)
+        self.assertEqual(gate.authorized(tool, self.state), self.root)
+        for candidate in (tool, tool.partition('.')[0], tool[2:].partition('.')[0]):
+            with self.assertRaises(ValueError):
+                gate.authorization(candidate, self.state, sftp=True)
+        first.kill()
+        first.wait(timeout=4)
+        for receipt in (monitor, watch()):
+            self.assertEqual(receipt.wait(timeout=5), 0)
+            self.assertEqual(receipt.communicate(), (('closed ' + key + '\n').encode(), b''))
+        for stale in (ticket, ticket.partition('.')[0], tool):
+            rejected = self.channel(stale, self.root, 'print("bad")')
+            self.assertFalse(rejected.communicate(timeout=5)[0])
+            self.assertNotEqual(rejected.returncode, 0)
+        rejected = self.channel(ticket, self.root)
+        self.assertFalse(rejected.communicate(timeout=5)[0])
+        self.assertNotEqual(rejected.returncode, 0)
+        write = self.channel(launcher.tool_ticket(sibling), self.root, 'open("sample","w").write("ok")')
+        write.communicate(timeout=5)
+        self.assertEqual((self.root / 'sample').read_text(), 'ok')
+        server = self.channel(sibling.partition('.')[0], self.root)
+        self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
+        self.assertEqual(self.stat_packet(server, self.root / 'sample'), 105)
+        second.communicate(timeout=4)
+        self.assertNotEqual(server.wait(timeout=4), 0)
+
+    def test_real_window_loss_notifies_vps_waiter_without_touching_sibling(self):
+        # Use real leases, kqueue, a dedicated control pipe and an actual
+        # disposable target. Replace only SSH and Linux's pidfd on macOS.
+        first, ticket = self.window(self.root)
+        second, sibling = self.window(self.root)
+        key = hashlib.sha256(ticket.encode()).hexdigest()
+        startup, client = socket.socketpair()
+        reader, writer = os.pipe()
+        popen = subprocess.Popen
+        remote = ['cvm-watch-v1:' + key, self.account.pw_name, self.account.pw_dir]
+
+        def bridge(argv, **kwargs):
+            self.assertEqual(argv[1:], ['watch', 'peer', key])
+            return popen([sys.executable, '-I', '-B', '-c',
+                          'import runpy,sys; from pathlib import Path; '
+                          'runpy.run_path(sys.argv[1])["serve"](sys.argv[2],Path(sys.argv[3]))',
+                          gate.__file__, shlex.join(remote), self.state], **kwargs)
+
+        with startup, client, os.fdopen(reader, 'rb'), os.fdopen(writer, 'wb') as hold, \
+                popen(['/bin/sleep', '10'], pass_fds=(writer,)) as target:
+            hold.close()
+            try:
+                def close_window(receipt):
+                    self.assertEqual(receipt, b'1')
+                    client.sendall(b'M')
+                    first.kill()
+                    first.wait(timeout=4)
+
+                def send(fd, sig):
+                    self.assertEqual(fd, reader)
+                    target.send_signal(sig)
+
+                monitor = mock.Mock()
+                monitor.sendall.side_effect = close_window
+                monitor.fileno.return_value = startup.fileno()
+                with mock.patch('subprocess.Popen', side_effect=bridge), \
+                        mock.patch.object(signal, 'pidfd_send_signal', create=True, side_effect=send):
+                    launcher.follow_window(reader, 'peer', key, 'source', monitor)
+                self.assertEqual(target.wait(timeout=3), -signal.SIGTERM)
+                self.assertEqual(gate.authorized(launcher.tool_ticket(sibling), self.state), self.root)
+            finally:
+                if target.poll() is None:
+                    target.kill()
+                second.communicate(timeout=5)
+
     def test_revocation_stops_a_real_guard_and_background_command(self):
         window, token = self.window(self.root)
-        argv = ['cvm-tool-v2:' + token, self.account.pw_name, self.account.pw_dir, str(self.root),
+        second, sibling = self.window(self.root)
+        argv = ['cvm-tool-v2:' + launcher.tool_ticket(token), self.account.pw_name, self.account.pw_dir, str(self.root),
                 bridge.VERIFY + bridge.GUARD, str(self.root), 'sleep 60 & echo $!; wait',
                 'UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
         proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
@@ -462,6 +560,8 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
         self.assertNotEqual(proc.wait(timeout=7), 0)
         with self.assertRaises(ProcessLookupError):
             os.kill(pid, 0)
+        self.assertEqual(gate.authorized(sibling, self.state), self.root)
+        second.communicate(timeout=4)
 
     def test_shared_mount_reuses_live_sftp_and_replaces_killed_generation(self):
         # Only the Linux kernel's mount table and mount commands are simulated.
@@ -541,10 +641,10 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
             out, err = proc.communicate(timeout=6)
             self.assertEqual(out, b'blocked\n', err)
             for code in (None, 'print("bad")'):
-                foreign = self.channel(token, other, code)
+                foreign = self.channel(token.partition('.')[0] if code is None else launcher.tool_ticket(token), other, code)
                 self.assertEqual(foreign.communicate(timeout=6)[0], b'')
                 self.assertNotEqual(foreign.returncode, 0)
-            server = self.channel(token, root)
+            server = self.channel(token.partition('.')[0], root)
             self.assertEqual(self.sftp(server, struct.pack('>BI', 1, 3))[0], 2)
             self.assertEqual(self.stat_packet(server, root / 'data'), 105)
             for path in (other / 'data', root / 'peer/data'):

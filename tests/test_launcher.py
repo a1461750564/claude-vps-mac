@@ -181,7 +181,7 @@ class Main(unittest.TestCase):
                 mock.patch('shutil.which', return_value=mosh), mock.patch('os.getcwd', return_value=CWD), \
                 mock.patch.object(launcher, 'route_status', return_value=('WARN', 'en1')) as route, \
                 mock.patch('subprocess.run', return_value=ready) as run, \
-                mock.patch.object(launcher, 'lease', return_value=nullcontext('a' * 64)) as lease, \
+                mock.patch.object(launcher, 'lease', return_value=nullcontext('a' * 64 + '.' + 'b' * 32)) as lease, \
                 mock.patch('subprocess.call', side_effect=Exec) as client:
             try:
                 with self.assertRaises(Exec):
@@ -192,12 +192,12 @@ class Main(unittest.TestCase):
                 raise
             finally:
                 self.assertEqual(route.call_count, int(probe[0] != 0))
-            lease.assert_called_once_with(CWD, temporary=args in (['--version'], ['-v']))
+            lease.assert_called_once_with(CWD, temporary=args in (['--version'], ['-v']), window=True)
             self.assertTrue(client.call_args.kwargs['close_fds'])
         return run, client.call_args.args[0]
 
     def remote(self, *args):
-        return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--grant', 'a' * 64, '--', *args]
+        return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--grant', 'a' * 64 + '.' + 'b' * 32, '--', *args]
 
     def test_daily_never_switches_to_root_on_ssh_mosh_or_public_fallback(self):
         for options in ({}, {'tty': False}):

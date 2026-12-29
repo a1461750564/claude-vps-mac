@@ -31,9 +31,9 @@ LC_ALL=en_US.UTF-8 /usr/bin/python3 -c 'import locale; print(locale.setlocale(lo
    - `cvm install mac` 和 `cvm upgrade` 都不会代装这两个文件。每台 Mac 各装一次。
    - 在仓库根目录分别运行 `cmp scripts/mac/output_filter.py /Library/ClaudeMac/output_filter.py` 和 `cmp scripts/mac/project_gate.py /Library/ClaudeMac/project_gate.py`，退出码都应为 0。详见[升级与回退](operations.md#v150-mac-回传脱敏)。
 2. 为当前账号配置下节的项目专用公钥。保证同一把密钥没有其他普通授权，VPS 也不保留旧的宽权限回连。检查登录脚本不从项目目录加载代码。安装器不会替你改 SSH 或系统权限。
-3. 从具体目录启动。Mac 按真实路径、卷和目录身份绑定授权。同目录窗口共享一轮授权，不同项目各自隔离。父子目录不能同时授权，也不允许授权整盘、主目录、SSH 配置或启动器所在目录。不要把密钥、外部文件的硬链接或其他卷的挂载点放在项目里，`.gitignore` 不控制访问。
+3. 从具体目录启动。Mac 按真实路径、卷和目录身份绑定授权。同目录窗口共享同一轮 SSHFS 挂载，v1.8.1 为每个窗口单独核对命令和搜索授权。不同项目各自隔离。父子目录不能同时授权，也不允许授权整盘、主目录、SSH 配置或启动器所在目录。不要把密钥、外部文件的硬链接或其他卷的挂载点放在项目里，`.gitignore` 不控制访问。
 
-Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants/`，只有仍由启动器持锁的记录才有效。关掉最后一个窗口后，新请求立即被拒绝，已连接的命令和 SFTP 通道按约 0.2 秒间隔检查并退出。强制结束或重启留下的记录无法重新授权。
+Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants/`，只有仍由启动器持锁的记录才有效。v1.8.1 在启动器退出时唤醒工具守护进程，另有约 0.2 秒的定期复查。一个窗口退出后，它的命令授权失效，其他窗口仍能复用 SFTP。最后一个窗口退出时，Mac 终止这轮 SFTP 通道。磁盘残留记录不能恢复访问。请保留原来的 SSH 强制命令，窗口监听也走这个受限入口。
 
 命令可读系统和开发工具，能在项目内构建、测试、读写及使用 IP 网络。Homebrew 的 `lib` 和 `etc/ca-certificates/cert.pem` 只读，支持 `/opt/homebrew` 和 `/usr/local` 两种前缀。Unix 套接字出站仅放行系统 DNS 的 `/private/var/run/mDNSResponder`，Docker、ssh-agent 等套接字仍禁止。禁止 Apple Events、`open` 和 `osascript`，同时限制 Docker 常用本机 TCP 端口。不要在其他可达 TCP 端口暴露无认证的本机管理服务。
 

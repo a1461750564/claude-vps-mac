@@ -292,7 +292,17 @@ def vps(config, action, data, capture):
         if check_access:
             data = dict(data, project=stack.enter_context(check_directory()))
         if check_access or action in ('probe', 'deep', 'connection'):
-            token = stack.enter_context(launcher_module().lease(data['project'], temporary=True))
+            launcher = launcher_module()
+            if action == 'deep':
+                token = stack.enter_context(launcher.lease(data['project'], temporary=True, window=True))
+                # Two windows share a mount generation. Close only the second,
+                # and send only its non-authorizing fingerprint to the VPS.
+                with launcher.lease(data['project'], temporary=True, window=True) as other:
+                    if token == other or token.partition('.')[0] != other.partition('.')[0]:
+                        raise ValueError('同项目窗口授权未分开或挂载代次不一致。')
+                    data = dict(data, closed_window=digest(other.encode()))
+            else:
+                token = stack.enter_context(launcher.lease(data['project'], temporary=True))
             data = dict(data, _grant=token)
         return subprocess.run(['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                                '-o', 'HostName=' + address, *pinned, daily or alias,
@@ -326,7 +336,7 @@ def check_access(config, shared):
     if not isinstance(result, dict) or result.get('ok') is not True:
         raise ValueError('无法确认目录沙箱和项目权限，未安装。')
     if shared and not exit_monitor(result):
-        print('WARN  VPS 无法打开 pidfd，退出后请用 scripts/cvm sessions 核对挂载。')
+        raise ValueError('VPS 无法打开 pidfd 或发送进程信号，无法回收窗口，未写入。')
 
 
 def install(target, dry_run, adopt, config=None, snapshot=None, prepared=None, revision=None):
@@ -638,6 +648,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         privacy = result.get('privacy')
         if not valid_privacy(privacy):
             raise ValueError('未通过 Mac 动态目录沙箱、开发工具、VPS 文件工具权限、SSHFS 链接或返回脱敏检查。')
+        if result.get('window_cleanup') is not True:
+            raise ValueError('无法确认旧窗口回收和同项目存活窗口读写。')
         for name in private:
             path = project / name
             if path.is_symlink() or not path.is_file() or path.read_text() != 'private-' + token:
@@ -674,7 +686,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
             label = '并发 PreToolUse（pwd / whoami / hostname）' if stage == 'parallel' else stage
             print('INFO  VPS 独立模拟 %s，含进程启动，不含 CLI 调度或工具执行，耗时 ms' % label, *samples)
         print('OK    SSHFS 挂载期间两个 SSH 命令通道同时可用')
-        print('OK    VPS 测试进程退出后，临时项目挂载已自动释放')
+        print('OK    已关闭窗口的 VPS 测试进程已回收，同项目存活窗口读写正常，最后退出后子进程和临时挂载已清理')
         show_memory(result['memory'])
         pid = result['pid']
         if type(pid) is not int or pid <= 1:
@@ -846,8 +858,8 @@ def _doctor(deep, sample):
             rows.append(('OK', 'VPS 时钟与语言', '时钟同步，系统与 Claude 用户配置一致 %s %s' %
                          (env['TZ'], env['LANG'])))
             rows.append(('OK', 'VPS 项目隔离', '普通账号打开 FUSE，SSHFS 支持链接保护，临时项目隔离读写通过'))
-            rows.append(('OK' if pidfd else ('FAIL' if deep else 'WARN'), 'VPS 退出监听',
-                         '可以打开 pidfd' if pidfd else '无法打开 pidfd，退出后请用 scripts/cvm sessions 核对挂载。'))
+            rows.append(('OK' if pidfd else 'FAIL', 'VPS 退出监听',
+                         'pidfd 及信号检查通过' if pidfd else '无法打开 pidfd 或发送进程信号，无法启动项目会话。'))
         except (OSError, ValueError, subprocess.TimeoutExpired) as error:
             detail = str(error) if isinstance(error, ValueError) else type(error).__name__
             rows.append(('FAIL', 'VPS 运行环境', detail + ' 请核对 docs/setup-vps.md 第 1、2 节。'))
@@ -887,9 +899,7 @@ def _doctor(deep, sample):
                 raise ValueError('体检期间安装文件、记录或启动器配置已变化，请重新运行 doctor --deep。')
             previous.update(deep_cli=cli, deep_deployment=pair, deep_privacy=privacy,
                             deep_at=datetime.datetime.now(datetime.timezone.utc).strftime('%Y-%m-%d %H:%M:%S'))
-        if not pidfd:
-            print('WARN  无法确认退出后自动卸载，暂不显示上次深度体检结果。')
-        elif all(level == 'OK' for level, name, _ in rows if name in tracked or name in repository):
+        if all(level == 'OK' for level, name, _ in rows if name in tracked or name in repository):
             show_deep_result(previous, cli, pair)
         else:
             print('WARN  安装文件、记录或 Hook 注册尚未通过核对，暂不显示上次深度体检结果。')

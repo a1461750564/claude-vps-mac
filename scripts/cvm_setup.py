@@ -125,7 +125,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         raise ValueError('VPS 缺少退出监听检查结果，请重新预检。')
     print('普通账号打开 FUSE，SSHFS 支持链接保护，临时项目隔离读写通过。')
     if not facts['pidfd']:
-        print('WARN  VPS 无法打开 pidfd，退出后请用 scripts/cvm sessions 核对挂载。')
+        raise ValueError('VPS 无法打开 pidfd 或发送进程信号，无法回收窗口，未写入。')
     env = facts['env']
     print('Debian 12 %s，内存 %d MiB，/ 和 /home/claude 可用空间分别为 %d、%d MiB。' %
           (facts['arch'], facts['memory'], *facts['free']))

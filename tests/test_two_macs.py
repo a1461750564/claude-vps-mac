@@ -92,6 +92,22 @@ class TwoMacs(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, '尚未登记'):
             self.bind(1)
 
+    def test_window_watch_pins_original_source_without_grant_or_shared_master(self):
+        for i, alias in enumerate(ALIASES):
+            peer = self.bind(i)
+            with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]):
+                key = 'f' * 64
+                command = self.execute('watch', peer, key)
+                self.assertEqual(command[-2], alias)
+                self.assertEqual(shlex.split(command[-1]), ['cvm-watch-v1:' + key, 'same', '/Users/same'])
+                self.assertIn('ControlPath=none', command)
+                self.assertIn('ControlPersist=no', command)
+                self.assertNotIn(os.environ['CVM_GRANT'], str(command))
+                with self.assertRaises(SystemExit):
+                    self.execute('watch', self.bind(1 - i), key)
+                with self.assertRaises(SystemExit):
+                    self.execute('watch', peer, key + '.bad')
+
     def test_bound_ssh_and_sftp_reconnect_use_one_master_per_mac(self):
         for i, alias in enumerate(ALIASES):
             peer = self.bind(i)
@@ -102,6 +118,14 @@ class TwoMacs(unittest.TestCase):
                 self.assertEqual(shell[-2], alias)
                 self.assertEqual(sftp[-2], alias)
                 self.assertEqual(shlex.split(sftp[-1]), ['cvm-sftp-v2:' + 'd' * 64, 'same', '/Users/same', PROJECT])
+                ticket = launcher.tool_ticket('d' * 64 + '.' + 'a' * 32)
+                with mock.patch.dict(os.environ, CVM_GRANT=ticket, CVM_SESSION_ID='window'):
+                    argv = self.execute('exec', PROJECT, 'pwd')
+                    self.assertIn('ControlMaster=no', argv)
+                    self.assertNotIn('d' * 64, argv[-1])
+                    self.assertIn(ticket, argv[-1])
+                    with self.assertRaises(SystemExit):
+                        self.execute('sftp')
                 for argv in (shell, sftp):
                     self.assertIn('ControlPath=~/.ssh/cvm-' + 'ab'[i] + '-%C', argv)
                 with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1-i]), self.assertRaises(SystemExit):
@@ -202,7 +226,7 @@ class TwoMacs(unittest.TestCase):
                 launcher.release_idle_mounts(self.control, session, peer)
                 self.assertEqual(run.call_count, 1)
             self.assertTrue((self.control / 'mounts' / (session.name + '.lock')).is_file())
-            with mock.patch('sys.argv', ['claude-mac', '--mac-project', PROJECT, '--grant', 'd' * 64, '--', '-c']), \
+            with mock.patch('sys.argv', ['claude-mac', '--mac-project', PROJECT, '--grant', 'd' * 64 + '.' + 'f' * 32, '--', '-c']), \
                     mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), mock.patch('os.geteuid', return_value=1000), \
                     mock.patch.object(launcher, 'check_routing', return_value='Bash|Monitor'), \
                     mock.patch.object(launcher, 'private_projects'), mock.patch.object(launcher, 'watch_exit'), \
@@ -214,7 +238,7 @@ class TwoMacs(unittest.TestCase):
             root, argv, env = launch.call_args.args
             self.assertEqual(root, self.control)
             self.assertEqual(argv[1:], ['--append-system-prompt', '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。', '-c'])
-            self.assertEqual(launch.call_args.kwargs, {'peer': peer})
+            self.assertEqual(launch.call_args.kwargs, {'peer': peer, 'monitor': mock.ANY})
             self.assertEqual(env['MAC_PROJECT_PEER'], self.session(peer)['MAC_PROJECT_PEER'])
             self.assertRegex(env['MAC_PROJECT_PEER'], '^[0-9a-f]{64}$')
             self.assertNotIn(peer, str(env))
@@ -286,7 +310,7 @@ class TwoMacs(unittest.TestCase):
 
         with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]), \
                 mock.patch.multiple(checks, HOME=self.home, SSH_CONFIG_DIR=config,
-                                    verified=lambda *_: True, concurrent_channels=channels), \
+                                    verified=lambda *_: True, concurrent_channels=channels, check_window_cleanup=mock.DEFAULT) as extra, \
                 mock.patch.object(checks, 'check_sshfs_links') as links, \
                 mock.patch.object(checks, 'private_ssh_probe') as probe, \
                 mock.patch.object(checks, 'invoke', side_effect=[peer, '2.1.358', 'Bash|Monitor onFailure=block']), \
@@ -298,6 +322,8 @@ class TwoMacs(unittest.TestCase):
                 mock.patch('runpy.run_path', return_value=vars(launcher)):
             result = checks.deep(dict(peer=peer, project=project, token=token, checksums={}, cli='2.1.358', environment={}))
         self.assertIs(result['ssh_config_d'], True)
+        extra['check_window_cleanup'].assert_called_once()
+        self.assertTrue(result['window_cleanup'])
         self.assertIs(result['privacy']['vps_limits_off'], True)
         self.assertIs(result['privacy']['symlinks'], True)
         links.assert_called_once_with(session, token)

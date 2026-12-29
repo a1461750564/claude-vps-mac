@@ -372,13 +372,26 @@ finish(child.returncode if child.returncode >= 0 else 128 - child.returncode, fl
 def main(proposed=None):
     action = sys.argv[1] if len(sys.argv) > 1 else None
     args = sys.argv[2:]
+    if action == 'watch':
+        # Revalidate the original sshd source and the pinned device on every
+        # reconnect. The digest can only observe one window, never run tools.
+        user, home, identity = registration()
+        if len(args) != 2 or args[0] != identity or not re.fullmatch('[0-9a-f]{64}', args[1]):
+            raise SystemExit('无法确认窗口监听的 Mac 身份。')
+        slot = peer_slot(identity)
+        # Do not consume another tool slot on the shared MaxSessions budget.
+        ssh = ssh_options('')
+        remote = shlex.join(['cvm-watch-v1:' + args[1], user, home])
+        os.execv(SSH[0], [ssh[0], '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'ControlPersist=no',
+                          '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
+                          *ssh[1:], ALIASES[slot], remote])
     token = os.environ.get('CVM_GRANT', '')
-    if not re.fullmatch('[0-9a-f]{64}', token):
+    if not re.fullmatch(r'[0-9a-f]{64}|(?:w-)?[0-9a-f]{64}\.[0-9a-f]{32}', token):
         raise SystemExit('缺少 Mac 目录授权，请从 Mac 项目目录重新启动。')
     if action == 'sftp':
         # sshfs invokes this transport again on reconnect. Ignore its SSH argv,
         # recheck the original binding and request the project's restricted SFTP transport.
-        if not re.fullmatch('[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
+        if '.' in token or not re.fullmatch('[0-9a-f]{64}', os.environ.get('MAC_PROJECT_PEER', '')):
             raise SystemExit('SSHFS 缺少项目会话身份。')
         project = os.environ.get('MAC_PROJECT_DIR', '')
         if not project.startswith('/'):
@@ -406,7 +419,12 @@ def main(proposed=None):
     protocol = 'cvm-search-v3' if action == 'search' else 'cvm-tool-v2'
     remote = shlex.join([protocol + ':' + token, user, home, project if len(args) > 1 else '', program, *args])
     slot = peer_slot(identity)
-    os.execv(SSH[0], [*ssh_options(slot), ALIASES[slot], remote])
+    # Reuse the host's master, but never start a shared persistent master
+    # inside a window's disposable private mount namespace.
+    options = ssh_options(slot)
+    if os.environ.get('CVM_SESSION_ID'):
+        options += ['-o', 'ControlMaster=no', '-o', 'ControlPersist=no']
+    os.execv(SSH[0], [*options, ALIASES[slot], remote])
 
 
 if __name__ == '__main__':
