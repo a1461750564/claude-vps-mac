@@ -73,7 +73,8 @@ class Plan(unittest.TestCase):
 
     def test_commit_messages_are_not_paths(self):
         message = MOUNT + '/file\nsecond ' + MOUNT
-        args = CLI + ['commit', '-am', message, '--message=' + message, '-m', '/other', '--', MOUNT + '/file']
+        args = CLI + ['commit', '-am', message, '--message=' + message, '-qm', message,
+                      '-m', '/other', '--', MOUNT + '/file']
         _, line, _ = plan(args)
         self.assertEqual(remote(line)[1], args[:-1] + [PROJECT + '/file'])
 

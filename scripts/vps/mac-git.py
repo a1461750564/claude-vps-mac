@@ -70,10 +70,10 @@ def plan(project, mount, cwd, args, environ):
                 continue
             if arg == '--':
                 options = False
-            elif arg in ('-m', '-am', '--message'):
+            elif arg == '--message' or re.fullmatch(r'-[aipqsvno]*m', arg):
                 message = True
                 continue
-            elif arg.startswith(('-m', '-am', '--message=')):
+            elif arg.startswith('--message=') or re.match(r'-[aipqsvno]*m', arg):
                 continue
         for value in (arg, arg.partition('=')[2]):
             if value.startswith('/') and value != '/dev/null' and not inside(value):

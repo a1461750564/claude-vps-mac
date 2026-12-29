@@ -267,6 +267,53 @@ class Guard(unittest.TestCase):
         result = subprocess.run(self.guard('cat'), input='hello\n', capture_output=True, text=True, timeout=20)
         self.assertEqual(result.stdout, 'hello\n')
 
+    def test_native_stderr_handles_split_paths_without_rewriting_stdout(self):
+        root = Path(self.directory.name).resolve() / 'Café "test"'
+        root.mkdir()
+        raw = str(root) + '/src/file'
+        script = r"""
+import os,sys,unicodedata
+path = sys.argv[1]
+os.write(1, path.encode() + b'\0\xff\n')
+for form in ('NFC', 'NFD'):
+    for byte in ('error: ' + unicodedata.normalize(form, path) + '\n').encode():
+        os.write(2, bytes([byte]))
+    quoted = unicodedata.normalize(form, path).encode().replace(b'"', b'\\"')
+    os.write(2, b'error: ' + b''.join(b'\\%03o' % c if c >= 128 else bytes([c]) for c in quoted) + b'\n')
+os.write(2,b'/Users/synthetic/dev/.ssh/config\r\n' + b'a' * 70000 + b'/Users/synthetic/tmp\n')
+os.write(2,b'fatal: /Volumes/Example/src')
+sys.exit(17)
+"""
+        command = 'exec ' + shlex.join(['env', sys.executable, '-I', '-B', '-c', script, raw])
+        result = subprocess.run(self.guard(command), cwd=root, capture_output=True, timeout=10)
+        self.assertEqual(result.returncode, 17)
+        self.assertEqual(result.stdout, raw.encode() + b'\0\xff\n')
+        self.assertEqual(result.stderr, b'error: [project]/src/file\n' * 4 +
+                         b'[local]/dev/.ssh/config\r\n[diagnostic too long]\nfatal: [local]/src')
+
+    @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
+    def test_deep_validates_real_git_commit_and_native_diagnostics_locally(self):
+        root = Path(self.directory.name).resolve() / '项目 空格'
+        root.mkdir()
+        mount = Path('/virtual/temporary-mount')
+        git = load('scripts/vps/mac-git.py', 'probe_git')
+        rg = load('scripts/vps/mac-rg.py', 'probe_rg')
+        runner = load('scripts/vps/mac-run.py', 'probe_run')
+        call = subprocess.run
+        def transport(argv, **kw):
+            if argv[0] == checks.RUN:
+                cwd, script = runner.plan(str(root), str(mount), str(mount), argv[1])
+            else:
+                tool = git if Path(argv[0]).name == 'git' else rg
+                cwd, script, _ = tool.plan(str(root), str(mount), str(mount), argv[1:], {})
+            command = self.guard(script)
+            command[-2] = cwd
+            return call(command, cwd=root, **kw)
+        env = dict(HOME=str(root), PATH=os.environ['PATH'], MAC_PROJECT_DIR=str(root))
+        with mock.patch('subprocess.run', side_effect=transport):
+            checks.check_git_and_rg(mount, env)
+        self.assertEqual((root / 'cvm-message/sample').read_text(), 'sample')
+
     def test_routed_output_is_filtered_before_ssh_even_on_failure(self):
         raw = 'worker {"email":"demo@example.invalid","access_token":"synthetic","order":123456}'
         masked = 'worker {"email":"[email]","access_token":"[redacted]","order":123456}'

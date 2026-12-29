@@ -45,55 +45,86 @@ def check_nested_shell(command, mount):
 
 
 def commit_message_spans(command):
-    """Recognize literal git commit messages, without parsing any script bodies."""
+    """Protect only literal message arguments of an actual Git subcommand."""
     if 'commit' not in command or 'git' not in command:
         return []
-    if '<<' in command:
-        # Only a quoted, literal cat heredoc in a verified message argument.
-        # Never treat a bash/python heredoc or an expanding body as prose.
-        start = re.search(r"""(?<=[ \t])"\$\(cat[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\n""", command)
-        if not start or '<<' in command[:start.start()]:
-            return []
-        end = command.find('\n' + start[2] + '\n', start.end() - 1)
-        if end < 0:
-            return []
-        close = end + len(start[2]) + 2
-        if not re.match(r"""\)"(?=\s|$|[;&|])""", command[close:]):
-            return []
-        prefix = command[:start.start()]
-        spans = commit_message_spans(prefix + 'message')
-        if spans and spans[-1][0] == len(prefix):
-            return spans[:-1] + [(len(prefix), close + 2)]
-        return []
-    # Retain the original spelling and quoting of every word. Command
-    # substitution is intentionally outside this simple-command grammar.
-    word = re.compile(r"""(?:[^\s;&|()<>'"\\`]+|'[^']*'|"(?:[^"\\]|\\.)*"|\\.)+""")
-    fields, end = [], 0
-    for token in word.finditer(command):
-        gap = command[end:token.start()]
-        if gap.strip() or '\n' in gap or '$(' in token[0] or '`' in token[0]:
-            return []
-        fields.append(token)
-        end = token.end()
-    if command[end:].strip() or not fields or os.path.basename(fields[0][0]) != 'git':
-        return []
-    i = 1
-    while i < len(fields) and fields[i][0] in ('-c', '-C'):
-        i += 2
-    if i >= len(fields) or fields[i][0] != 'commit':
-        return []
-    spans, message = [], False
-    for token in fields[i+1:]:
-        value = token[0]
-        if message:
-            spans.append(token.span())
-            message = False
-        elif value == '--':
-            break
-        elif value in ('-m', '--message', '-am'):
-            message = True
-        elif value.startswith(('-m', '--message=', '-am')):
-            spans.append(token.span())
+    # Tokenize without unquoting the payload. Never split on punctuation in
+    # quoted words, or interpret text inside a script heredoc as shell commands.
+    word = re.compile(r"""(?:[^\s;&|()<>'"\\`]|'[^']*'|`(?:[^`\\]|\\.)*`|"(?:[^"\\]|\\.)*"|\\.)+""", re.S)
+    note = re.compile(r"""\x22\$\(cat[ \t]+<<[ \t]*(['"])(\w+)\1[ \t]*\n""")
+    fields, spans = [], []
+
+    def collect():
+        i = 0
+        while i < len(fields) and re.match(r'(?:[A-Za-z_]\w*=|(?:env|command|exec|if|then|else|do|\{)$)', fields[i][0]):
+            i += 1
+        if i == len(fields) or os.path.basename(fields[i][0]) != 'git':
+            return
+        i += 1
+        while i < len(fields) and fields[i][0].startswith('-'):
+            i += 2 if fields[i][0] in ('-c', '-C', '--git-dir', '--work-tree', '--namespace') else 1
+        if i >= len(fields) or fields[i][0] != 'commit':
+            return
+        message = False
+        for value, left, right in fields[i+1:]:
+            if not message and value == '--':
+                break
+            flag = re.match(r'^-[aipqsvno]*m', value)
+            if not message and (value == '--message' or flag and flag.end() == len(value)):
+                message = True
+                continue
+            if message or flag or value.startswith('--message='):
+                # Executable substitutions still need their real input paths.
+                if note.match(value) or not re.search(r"\$\(|\x60", re.sub(r"'[^']*'", '', value)):
+                    spans.append((left, right))
+                message = False
+
+    pos = 0
+    while pos < len(command):
+        char = command[pos]
+        if char in ' \t':
+            pos += 1
+        elif command.startswith('\\\n', pos):
+            pos += 2
+        elif command.startswith(('>&', '<&', '&>'), pos):
+            # A file descriptor redirection is not a new command.
+            pos += 2
+        elif char in ';&|()\n':
+            collect()
+            fields.clear()
+            pos += 1
+        elif char == '#':
+            pos = command.find('\n', pos)
+            if pos < 0:
+                break
+        elif command.startswith('<<', pos):
+            # Preserve mapping inside executable heredocs. A quoted cat used
+            # as a message is consumed as a single argument below.
+            collect()
+            fields.clear()
+            here = re.match(r"""<<-?\s*(['"]?)(\w+)\1""", command[pos:])
+            end = here and re.search(r'(?m)^\t*' + re.escape(here[2]) + r'$', command[pos:])
+            if not end:
+                break
+            pos += end.end()
+        elif char in '<>':
+            pos += 1
+        else:
+            start = pos
+            literal = note.match(command, pos)
+            if literal:
+                end = command.find('\n' + literal[2] + '\n', literal.end() - 1)
+                pos = end + len(literal[2]) + 2
+                if end < 0 or not re.match(r'\)"(?=\s|$|[;&|])', command[pos:]):
+                    break
+                pos += 2
+            else:
+                token = word.match(command, pos)
+                if not token:
+                    break
+                pos = token.end()
+            fields.append((command[start:pos], start, pos))
+    collect()
     return spans
 
 
@@ -108,9 +139,15 @@ def map_paths(command, mount, project):
     if messages:
         result, start = [], 0
         for left, right in messages:
-            result.extend((map_paths(command[start:left], mount, project), command[left:right]))
+            result.extend((map_arguments(command[start:left], mount, project, prefix), command[left:right]))
             start = right
-        return ''.join(result) + map_paths(command[start:], mount, project)
+        return ''.join(result) + map_arguments(command[start:], mount, project, prefix)
+    return map_arguments(command, mount, project, prefix)
+
+
+def map_arguments(command, mount, project, prefix):
+    if mount not in command:
+        return command
     if re.fullmatch(r'[\w./-]+', project):
         return prefix.sub(lambda _: project, command)
     check_nested_shell(command, mount)

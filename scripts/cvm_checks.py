@@ -1,6 +1,6 @@
 """VPS-side runtime checks, run as the ordinary Claude user, never as root."""
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import errno
 import fcntl
@@ -77,17 +77,23 @@ def session_report(checksums):
         except SystemExit as error:
             raise ValueError(str(error)) from error
         control = (HOME / 'claude-vps-mac').resolve()
-        sessions = launcher['active_sessions'](control, peer=peer)
-        active = {launcher['project_mount'](control, os.fsencode(row['project']), peer) for row in sessions}
         try:
-            points = {point for point, mount in launcher['mounts']().items()
-                      if launcher['belongs_to'](control, point, mount, peer)}
+            observed = {point: mount for point, mount in launcher['mounts']().items()
+                        if launcher['belongs_to'](control, point, mount, peer)}
+        except OSError:
+            observed = None
+        sessions = launcher['active_sessions'](control, peer=peer, observed=observed)
+        if observed is not None:
+            points = set(observed)
+            active = {launcher['project_mount'](control, os.fsencode(row['project']), peer)
+                      for row in sessions if row.get('state') not in ('previous', 'unknown')}
             # No stat on potentially disconnected SSHFS. Never report another
             # Mac's project paths, grant digests or even its mount count.
             summary = {'total': len(points), 'unmatched': len(points - active),
                        'missing': len(active - points)}
-        except OSError:
-            pass
+        else:
+            for row in sessions:
+                row['state'] = 'unknown'
     return {'sessions': sessions, 'mounts': summary, 'memory': memory()}
 
 
@@ -187,6 +193,35 @@ def check_project_tools(session, token, env):
     check(visible == token, 'rg 保护文件过滤或公开模板读取失败。')
     check_mac_files(env, token)
     check_private_files(session, token)
+
+
+def check_git_and_rg(session, env):
+    """Verify stored bytes through native Git, independent of Bash display filtering."""
+    env = dict(env, CVM_REQUIRE_MAC_ROUTE='1')
+    git, rg = str(WRAPPERS / 'git'), str(WRAPPERS / 'rg')
+    message = 'keep ' + str(session / 'source.txt') + ' && notes'
+    script = """set -e
+mkdir cvm-message
+cd cvm-message
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_DIR=.git GIT_WORK_TREE=.
+export GIT_AUTHOR_NAME=Tester GIT_COMMITTER_NAME=Tester
+export GIT_AUTHOR_EMAIL=test@example.invalid GIT_COMMITTER_EMAIL=test@example.invalid
+git init -q --template=
+printf sample > %s
+git add -- sample && git -c core.hooksPath=/dev/null commit -qm %s -m %s
+""" % (shlex.quote(str(session / 'cvm-message/sample')), shlex.quote(message), shlex.quote(message))
+    invoke([RUN, script], env=env)
+    check(invoke([git, '-C', 'cvm-message', 'log', '-1', '--format=%B'], env=env) == message + '\n\n' + message,
+          'Git 复合命令改写了临时仓库提交说明。')
+    absent = str(session / 'missing-probe')
+    for argv, code in (([git, '--git-dir=' + absent, 'rev-parse', '--show-toplevel'], 128),
+                       ([rg, '--no-config', 'needle', absent], 2)):
+        result = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, capture_output=True, timeout=25)
+        check(result.returncode == code and not result.stdout
+              and b'[project]/missing-probe' in result.stderr
+              and os.fsencode(env['MAC_PROJECT_DIR']) not in result.stderr
+              and result.stderr.count(b'missing-probe') == result.stderr.count(b'[project]/missing-probe'),
+              '%s 的报错路径保护或退出码不符合预期。' % Path(argv[0]).name)
 
 
 PRIVATE_SAMPLES = ('.env', 'sub/.env.local', 'sub/.npmrc', 'config-link')
@@ -718,6 +753,7 @@ def exercise(project, session, peer, token, environment, hook_commands):
     with ThreadPoolExecutor(max_workers=3) as pool:
         timings['parallel'] = list(pool.map(pre_probe, ('pwd', 'whoami', 'hostname')))
     check_project_tools(session, token, env)
+    check_git_and_rg(session, env)
     privacy['protected_files'] = True
     check_mac_output(env)
     check_live_output(env)
@@ -809,20 +845,62 @@ def check_window_cleanup(launcher, peer, closed, session, source):
                     part = os.read(live.stdout.fileno(), len(expected))
                     check(part and expected.startswith(part), 'Mac 返回了无效窗口标识。')
                     expected = expected[len(part):]
-            # Even on loss of the watch channel the target exits by itself.
-            with subprocess.Popen(['/bin/sleep', '30'], env={}, stdin=subprocess.DEVNULL) as target:
-                try:
-                    fd = os.pidfd_open(target.pid)
+            # Use the actual private mount view and hold an open writable file.
+            # The Mac releases that window only on an explicit live receipt.
+            code = """
+import runpy, select, sys, time
+from pathlib import Path
+runpy.run_path(sys.argv[1])['enter_project'](Path.cwd())
+old = sys.argv[2] == 'old'
+with open('window-probe', 'xb' if old else 'r+b', buffering=0) as handle:
+    if old:
+        handle.write(b'first')
+    elif handle.read() != b'first':
+        sys.exit(1)
+    print('opened', flush=True)
+    if old:
+        time.sleep(60)
+        handle.write(b'late')
+    elif select.select([0], [], [], 65)[0] and sys.stdin.buffer.read(1) == b'w':
+        handle.write(b'-survivor')
+    else:
+        sys.exit(1)
+"""
+            marker = session / 'close-window'
+            probe = session / 'window-probe'
+            def close_window():
+                check(not marker.exists(), '临时窗口关闭标记已存在。')
+                marker.touch(exist_ok=False)
+
+            @contextmanager
+            def start(role):
+                with subprocess.Popen(['/usr/bin/python3', '-I', '-B', '-c', code, LAUNCHER, role],
+                                      cwd=session, env={}, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                      stderr=subprocess.DEVNULL) as job:
                     try:
-                        launcher['follow_window'](fd, peer, closed, os.environ['SSH_CONNECTION'])
+                        with selectors.DefaultSelector() as ready:
+                            ready.register(job.stdout, selectors.EVENT_READ)
+                            check(ready.select(15) and job.stdout.readline(16) == b'opened\n',
+                                  '临时窗口无法在独立挂载视图打开同一文件。')
+                        yield job
                     finally:
-                        os.close(fd)
-                    check(target.wait(timeout=4) == -signal.SIGTERM, '旧窗口未能定向回收 VPS 测试进程。')
+                        if job.poll() is None:
+                            job.kill()
+
+            with start('old') as target, start('other') as other:
+                check(probe.read_bytes() == b'first', '没有读到第一个窗口写入的内容。')
+                fd = os.pidfd_open(target.pid)
+                try:
+                    launcher['follow_window'](fd, peer, closed, os.environ['SSH_CONNECTION'], on_live=close_window)
                 finally:
-                    if target.poll() is None:
-                        target.kill()
+                    os.close(fd)
+                check(target.wait(timeout=4) == -signal.SIGTERM and marker.is_file(),
+                      '旧窗口未能定向回收 VPS 测试进程。')
+                check(launcher['mounts']().get(session) == source, '窗口检查期间临时挂载变化。')
+                other.communicate(input=b'w', timeout=10)
+                check(other.returncode == 0, '另一窗口的文件句柄已失效。')
+            check(probe.read_bytes() == b'first-survivor', '存活窗口未能继续读写同一文件。')
             check(live.poll() is None, '旧窗口退出时，同项目监听通道被中断。')
-            check(launcher['mounts']().get(session) == source, '窗口检查期间临时挂载变化。')
         finally:
             if live.poll() is None:
                 live.kill()

@@ -27,6 +27,7 @@ bridge = load('scripts/vps/mac-project.py', 'gate_bridge')
 launcher = load('scripts/vps/claude-mac.py', 'gate_launcher')
 checks = load('scripts/cvm_checks.py', 'gate_checks')
 mac_rg = load('scripts/vps/mac-rg.py', 'gate_rg')
+mac_git = load('scripts/vps/mac-git.py', 'gate_git')
 mac_run = load('scripts/vps/mac-run.py', 'gate_run')
 hook = load('scripts/vps/route-bash-hook.py', 'gate_hook')
 
@@ -1232,9 +1233,13 @@ printf keep > "$TMPDIR/marker"
             original_run, original_popen = subprocess.run, subprocess.Popen
 
             def local_transport(argv, start=original_run, **kwargs):
-                self.assertEqual(argv[0], checks.RUN)
-                _, script = mac_run.plan(str(project), '/mount', '/mount', argv[1])
-                search = argv[1].startswith('cat ') and not re.search(r'[;&|()\n]+', argv[1])
+                if argv[0] == checks.RUN:
+                    _, script = mac_run.plan(str(project), '/mount', '/mount', argv[1])
+                    search = argv[1].startswith('cat ') and not re.search(r'[;&|()\n]+', argv[1])
+                else:
+                    tool = {'git': mac_git, 'rg': mac_rg}[Path(argv[0]).name]
+                    _, script, _ = tool.plan(str(project), '/mount', '/mount', argv[1:], {})
+                    search = tool is mac_rg
                 action = 'cvm-search-v3' if search else 'cvm-tool-v2'
                 request = [action + ':' + token, self.account.pw_name, self.account.pw_dir, str(project),
                            bridge.VERIFY + bridge.GUARD, str(project), script,
@@ -1249,6 +1254,7 @@ printf keep > "$TMPDIR/marker"
                 checks.check_tool_environment({}, dict(TZ='America/Los_Angeles', LANG='en_US.UTF-8',
                                                        LC_ALL='en_US.UTF-8', LANGUAGE='en_US:en'))
                 checks.check_mac_output({})
+                checks.check_git_and_rg(Path('/mount'), {'MAC_PROJECT_DIR': str(project)})
             with mock.patch.object(checks.subprocess, 'Popen',
                                    side_effect=lambda *a, **kw: local_transport(*a, start=original_popen, **kw)):
                 checks.check_live_output({})

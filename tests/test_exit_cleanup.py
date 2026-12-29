@@ -42,6 +42,47 @@ class ExitCleanup(unittest.TestCase):
     def release(self):
         return launcher.release_idle_mount(self.control, self.point, self.source, PEER, on_exit=True)
 
+    def test_deep_two_live_handles_close_only_one_and_check_generation(self):
+        # Execute both real file holders. Only the namespace, SSH watch and Linux
+        # pidfd transport are replaced on the local test host.
+        entry = self.control / 'entry'
+        entry.write_text('def enter_project(point):\n    assert point.name == %r\n' % self.point.name)
+        watch = self.control / 'watch'
+        watch.write_text('#!/bin/sh\necho "live $3"\nread line\n')
+        watch.chmod(0o700)
+        probe = self.point / 'window-probe'
+        marker = self.point / 'close-window'
+        handles = {}
+
+        def handle(pid):
+            fd = os.open(os.devnull, os.O_RDONLY)
+            handles[fd] = pid
+            return fd
+
+        def follow(fd, peer, closed, connection, on_live):
+            self.assertEqual(probe.read_bytes(), b'first')
+            self.assertFalse(marker.exists())
+            self.assertEqual((peer, closed, connection), (PEER, 'e' * 64, 'test'))
+            on_live()
+            self.assertTrue(marker.is_file())
+            os.kill(handles.pop(fd), signal.SIGTERM)
+
+        with mock.patch.multiple(checks, LAUNCHER=str(entry), BRIDGE=str(watch)), \
+                mock.patch.dict(os.environ, CVM_GRANT=TICKET, SSH_CONNECTION='test'), \
+                mock.patch.object(os, 'pidfd_open', create=True, side_effect=handle):
+            for current in (True, False):
+                table = {self.point: self.source} if current else {}
+                module = dict(vars(launcher), mounts=lambda: table, follow_window=follow)
+                if current:
+                    checks.check_window_cleanup(module, PEER, 'e' * 64, self.point, self.source)
+                    self.assertEqual(probe.read_bytes(), b'first-survivor')
+                else:
+                    with self.assertRaisesRegex(ValueError, '挂载变化'):
+                        checks.check_window_cleanup(module, PEER, 'e' * 64, self.point, self.source)
+                    self.assertEqual(probe.read_bytes(), b'first')
+                probe.unlink()
+                marker.unlink()
+
     def test_only_exact_successful_receipts_can_confirm_close(self):
         reader, writer = os.pipe()
         self.addCleanup(os.close, reader)
@@ -243,6 +284,52 @@ os.execv(sys.executable, [sys.executable, '-I', '-S', '-c', 'pass'])
             self.assertEqual([call.args[0] for call in unmount.call_args_list],
                              [['/usr/bin/fusermount3', '-u', str(self.point)]] * 3)
 
+    def test_exit_retries_short_maintenance_then_busy_without_holding_locks(self):
+        fd = os.open(self.control, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        def paused(delay):
+            if delay == .1:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            else:
+                # Both the global directory and mount lock must be available.
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                fcntl.flock(fd, fcntl.LOCK_UN)
+                with self.lock.open('a') as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        table = {self.point: self.source}
+        with mock.patch('signal.alarm'), mock.patch('time.sleep', side_effect=paused) as sleep, \
+                mock.patch.object(launcher, 'exited', return_value=True), \
+                mock.patch.object(launcher, 'mounts', side_effect=[table, table, {}]), \
+                mock.patch('subprocess.run', side_effect=[subprocess.CompletedProcess([], 1, stderr=b'target is busy'),
+                                                         subprocess.CompletedProcess([], 0)]) as unmount:
+            self.assertTrue(launcher.wait_for_exit(4, self.control, self.point, self.source, PEER))
+            self.assertEqual(sleep.call_args_list, [mock.call(.1), mock.call(.2)])
+            self.assertEqual([c.args[0] for c in unmount.call_args_list],
+                             [['/usr/bin/fusermount3', '-u', str(self.point)]] * 2)
+
+    def test_retry_rechecks_new_generation_sibling_and_unknown_status(self):
+        original = {self.point: self.source}
+        replacement = {self.point: ('fuse.sshfs', launcher.grant_source(self.point.name, PEER, b'f' * 64))}
+        for busy, table in ((False, replacement), (True, original), (PermissionError(), original)):
+            with self.subTest(busy=busy), mock.patch('signal.alarm'), mock.patch('time.sleep'), \
+                    mock.patch.object(launcher, 'exited', return_value=True), \
+                    mock.patch.object(launcher, 'mounts', side_effect=[original, table]), \
+                    mock.patch.object(launcher, 'project_busy', side_effect=[False, busy]), \
+                    mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 1, stderr=b'busy')) as unmount:
+                self.assertFalse(launcher.wait_for_exit(4, self.control, self.point, self.source, PEER))
+                unmount.assert_called_once()
+
+    def test_permanent_maintenance_contention_is_bounded_and_does_not_change_startup(self):
+        with mock.patch('signal.alarm'), mock.patch('time.sleep'), \
+                mock.patch.object(launcher, 'exited', return_value=True), \
+                mock.patch.object(launcher, 'lock_startup', side_effect=BlockingIOError) as lock, \
+                mock.patch.object(launcher, 'release_idle_mount') as release:
+            self.assertFalse(launcher.wait_for_exit(4, self.control, self.point, self.source, PEER))
+            self.assertEqual(lock.call_count, 6)
+            release.assert_not_called()
+
     def test_no_pidfd_warns_without_changing_mount_or_cli(self):
         with mock.patch.object(os, 'pidfd_open', create=True, side_effect=PermissionError), \
                 mock.patch('subprocess.run') as run, mock.patch('sys.stderr', new_callable=io.StringIO) as stderr:
@@ -286,7 +373,7 @@ os.execv(sys.executable, [sys.executable, '-I', '-S', '-c', 'pass'])
         (folder / 'stat').write_text('14 (cli (test)) Z 1 2')
         self.assertEqual(launcher.active_sessions(self.control, proc, peer=PEER, source=self.source[1]), [])
 
-    def test_stale_mosh_session_counts_for_status_but_not_for_new_generation(self):
+    def test_stale_mosh_session_remains_registered_but_does_not_block_new_generation(self):
         proc = self.control / 'proc'
         folder = proc / '19'
         folder.mkdir(parents=True)
@@ -305,6 +392,11 @@ os.execv(sys.executable, [sys.executable, '-I', '-S', '-c', 'pass'])
                                  [dict(pid=19, project=PROJECT)])
                 self.assertEqual(bool(launcher.active_sessions(self.control, proc, peer=PEER,
                                                               source=self.source[1])), busy)
+                row, = launcher.active_sessions(self.control, proc, peer=PEER, observed={self.point: self.source})
+                expected = 'previous' if not busy else 'current' if grants == [launcher.tool_ticket(TICKET)] else 'unknown'
+                self.assertEqual(row['state'], expected)
+                row, = launcher.active_sessions(self.control, proc, peer=PEER, observed={})
+                self.assertEqual(row['state'], 'missing')
 
     def test_denied_environ_only_allows_release_after_confirmed_exit(self):
         proc = self.control / 'proc'

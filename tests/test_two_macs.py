@@ -1,6 +1,7 @@
 """Exercise two simultaneous local tool chains. Only ssh -G touches OpenSSH."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
+import io
 import hashlib
 import json
 import os
@@ -280,7 +281,8 @@ class TwoMacs(unittest.TestCase):
                 self.assertEqual(report['sessions'], [])
                 self.assertEqual(report['mounts'], dict(total=1, unmatched=1, missing=0))
                 self.assertNotIn(peer, str(report))
-                sessions.assert_called_once_with(self.control, peer=peer)
+                sessions.assert_called_once_with(self.control, peer=peer, observed=mock.ANY)
+                self.assertEqual(len(sessions.call_args.kwargs['observed']), 1)
             with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[i]), \
                     mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True), \
                     mock.patch('runpy.run_path', side_effect=[vars(launcher), vars(bridge)] * 3), \
@@ -290,6 +292,52 @@ class TwoMacs(unittest.TestCase):
                 self.assertEqual(checks.session_report({})['mounts'], dict(total=1, unmatched=0, missing=0))
                 self.assertEqual(checks.session_report({})['mounts'], dict(total=0, unmatched=0, missing=1))
                 self.assertIsNone(checks.session_report({})['mounts'])
+
+    def test_report_matches_mount_generation_and_individual_live_windows(self):
+        gate = load('scripts/mac/project_gate.py', 'local_report')
+        proc, state = self.home / 'proc', self.home / 'leases'
+        state.mkdir(mode=0o700)
+        peer = self.bind(1)
+        records = launcher.device_control(self.control, peer) / 'session-pids'
+        records.mkdir(parents=True)
+        point = launcher.project_mount(self.control, PROJECT.encode(), peer)
+        source = ('fuse.sshfs', launcher.mount_source(point.name, peer))
+        lease = state / 'current.lease'
+        lease.write_text(json.dumps(dict(root=[PROJECT, 1, 2], window='1' * 32, token='d' * 64)))
+        for pid, token, label in [(31, 'd', '1'), (32, 'd', '2'), (33, 'c', '3')]:
+            marker = str(pid) + '-' + 'a' * 32
+            (records / marker).touch()
+            folder = proc / str(pid)
+            folder.mkdir(parents=True)
+            fields = dict(CVM_SESSION_ID=marker, MAC_PROJECT_DIR=PROJECT, MAC_PROJECT_MOUNT=str(point),
+                          CVM_GRANT=launcher.tool_ticket(token * 64 + '.' + label * 32))
+            (folder / 'environ').write_bytes(b'\0'.join((k+'='+v).encode() for k,v in fields.items()))
+        module = dict(vars(launcher), mounts=lambda: {point: source},
+                      active_sessions=lambda control, **kw: launcher.active_sessions(control, proc, **kw))
+        with mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]), \
+                mock.patch.multiple(checks, HOME=self.home, verified=lambda *_: True), \
+                mock.patch('runpy.run_path', side_effect=[module, vars(bridge)]):
+            report = checks.session_report({})
+        self.assertEqual([row['state'] for row in report['sessions']], ['current', 'current', 'previous'])
+        self.assertNotIn('d' * 64, str(report))
+        self.assertNotIn(source[1], str(report))
+        with lease.open('r') as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            windows = cvm.live_windows(dict(vars(gate), STATE=state))
+        with mock.patch.object(cvm, 'live_windows', return_value=windows), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertTrue(cvm.show_sessions(report))
+        self.assertIn('共 1 个会话', out.getvalue())
+        self.assertIn('旧窗口待退出', out.getvalue())
+        self.assertIn('PID 32, 33', out.getvalue())
+        self.assertNotIn('冲突', out.getvalue())
+        self.assertNotIn(report['sessions'][0]['window'], out.getvalue())
+        self.assertEqual(cvm.live_windows(dict(vars(gate), STATE=state)), set())
+        self.assertTrue(lease.exists())
+        with mock.patch.object(cvm, 'live_windows', return_value=None), \
+                mock.patch('sys.stdout', new_callable=io.StringIO) as out:
+            self.assertFalse(cvm.show_sessions(report))
+        self.assertIn('窗口授权无法核实', out.getvalue())
 
     def test_deep_uses_b_for_mount_parallel_commands_and_cleanup(self):
         peer = self.bind(1)

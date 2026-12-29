@@ -78,6 +78,41 @@ class Plan(unittest.TestCase):
                 self.assertEqual(argv[-1], project + '/file')
                 self.assertEqual(sum(MOUNT + '/literal' in arg for arg in argv), 2)
 
+    def test_compound_commit_stores_literal_messages_and_maps_only_operands(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve() / "演示 Sam's project"
+            root.mkdir()
+            env = dict(PATH=os.environ['PATH'], HOME=folder, GIT_CONFIG_NOSYSTEM='1',
+                       GIT_CONFIG_GLOBAL='/dev/null', GIT_DIR='.git', GIT_WORK_TREE='.',
+                       GIT_AUTHOR_NAME='Example', GIT_COMMITTER_NAME='Example',
+                       GIT_AUTHOR_EMAIL='dev@example.invalid', GIT_COMMITTER_EMAIL='dev@example.invalid')
+            def shell(command):
+                return subprocess.check_output(['/bin/bash', '-ec', command], cwd=root, env=env, timeout=10)
+            shell('git init -q --template=')
+            note = 'keep ' + MOUNT + '/doc; && git add . | more\nsecond: "text"'
+            for i, option in enumerate(('-m ', '--message=', '-am ', '-qm ')):
+                with self.subTest(option=option):
+                    raw = ("printf %s > @/file && git add @/file && \\\n"
+                           "git -c core.hooksPath=/dev/null commit " + option + shlex.quote(note) +
+                           " -m 'body @/path'; git status --short\ncat @/file") % i
+                    command = mac_run.map_paths(raw.replace('@', MOUNT), MOUNT, str(root))
+                    self.assertTrue(shell(command).endswith(str(i).encode()))
+                    self.assertEqual(shell('git log -1 --format=%B').rstrip(),
+                                     (note + '\n\nbody ' + MOUNT + '/path').encode())
+
+    def test_each_commit_in_a_list_is_protected_but_other_strings_still_map(self):
+        raw = ("echo 'git commit -m @/real'; git commit -m '@/one';\n"
+               "git add @/file && git -C @ commit -m \"$(cat <<'MSG'\n@/two\nMSG\n)\" || exit 1")
+        expected = raw.replace('@/real', '/local/real').replace('@/file', '/local/file').replace('-C @', '-C /local')
+        self.assertEqual(mac_run.map_paths(raw.replace('@', MOUNT), MOUNT, '/local'), expected.replace('@', MOUNT))
+
+    def test_descriptor_redirect_and_backticks_do_not_disable_later_commit_protection(self):
+        raw = "echo `pwd`; git commit -m 'first @' 2>&1 -m 'second @'; git -C"
+        raw = raw.replace('@', MOUNT)
+        self.assertEqual(mac_run.map_paths(raw, MOUNT, PROJECT), raw)
+        actual = "git commit -m \"$(cat @/note)\"; cat @/file".replace('@', MOUNT)
+        self.assertEqual(mac_run.map_paths(actual, MOUNT, '/local'), actual.replace(MOUNT, '/local'))
+
     def test_literal_commit_heredoc_does_not_hide_a_following_script(self):
         with tempfile.TemporaryDirectory() as folder:
             project = Path(folder).resolve() / '项目'

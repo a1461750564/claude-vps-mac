@@ -233,9 +233,59 @@ if sys.argv[3:]:
                    GIT_CONFIG_KEY_1='user.useConfigOnly', GIT_CONFIG_VALUE_1='true')
 shell = ['/bin/bash'] if env is None else ['/bin/bash', '--noprofile', '--norc']
 child = None
-# Only mac-run supplies this prelude. Git/rg protocols and SFTP carry raw data.
+# Only mac-run supplies this prelude. The native wrappers use exec env
+# (Git) or exec rg. Their stdout is a byte protocol, including NULs.
 routed = script.startswith('export MAC_PROJECT_DIR=')
+diagnostics = script.startswith(('exec env ', 'exec rg '))
 streams = {}
+
+class DiagnosticPaths:
+    """Bound one logical line. Never release a partial path across reads."""
+    deadline = None
+    def __init__(self):
+        self.pending = bytearray()
+        self.dropping = False
+        self.roots = None
+
+    def clean(self, line):
+        if b'/' not in line:
+            return line
+        if self.roots is None:
+            import re, unicodedata
+            # Git may print a C-quoted path. Also recognize decomposed Mac names.
+            self.roots = set()
+            for form in ('NFC', 'NFD'):
+                path = os.fsencode(unicodedata.normalize(form, root))
+                self.roots.add(path)
+                quoted = path.replace(b'\\', b'\\\\').replace(b'"', b'\\"').replace(b'\t', b'\\t')
+                self.roots.add(quoted)
+                self.roots.add(b''.join(b'\\%03o' % c if c >= 128 else bytes([c]) for c in quoted))
+            self.roots = sorted(self.roots, key=len, reverse=True)
+            self.local = re.compile(rb'/(?:Users|home)/[^/:\r\n]+|/Volumes/[^/:\r\n]+|/(?:private/)?var/folders/[^/\s]+/[^/\s:]+')
+        for path in self.roots:
+            line = line.replace(path, b'[project]')
+        return self.local.sub(b'[local]', line)
+
+    def feed(self, data, eof=False):
+        out = bytearray()
+        for part in data.splitlines(keepends=True):
+            end = part.endswith((b'\n', b'\r'))
+            if not self.dropping:
+                self.pending.extend(part)
+                if len(self.pending) > 65536:
+                    out.extend(b'[diagnostic too long]\n')
+                    self.pending.clear()
+                    self.dropping = True
+                elif end:
+                    out.extend(self.clean(bytes(self.pending)))
+                    self.pending.clear()
+            if end:
+                self.dropping = False
+        if eof and self.pending:
+            out.extend(self.clean(bytes(self.pending)))
+            self.pending.clear()
+        return out
+
 if routed:
     try:
         policy = OutputFilter(script.partition('\n')[2], {
@@ -332,13 +382,13 @@ try:
         finish(pending)
     child = subprocess.Popen([*shell, '-c', script], env=env, start_new_session=True,
                              stdout=subprocess.PIPE if routed else None,
-                             stderr=subprocess.PIPE if routed else None)
+                             stderr=subprocess.PIPE if routed or diagnostics else None)
     if pending:
         finish(pending)
-    if routed:
-        for stream, dest in ((child.stdout, 1), (child.stderr, 2)):
+    for stream, dest in ((child.stdout, 1), (child.stderr, 2)):
+        if stream is not None:
             fd = stream.fileno()
-            streams[fd] = stream, dest, policy.stream(dest)
+            streams[fd] = stream, dest, policy.stream(dest) if routed else DiagnosticPaths()
             os.set_blocking(fd, False)
             queue.control([select.kevent(fd, select.KQ_FILTER_READ, select.KQ_EV_ADD)], 0)
     try:

@@ -283,7 +283,7 @@ def belongs_to(control, point, mount, peer):
 
 
 def release_idle_mount(control, point, mount, peer, *, on_exit=False):
-    """A delayed exit can only release its own generation. Never force or detach."""
+    """Return None only for a transient busy unmount. Never force or detach."""
     if not belongs_to(control, point, mount, peer):
         return False
     try:
@@ -295,7 +295,10 @@ def release_idle_mount(control, point, mount, peer, *, on_exit=False):
             if project_busy(control, point, peer, mount[1]) or mounts().get(point) != mount:
                 return False
             result = subprocess.run(['/usr/bin/fusermount3', '-u', str(point)],
-                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10)
+                                    stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                                    env=dict(os.environ, LC_ALL='C'))
+            if on_exit and result.returncode and b'busy' in (result.stderr or b'').lower():
+                return None
             return result.returncode == 0 and point not in mounts()
     except (OSError, subprocess.TimeoutExpired):
         return False
@@ -354,18 +357,22 @@ def window_event(fd, peer, key, connection, ready=None):
                 job.kill()
 
 
-def follow_window(fd, peer, key, connection, startup=None):
+def follow_window(fd, peer, key, connection, startup=None, *, on_live=None):
     delay = 1000
     registration = startup
 
     def confirm():
-        nonlocal startup
-        startup.sendall(b'1')
-        startup = None
+        nonlocal startup, on_live
+        if startup:
+            startup.sendall(b'1')
+            startup = None
+        if on_live:
+            on_live()
+            on_live = None
 
     while not exited(fd, 0):
         try:
-            closed = window_event(fd, peer, key, connection, confirm if startup else None)
+            closed = window_event(fd, peer, key, connection, confirm if startup or on_live else None)
         except (OSError, subprocess.TimeoutExpired):
             closed = False
         if startup is not None:
@@ -455,11 +462,26 @@ def wait_for_exit(fd, control, session, source, peer, window=None, startup=None)
             pass
         finally:
             startup.close()
-    directory = lock_startup(control)
-    try:
-        return release_idle_mount(control, session, source, peer, on_exit=True)
-    finally:
-        os.close(directory)
+    return retry_release(control, lambda: release_idle_mount(control, session, source, peer, on_exit=True))
+
+
+def retry_release(control, attempt):
+    # Retry only in this detached waiter, never on the launch or tool path.
+    # Sleep outside both locks. A new window may have opened in the meantime.
+    for delay in (0, .1, .2, .4, .8, 1.6):
+        if delay:
+            time.sleep(delay)
+        try:
+            directory = lock_startup(control)
+        except BlockingIOError:
+            continue
+        try:
+            released = attempt()
+            if released is not None:
+                return released
+        finally:
+            os.close(directory)
+    return False
 
 
 def watch_exit(control, session, peer, *, report=False):
@@ -690,7 +712,7 @@ def session_env(environ, wrappers, project=None, mount=None):
     return env
 
 
-def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source=None):
+def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source=None, observed=None):
     """Look up only PIDs registered by our launcher. A random ID handles PID reuse."""
     sessions = []
     directory = (device_control(control, peer) if peer else control) / 'session-pids'
@@ -707,7 +729,7 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source
             fields = ((process / 'environ').read_bytes().split(b'\0')
                       if process.stat().st_uid == os.geteuid() else [])
         except (FileNotFoundError, ProcessLookupError, PermissionError) as error:
-            if source or isinstance(error, PermissionError):
+            if source or observed is not None or isinstance(error, PermissionError):
                 # pidfd can fire before waitpid. Linux may deny environ for
                 # the zombie even to the launcher. Never infer exit from EACCES.
                 try:
@@ -729,20 +751,36 @@ def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source
             continue
         project = next((f.split(b'=', 1)[1] for f in fields if f.startswith(b'MAC_PROJECT_DIR=/')), None)
         if not project:
-            if source:
+            if source or observed is not None:
                 raise OSError('会话缺少项目路径，保留挂载。')
             continue
         mount = project_mount(control, project, peer)
         if b'MAC_PROJECT_MOUNT=' + os.fsencode(mount) in fields:
             # An old Mosh process may still see a private copy of the previous
             # generation. Missing or ambiguous grants still count as busy.
-            if source and '-g' in source:
+            row = {'pid': int(process.name), 'project': os.fsdecode(project)}
+            if observed is not None or source and '-g' in source:
                 grants = [f.partition(b'=')[2] for f in fields if f.startswith(b'CVM_GRANT=')]
-                if (len(grants) == 1 and re.fullmatch(rb'[a-f0-9]{64}|(?:w-)?[a-f0-9]{64}\.[a-f0-9]{32}', grants[0])
-                        and grant_source(mount.name, peer, grants[0]) != source):
+                grant = grants[0] if len(grants) == 1 else b''
+                valid = re.fullmatch(rb'[a-f0-9]{64}|(?:w-)?[a-f0-9]{64}\.[a-f0-9]{32}', grant)
+                actual = grant_source(mount.name, peer, grant) if valid else None
+                if source and actual and actual != source:
                     continue
-            sessions.append({'pid': int(process.name), 'project': os.fsdecode(project)})
-        elif source:
+                if observed is not None:
+                    current = observed.get(mount)
+                    row['state'] = 'unknown'
+                    if current is None:
+                        row['state'] = 'missing'
+                    elif actual and '-g' in current[1]:
+                        if actual != current[1]:
+                            row['state'] = 'previous'
+                        elif grant.startswith(b'w-'):
+                            # Compare to a local lease only in the Mac status UI.
+                            # This fingerprint cannot authorize a command or watch.
+                            row['window'] = hashlib.sha256(b'status\0' + grant).hexdigest()
+                            row['state'] = 'current'
+            sessions.append(row)
+        elif source or observed is not None:
             raise OSError('会话挂载与项目路径不匹配，保留挂载。')
     return sorted(sessions, key=lambda item: (item['project'], item['pid']))
 
@@ -774,7 +812,10 @@ def launch_session(control, argv, env, *, peer='', monitor=None):
         directory = records / 'session-pids'
         directory.mkdir(mode=0o700, exist_ok=True)
         try:
-            active = active_sessions(control, prune=True, peer=peer)
+            grant = env.get('CVM_GRANT', '')
+            source = (grant_source(Path(env['MAC_PROJECT_MOUNT']).name, peer, grant.encode())
+                      if peer and re.fullmatch('w-' + TICKET, grant) else None)
+            active = active_sessions(control, prune=True, peer=peer, source=source)
         except OSError as error:
             # The conflict check is advisory. Never present missing visibility as an idle project.
             print('提醒：无法确认其他会话，请自行核对并发写入。%s' % error, file=sys.stderr)

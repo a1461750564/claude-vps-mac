@@ -282,33 +282,44 @@ def check_directory():
     return tempfile.TemporaryDirectory(prefix='.cvm-', dir=ROOT)
 
 
+def deep_transport(launcher, data, send):
+    """Keep both leases until the VPS has opened the file and seen both windows live."""
+    from concurrent.futures import ThreadPoolExecutor
+    project = data['project']
+    with launcher.lease(project, temporary=True, window=True) as token, ThreadPoolExecutor(1) as pool:
+        with launcher.lease(project, temporary=True, window=True) as other:
+            if token == other or token.partition('.')[0] != other.partition('.')[0]:
+                raise ValueError('同项目窗口授权未分开或挂载代次不一致。')
+            # Only a read-only watch key crosses the wire for the second window.
+            job = pool.submit(send, dict(data, _grant=token, closed_window=digest(other.encode())))
+            marker = Path(project) / 'close-window'
+            while not job.done() and not marker.exists():
+                time.sleep(.05)
+        return job.result()
+
+
 def vps(config, action, data, capture):
     alias, address, host_key = config[:3]
     daily = config[4] if action == 'sessions' else None
     pinned = launcher_module().ssh_options(host_key, daily)
     check_access = action == 'setup' and data['action'] in (
         'access', 'peer', 'prepare', 'configure', 'add-plan', 'add-mac')
-    with ExitStack() as stack:
-        if check_access:
-            data = dict(data, project=stack.enter_context(check_directory()))
-        if check_access or action in ('probe', 'deep', 'connection'):
-            launcher = launcher_module()
-            if action == 'deep':
-                token = stack.enter_context(launcher.lease(data['project'], temporary=True, window=True))
-                # Two windows share a mount generation. Close only the second,
-                # and send only its non-authorizing fingerprint to the VPS.
-                with launcher.lease(data['project'], temporary=True, window=True) as other:
-                    if token == other or token.partition('.')[0] != other.partition('.')[0]:
-                        raise ValueError('同项目窗口授权未分开或挂载代次不一致。')
-                    data = dict(data, closed_window=digest(other.encode()))
-            else:
-                token = stack.enter_context(launcher.lease(data['project'], temporary=True))
-            data = dict(data, _grant=token)
+    def send(payload):
         return subprocess.run(['/usr/bin/ssh', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
                                '-o', 'HostName=' + address, *pinned, daily or alias,
                                remote_command(action, direct=bool(daily))],
-                              input=json.dumps(data), capture_output=capture, text=True,
+                              input=json.dumps(payload), capture_output=capture, text=True,
                               timeout=300 if action == 'deep' or action == 'setup' and data['action'] == 'prepare' else 120)
+
+    if action == 'deep':
+        return deep_transport(launcher_module(), data, send)
+    with ExitStack() as stack:
+        if check_access:
+            data = dict(data, project=stack.enter_context(check_directory()))
+        if check_access or action in ('probe', 'connection'):
+            token = stack.enter_context(launcher_module().lease(data['project'], temporary=True))
+            data = dict(data, _grant=token)
+        return send(data)
 
 
 def require_clean(sources):
@@ -442,18 +453,47 @@ def device_label(peer):
     return {'a-': '（Mac A）', 'b-': '（Mac B）'}.get(peer[:2], '') if peer else ''
 
 
+def live_windows(gate=None):
+    """Read only locked launcher leases. Never sweep stale records during status."""
+    if gate is None:
+        import runpy
+        gate = runpy.run_path(str(ROOT / 'scripts/mac/project_gate.py'))
+    windows = set()
+    state = gate['STATE']
+    try:
+        with gate['registry'](state):
+            for entry in gate['live_records'](state, prune=False):
+                if entry.get('window'):
+                    ticket = 'w-' + digest(entry['token'].encode()) + '.' + entry['window']
+                    windows.add((entry['root'][0], digest(b'status\0' + ticket.encode())))
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    return windows
+
+
 def show_sessions(result):
     show_memory(result['memory'])
     if result['sessions'] is None:
         print('WARN  VPS 启动器或回连脚本与仓库不同，无法核实会话。')
         return False
-    groups = {}
+    groups, pending, unconfirmed = {}, {}, {}
+    windows = live_windows() if any('window' in row for row in result['sessions']) else None
     for item in result['sessions']:
-        groups.setdefault(item['project'], []).append(str(item['pid']))
-    print('活跃项目 %d 个，共 %d 个会话' % (len(groups), len(result['sessions'])))
+        project = item['project']
+        state = item.get('state')
+        target = unconfirmed
+        if state == 'previous':
+            target = pending
+        elif state == 'current' and windows is not None and item.get('window'):
+            target = groups if (project, item['window']) in windows else pending
+        target.setdefault(project, []).append(str(item['pid']))
+    print('活跃项目 %d 个，共 %d 个会话' % (len(groups), sum(map(len, groups.values()))))
     for project, pids in groups.items():
         print('WARN  并发写入可能冲突' if len(pids) > 1 else '    ',
               json.dumps(project, ensure_ascii=False), 'PID', ', '.join(pids))
+    for rows, label in ((pending, '旧窗口待退出'), (unconfirmed, '窗口授权无法核实')):
+        for project, pids in rows.items():
+            print('WARN ', label, json.dumps(project, ensure_ascii=False), 'PID', ', '.join(pids))
     summary = result.get('mounts')
     if summary is None:
         print('WARN  无法核实本机对应的 VPS 挂载，请先核对挂载表。')
@@ -462,8 +502,8 @@ def show_sessions(result):
     if summary['unmatched']:
         print('WARN  %d 个挂载未匹配到本机会话。可能正在启动、体检或退出，稍后再查。' % summary['unmatched'])
     if summary['missing']:
-        print('WARN  %d 个活跃项目未匹配到本机挂载，请核对项目连接。' % summary['missing'])
-    return True
+        print('WARN  %d 个项目进程未匹配到本机挂载，请核对项目连接。' % summary['missing'])
+    return not unconfirmed
 
 
 def sessions():
@@ -599,6 +639,34 @@ def check_maintenance_guard(root):
     raise ValueError('维护预检未拦截第二台 Mac 的模拟会话。')
 
 
+def check_window_policy(root):
+    """Use synthetic PID records and a private lock, never the real mount table."""
+    import runpy
+    launcher = runpy.run_path(str(ROOT / 'scripts/vps/claude-mac.py'))
+    control, proc = root / 'windows', root / 'window-proc'
+    peer, project = 'b-' + 'a' * 64, b'/demo/project'
+    records = launcher['device_control'](control, peer) / 'session-pids'
+    records.mkdir(parents=True)
+    point = launcher['project_mount'](control, project, peer)
+    source = launcher['grant_source'](point.name, peer, b'b' * 64)
+    for pid, generation in (('11', 'a'), ('12', 'b')):
+        record = pid + '-' + 'c' * 32
+        (records / record).touch()
+        (proc / pid).mkdir(parents=True)
+        ticket = launcher['tool_ticket'](generation * 64 + '.' + '1' * 32).encode()
+        (proc / pid / 'environ').write_bytes(b'\0'.join((
+            b'CVM_SESSION_ID=' + record.encode(), b'MAC_PROJECT_DIR=' + project,
+            b'MAC_PROJECT_MOUNT=' + os.fsencode(point), b'CVM_GRANT=' + ticket)))
+    rows = launcher['active_sessions'](control, proc, peer=peer, observed={point: ('fuse.sshfs', source)})
+    if ([row.get('state') for row in rows] != ['previous', 'current']
+            or rows[1].get('window') != digest(b'status\0' + ticket)):
+        raise ValueError('未正确区分同目录重新打开前后的窗口。')
+    # A busy unmount is retryable. A changed generation is final.
+    attempts = iter((None, False, True))
+    if launcher['retry_release'](control, lambda: next(attempts)) or next(attempts, None) is not True:
+        raise ValueError('退出清理未在临时占用后重试，或错误地重试了已变化的挂载。')
+
+
 def check_rollback_history(root):
     """Use only a temporary fixture. No install, restore or access to deployment state."""
     manager = file_manager()
@@ -624,6 +692,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
     token = os.urandom(16).hex()
     with tempfile.TemporaryDirectory(prefix='.cvm-', dir=root) as temp:
         check_maintenance_guard(Path(temp).resolve())
+        check_window_policy(Path(temp).resolve())
+        print('OK    本地模拟同目录重开、临时占用后重试、挂载变化后停止')
         print('OK    本地模拟维护预检，空闲时放行，有挂载或第二台 Mac 仍有会话时停止。')
         check_rollback_history(Path(temp).resolve())
         print('OK    本地模拟两端回退候选，单端备份损坏时已排除该版本。')
@@ -648,7 +718,8 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         privacy = result.get('privacy')
         if not valid_privacy(privacy):
             raise ValueError('未通过 Mac 动态目录沙箱、开发工具、VPS 文件工具权限、SSHFS 链接或返回脱敏检查。')
-        if result.get('window_cleanup') is not True:
+        if (result.get('window_cleanup') is not True or not (project / 'close-window').is_file()
+                or (project / 'window-probe').read_bytes() != b'first-survivor'):
             raise ValueError('无法确认旧窗口回收和同项目存活窗口读写。')
         for name in private:
             path = project / name
@@ -659,6 +730,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
         if (project / 'reply.txt').read_text() != token[::-1]:
             raise ValueError('Mac 读回的测试文件与等长改写后的内容不匹配。')
         print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
+        print('OK    Git 复合命令提交说明保留原文，Git 和 rg 报错隐藏 Mac 项目路径')
         print('OK    私有挂载命名空间内 SSH 回连成功，/etc/ssh/ssh_config.d/*.conf',
               '存在' if result['ssh_config_d'] else '未发现，含系统片段的场景仍待验证')
         print('OK    项目专用 HOME、缓存、临时目录均可写，Git 使用独立配置')

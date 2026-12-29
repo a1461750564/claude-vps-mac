@@ -775,9 +775,12 @@ class Commands(Temporary):
                   'host_key_alias': 'example.org', 'tailscale_host': '100.64.0.8'}
         path = self.root / 'config'
         path.write_text(json.dumps(config))
-        report = {'sessions': [{'project': '/tmp/a\x1b[31m', 'pid': n} for n in [13, 16]], 'memory': [128, 4096]}
+        project = '/tmp/a\x1b[31m'
+        report = {'sessions': [dict(project=project, pid=n, state='current', window=str(n)) for n in [13, 16]],
+                  'memory': [128, 4096]}
         report['mounts'] = {'total': 2, 'unmatched': 1, 'missing': 0}
-        with mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(path)), mock.patch(
+        with mock.patch.object(cvm, 'live_windows', return_value={(project, '13'), (project, '16')}), \
+                mock.patch.dict(os.environ, CLAUDE_MAC_CONFIG=str(path)), mock.patch(
                 'subprocess.run', return_value=subprocess.CompletedProcess([], 0, json.dumps(report), '')) as run:
             self.assertEqual(cvm.main(['sessions']), 0)
             run.assert_called_once()
@@ -1127,6 +1130,8 @@ class Commands(Temporary):
             self.assertEqual(os.readlink(p / 'links/parent'), '../source.txt')
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
             (p / 'reply.txt').write_text(data['token'][::-1])
+            (p / 'close-window').touch()
+            (p / 'window-probe').write_bytes(b'first-survivor')
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True, 'window_cleanup': True,
                     'hook_ms': {'PreToolUse': [25.1] * 6, 'PostToolUse': [27.2] * 3, 'parallel': [31, 32, 33]},
                     'privacy': dict(sandbox=True, vps_limits_off=True, symlinks=True, redaction=True,
@@ -1138,6 +1143,8 @@ class Commands(Temporary):
         self.assertFalse(visited[0].exists())
         self.assertIn('Mac 工具时区', self.output.getvalue())
         self.assertIn('同项目存活窗口读写正常', self.output.getvalue())
+        self.assertIn('Git 复合命令提交说明保留原文', self.output.getvalue())
+        self.assertIn('临时占用后重试', self.output.getvalue())
         self.assertIn('私有挂载命名空间内 SSH 回连成功', self.output.getvalue())
         self.assertIn('PreToolUse', self.output.getvalue())
         self.assertIn('PostToolUse', self.output.getvalue())
@@ -1153,6 +1160,18 @@ class Commands(Temporary):
         self.assertIn('27.2 27.2 27.2', self.output.getvalue())
         self.assertIn('并发 PreToolUse', self.output.getvalue())
         self.assertIn('31 32 33', self.output.getvalue())
+
+    def test_surviving_handle_must_be_verified_on_the_mac(self):
+        require_private_fixture()
+        def wrong_write(config, action, data):
+            project = Path(data['project'])
+            (project / 'close-window').touch()
+            (project / 'window-probe').write_bytes(b'firstlate-survivor')
+            return dict(window_cleanup=True, privacy=dict(sandbox=True, vps_limits_off=True, symlinks=True,
+                        bypass=True, redaction=True, mixed_output=True, mac_output=True, tools=True, protected_files=True))
+        with mock.patch.object(cvm, 'project_account', return_value=(mock.Mock(), ROOT)), \
+                mock.patch.object(cvm, 'query', side_effect=wrong_write), self.assertRaisesRegex(ValueError, '旧窗口'):
+            cvm.deep_check(('vps', 'addr', 'key'), {}, 'peer', 'cli', 'dev', ENV)
 
     def test_missing_sandbox_verdict_never_counts_as_deep_success(self):
         require_private_fixture()
@@ -1545,9 +1564,11 @@ class Commands(Temporary):
             with mock.patch.object(checks, 'check_tool_environment', return_value={'sandbox': True}), \
                     mock.patch.object(checks, 'BRIDGE', str(bridge)), mock.patch.object(checks, 'check_private_files'), \
                     mock.patch.object(checks, 'check_mac_files'), mock.patch.object(checks, 'check_mac_output'), \
+                    mock.patch.object(checks, 'check_git_and_rg') as diagnostics, \
                     mock.patch.object(checks, 'check_live_output') as live:
                 pid, privacy, timings = checks.exercise(str(project), mount, 'p', token, simulated, commands)
             live.assert_called_once()
+            diagnostics.assert_called_once()
             self.assertTrue(privacy['redaction'])
             self.assertTrue(privacy['mixed_output'])
             self.assertTrue(privacy['protected_files'])

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from unittest import mock
 
@@ -215,9 +216,10 @@ class Main(unittest.TestCase):
         self.account = patch.start()
         self.addCleanup(patch.stop)
 
-    def test_deep_uses_one_live_ticket_and_only_a_digest_for_the_closed_sibling(self):
+    def test_deep_releases_only_the_second_lease_on_vps_request(self):
         live, closed = ['a' * 64 + '.' + c * 32 for c in 'bc']
         held = []
+        released = threading.Event()
 
         @contextlib.contextmanager
         def lease(project, *, temporary, window):
@@ -226,18 +228,23 @@ class Main(unittest.TestCase):
             try:
                 yield held[-1]
             finally:
-                held.pop()
+                if held.pop() == closed:
+                    released.set()
 
         def send(*args, **kwargs):
-            self.assertEqual(held, [live])
+            self.assertEqual(held, [live, closed])
             data = json.loads(kwargs['input'])
             self.assertEqual(data['_grant'], live)
             self.assertEqual(data['closed_window'], hashlib.sha256(closed.encode()).hexdigest())
             self.assertNotIn(closed, kwargs['input'])
+            (Path(data['project']) / 'close-window').touch()
+            self.assertTrue(released.wait(3))
+            self.assertEqual(held, [live])
 
-        with mock.patch.object(cvm, 'launcher_module') as module, mock.patch('subprocess.run', side_effect=send):
+        with tempfile.TemporaryDirectory() as root, mock.patch.object(cvm, 'launcher_module') as module, \
+                mock.patch('subprocess.run', side_effect=send):
             module.return_value.lease.side_effect = lease
-            cvm.vps(('alias', '100.64.1.2', 'host'), 'deep', {'project': 'sample'}, True)
+            cvm.vps(('alias', '100.64.1.2', 'host'), 'deep', {'project': root}, True)
         self.assertEqual(held, [])
 
     def test_setup_only_grants_an_empty_sample_for_callback_steps(self):

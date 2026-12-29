@@ -75,7 +75,8 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
   设计参考了 [Magpie](https://github.com/yetone/magpie/blob/main/README.zh-CN.md) 在本地替换敏感值的思路、[Presidio](https://github.com/microsoft/presidio/blob/main/presidio-anonymizer/presidio_anonymizer/core/engine_base.py) 按位置处理文本的方式，以及 [Gitleaks](https://github.com/gitleaks/gitleaks/blob/master/README.md#configuration) 的关键词预筛选。实现只用 Python 标准库，无需安装这些项目，也不保存替换前后的映射。
 - VPS 上的 `PostToolUse` 只处理成功事件里 SSH 自身产生的复用提示路径和临时授权值。Mac 回传无需等待返回 Hook。没有新增 SSH 往返、后台服务或模型代理。此处理不防范能够自行构造回连请求的 VPS 账号，目录访问仍由 Mac 沙箱约束。
 - `Bash|Monitor` 的 PreToolUse Hook 保留 timeout、run_in_background 等输入字段，将 shell 命令包装为 mac-run。Monitor 的 WebSocket 监听不改写。改写后按[当前权限模式](setup-vps.md#5-cli-设置与全局规则)请求确认或自动批准。
-- 简单 `git commit` 的 `-m`、`-am`、`--message` 参数保留原文。`-m` 中用 `$(cat <<'EOF' …)` 包住的纯文本提交说明单独保护。Bash、Python 等 heredoc 脚本正文仍映射挂载路径。只有真实的首尾标记注释才触发 `#vps` 路由。
+- v1.8.2 按命令分隔符和引号定位 `git commit` 的字面说明。先 `git add` 再提交、多次 `-m`、`-am`、`-qm`、`--message` 和 `"$(cat <<'EOF' …)"` 里的纯文本均保留原文。文件参数、重定向目标和可执行脚本仍走原路径转换。动态生成的说明不保证保留字面路径。只有真实的首尾标记注释才触发 `#vps` 路由。
+- Mac 进程守护程序只对内部 Git、rg 包装的标准错误单独做路径替换。项目根目录显示为 `[project]`，其他常见本机用户目录、卷名及临时目录前缀显示为 `[local]`。分块时先拼完整行，超过 64 KiB 的单行诊断只返回提示。标准输出仍按原协议传输，搜索命中、补丁、二进制和 SFTP 不套用这项处理。
 - mac-run 按 VPS 当前目录定位 Mac 目录。命令中的挂载路径根据所在单引号、双引号或无引号环境转义。当前目录在挂载外，或项目路径含特殊字符且命令含无法可靠解析的命令替换、heredoc、`bash -c` 或 `eval` 等语法时，停止执行并提示回到项目目录或改用相对路径。
 - mac-project 通过固定 SSH 别名调用 Mac 系统 Python 守护，同一次连接内先核对实际账号，再在 `/bin/bash` 独立进程组中执行命令，转发 stdin/stdout/stderr 和退出码。
 - `mac-project exec` 在项目会话中从 VPS 用户设置选取 `TZ`、`LANG`、`LC_ALL`、`LANGUAGE`。受限入口优先使用固定工具路径，在末尾加入本轮授权的[只读工具入口](setup-mac.md#本机开发工具)。Mac 按目录身份分配独立的 HOME、缓存和临时目录。项目命令可读取启动器按姓名、邮箱生成的 Git 配置，SSHFS 仅映射项目。守护程序只保留必要的账号、路径、Git 和时区语言变量，`mac-run` 再导出两个项目路径变量。
@@ -152,6 +153,8 @@ SSHFS 新挂载和复用时都对随机子路径做限时只读查询。挂载�
 
 确认窗口关闭后，等待进程通过原句柄发送 `SIGTERM`，2 秒后仍未退出才发送 `SIGKILL`。启动器在执行 Claude 前交出本窗口私有挂载命名空间的文件描述符。主进程退出后，等待进程只清理同账号、仍在该私有视图且能再次核实身份的进程。主动进入其他命名空间或无法核实的进程不处理。此机制用于正常回收，不隔离同一 VPS 账号上的恶意进程。
 
-进程退出后，清理程序核对维护锁、项目锁、挂载来源及登记会话。旧授权留下的 Mosh 会话仍计入会话总数，能确认属于旧授权时不阻止新挂载清理。清理只尝试普通卸载，随后重读挂载表。忙、来源变化或无法核实时保留挂载。原有的下次启动回收机制仍保留。[如何核对](operations.md#退出后核对挂载)
+v1.8.2 的状态查询先核对设备、项目和挂载来源，再在 Mac 用启动器持有的锁匹配窗口。查询只传输用于比较的摘要，不输出窗口凭据。旧窗口单列，不能确定时报告无法核实。启动时的并发提醒只排除明确属于上一轮的进程。同一轮中正在退出的进程仍可能占用挂载。
+
+进程退出后，清理程序核对维护锁、项目锁、挂载来源及登记会话。遇到维护锁冲突或普通卸载暂忙，只在后台等待进程中有限重试，每次重新加锁并复查。新窗口正在使用、来源变化或状态不明时停止。日常工具执行和 Mosh 恢复路径无需等待这轮重试。[如何核对](operations.md#退出后核对挂载)
 
 Mosh 启动后 UDP 握手失败不会自动再启动一个 SSH 会话，避免未知状态下产生重复进程。手动用 claude-ssh 重新进入前，核对遗留会话。Mosh 终端恢复也不代表离线期间的文件操作成功。[Mosh 官方说明](https://mosh.org/)
