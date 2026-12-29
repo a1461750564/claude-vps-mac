@@ -191,7 +191,7 @@ def versions(state):
 NUMBERED_COMPONENTS = ('/usr/local/bin/mac-project', '/home/claude/.local/bin/claude-mac')
 
 
-def needs_numbered_devices():
+def registration_marker():
     # Never follow a user-controlled registration symlink or block on a FIFO
     # in the privileged file manager. Only read top-level registration keys.
     try:
@@ -210,7 +210,11 @@ def needs_numbered_devices():
                '无法核对 Mac 登记文件，停止回退。')
         data = json.loads(handle.read(2 * 1024 * 1024))
     ensure(isinstance(data, dict) and data, 'Mac 登记格式异常，停止回退。')
-    return any(name.startswith('mac-') for name in data)
+    if 'slots' in data:
+        return b'# cvm: sparse-mac-registration-v2'
+    if any(name.startswith('mac-') for name in data):
+        return b'# cvm: numbered-mac-registration-v1'
+    return None
 
 
 def checked_version(state, item, targets, manifest, verified):
@@ -231,14 +235,15 @@ def checked_version(state, item, targets, manifest, verified):
             ensure(verified[old], '历史文件缺失或校验失败 ' + path)
     if set(NUMBERED_COMPONENTS) <= recorded.keys():
         if 'numbered' not in verified:
-            verified['numbered'] = needs_numbered_devices()
+            verified['numbered'] = registration_marker()
         if verified['numbered']:
             for path in NUMBERED_COMPONENTS:
                 old = recorded[path]
                 if ('supports', old) not in verified:
-                    verified['supports', old] = (b'# cvm: numbered-mac-registration-v1' in
+                    verified['supports', old] = (verified['numbered'] in
                                                  (state / 'objects' / old).read_bytes().splitlines()[:4])
-                ensure(verified['supports', old], '目标脚本不支持第三台及后续 Mac，请先按文档恢复原登记。')
+                ensure(verified['supports', old], '目标脚本不支持移除设备后的编号，请核对登记再回退。'
+                       if b'sparse' in verified['numbered'] else '目标脚本不支持第三台及后续 Mac，请先按文档恢复原登记。')
     # The only compatible change in layout is the status line added after v0.3.0.
     known = manifest.get('files', {})
     for name in known.keys() - recorded.keys():

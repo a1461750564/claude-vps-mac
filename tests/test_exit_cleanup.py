@@ -107,7 +107,7 @@ class ExitCleanup(unittest.TestCase):
         calls = []
         def disconnected(fd, peer, key, connection, ready):
             calls.append(key)
-            if ready:
+            if len(calls) == 1:
                 ready()
                 return False
             if len(calls) == 2:
@@ -122,6 +122,19 @@ class ExitCleanup(unittest.TestCase):
             self.assertEqual(calls, [KEY] * 3)
             self.assertEqual([call.args[1] for call in poll.call_args_list], [0, 1000, 0, 2000, 0, 4000])
             send.assert_not_called()
+
+    def test_renewed_receipt_resets_backoff_without_repeating_startup(self):
+        receipts = iter([True, False, True, False])
+        first = mock.Mock()
+        def disconnect(fd, peer, key, connection, ready):
+            if next(receipts):
+                ready()
+            return False
+        with mock.patch.object(launcher, 'window_event', side_effect=disconnect), \
+                mock.patch.object(launcher, 'exited', side_effect=[False] * 8 + [True]) as poll:
+            launcher.follow_window(10, PEER, KEY, 'source', on_live=first)
+        first.assert_called_once_with()
+        self.assertEqual([c.args[1] for c in poll.call_args_list if c.args[1]], [1000, 2000, 1000, 2000])
 
     def test_no_live_receipt_stops_startup_without_signalling(self):
         for event in (True, False, OSError('down')):
@@ -207,8 +220,10 @@ if sys.platform != 'linux' and 'CVM_GRANT' in os.environ:
 def window_event(fd, peer, key, connection, ready=None):
     assert not os.environ.get('CVM_GRANT') and connection == 'source'
     assert key == Path('key').read_text()
-    if ready:
-        ready()
+    assert ready
+    ready()
+    if not Path('connected').exists():
+        Path('connected').touch()
         return False
     Path('reconnected').touch()
     assert exited(fd, 7000)
@@ -259,6 +274,30 @@ os.execv(sys.executable, [sys.executable, '-I', '-S', '-c', 'pass'])
             run.return_value = subprocess.CompletedProcess([], 0, b'released')
             with self.assertRaisesRegex(ValueError, '子进程标识'):
                 check()
+
+    def test_remount_probe_requires_release_same_grant_and_latest_saved_content(self):
+        current = {}
+        def mount(project, session, peer):
+            self.assertEqual((project, session, peer), ('test', self.point, PEER))
+            current[session] = self.source
+        module = dict(mounts=lambda: current, mount_project=mock.Mock(side_effect=mount),
+                      needs_mount_upgrade=lambda *_: False)
+        def reopen():
+            checks.check_remount(module, 'test', self.point, PEER, self.source, 'saved')
+        (self.point / 'reply.txt').write_text('stale')
+        (self.point / 'window-probe').write_bytes(b'first-survivor')
+        with self.assertRaisesRegex(ValueError, '最新内容'):
+            reopen()
+        with self.assertRaisesRegex(ValueError, '未释放'):
+            reopen()
+        module['mount_project'].assert_called_once()
+        current.clear()
+        (self.point / 'reply.txt').write_text('saved')
+        reopen()
+        current.clear()
+        module['mount_project'] = lambda *args: current.update({self.point: ('fuse.sshfs', 'other')})
+        with self.assertRaisesRegex(ValueError, '来源'):
+            reopen()
 
     def test_delayed_exit_cannot_release_replacement_or_unverified_mount(self):
         with mock.patch.dict(os.environ, CVM_GRANT='e' * 64):

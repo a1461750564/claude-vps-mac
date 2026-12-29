@@ -499,6 +499,10 @@ class MaintenanceGuard(Temporary):
             self.assertEqual(self.apply('latest', 'upgrade'), 0)
             report = files.status(self.payload('latest'))
             self.assertEqual(report['versions'], ['# cvm: numbered-mac-registration-v1'])
+            reg.write_text('{"slots":{"2":{}}}')
+            self.assertEqual(self.rollback(True), 3)
+            report = files.status(self.payload('latest'))
+            self.assertIn('移除设备', report['unavailable_versions']['# cvm: numbered-mac-registration-v1'])
             reg.unlink()
             reg.symlink_to(self.entry)
             self.assertEqual(self.rollback(True), 3)
@@ -1193,7 +1197,7 @@ class Commands(Temporary):
             self.assertEqual(os.readlink(p / 'relative'), 'source.txt')
             self.assertEqual(os.readlink(p / 'links/parent'), '../source.txt')
             self.assertEqual((p / 'links/parent').read_text(), data['token'])
-            (p / 'reply.txt').write_text(data['token'][::-1])
+            (p / 'reply.txt').write_text(data['token'])
             (p / 'close-window').touch()
             (p / 'window-probe').write_bytes(b'first-survivor')
             return {'pid': 123, 'memory': [3500, 4000], 'ssh_config_d': True, 'window_cleanup': True,
@@ -1297,7 +1301,8 @@ class Commands(Temporary):
                     'a' * 64, 'a' * 64, 'a' * 64, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch('runpy.run_path', return_value=launcher), \
                 mock.patch.object(checks, 'concurrent_channels'), mock.patch.object(checks, 'exercise', return_value=(42, {}, {})), \
-                mock.patch.multiple(checks, check_exit_cleanup=mock.DEFAULT, check_window_cleanup=mock.DEFAULT), \
+                mock.patch.multiple(checks, check_exit_cleanup=mock.DEFAULT, check_window_cleanup=mock.DEFAULT,
+                                    check_remount=mock.DEFAULT), \
                 mock.patch.object(checks, 'cleanup') as cleanup:
             with mock.patch.dict(launcher, cli_command=lambda cli, args, project: [cli, 'extra'] if project else [cli, *args]):
                 with self.assertRaisesRegex(ValueError, '追加提示'):
@@ -1601,6 +1606,11 @@ class Commands(Temporary):
             if argv[0] == '/bin/bash':
                 return 'Linux'
             if argv[0] == str(runner) and 'reply.txt' in argv[1]:
+                if 'mv atomic.new' in argv[1]:
+                    result = original(argv, **kwargs)
+                    (mount / 'reply.txt').unlink()
+                    os.link(project / 'reply.txt', mount / 'reply.txt')
+                    return result
                 # Share only the test file, keeping the Git and rg paths distinct.
                 if shared:
                     os.link(mount / 'reply.txt', project / 'reply.txt')
@@ -1652,7 +1662,7 @@ class Commands(Temporary):
             with self.assertRaisesRegex(ValueError, 'PATH'):
                 checks.check_project_tools(mount, token, env)
             self.assertNotIn('CVM_REQUIRE_MAC_ROUTE', env)
-        self.assertEqual((mount / 'reply.txt').read_text(), token[::-1])
+        self.assertEqual((mount / 'reply.txt').read_text(), token)
 
     def test_rg_no_match_cannot_mask_a_bridge_error(self):
         with mock.patch.object(checks.subprocess, 'run') as run:

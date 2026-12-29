@@ -2,6 +2,30 @@
 
 [文档导航](README.md) · [稳定版验收清单](#稳定版验收清单) · [开发与测试](#开发与测试) · [本地验证结果](#本地验证结果) · [搜索路由测量](#搜索路由测量)
 
+## v2.0.0 本地验证
+
+本节只记录本地候选版。下方旧版本的 VPS 验证结果不沿用。
+
+- **完整套件。** Mac 共 643 项，640 项通过，3 项 Linux 专属测试跳过。单独复跑 7 项 macOS 平台必测，全部通过，数量与完整套件重叠。包括真实沙箱内的 npm、npx 和 Python 虚拟环境、Moli 离线交互，以及公开 npm、pip 小包和 Git 远端查询。
+- **文件与窗口。** 在真实 Mac 沙箱中断开命令、监听和 SFTP 通道。重连后重新打开被等长替换的文件，核对最新内容和旧窗口撤权。另一次测试中，旧文件句柄写入成功，当前路径却仍指向替换后的文件。断线时写入结果不确定，应先重新打开目标文件核对，避免直接重放。
+- **Mosh。** 使用本机真实客户端、服务端和回环 UDP 转发。一次独立测量中，丢弃双向数据包 13.12 秒，原进程继续运行，恢复转发约 2 秒后看到新输出。这个结果只验证终端恢复。它不能证明跨网 SSHFS 同时恢复。
+- **容量与多机。** 通过模拟进程、CPU 和内存压力、交换活动及 22 个挂载检查建议和异常处理。使用临时 SSH 配置和实际 `ssh -G` 核对入口。用临时文件检查切换备份、配置保留、移除登记后保留其他编号及回退保护。远端响应由测试替身提供。
+- **深检。** 新增等长文件替换，以及退出监听释放临时挂载后重挂同一项目、核对两个文件的测试。已验证检查逻辑。真实 Linux 挂载、跨主机断网、实际多机并发上限、换服和线上 `status`、`doctor --deep` 仍待实测。
+
+完整测试使用以下命令。需要 Apple Command Line Tools、开发工具、Moli、Mosh 和公网连接。
+
+```bash
+DEVELOPER_DIR=/Library/Developer/CommandLineTools CVM_TEST_SANDBOX=1 CVM_TEST_MOLI=1 \
+  CVM_TEST_PUBLIC_NETWORK=1 CVM_TEST_MOSH=1 \
+  /usr/bin/python3 -B -W error::ResourceWarning -m unittest discover -s tests -v
+```
+
+在装有 `mosh-client` 和 `mosh-server` 的 Mac 上可单独重跑终端恢复测试。只使用本机回环地址。
+
+```bash
+CVM_TEST_MOSH=1 /usr/bin/python3 -B -m unittest discover -s tests -p 'test_mosh_loopback.py'
+```
+
 ## v1.8.3 本地验证
 
 - macOS 完整套件共 607 项。604 项通过，3 项 Linux 专属测试移到 Linux 验证。另跑 6 项 macOS 平台必测，全部通过。覆盖真实沙箱、SFTP、多窗口、不同项目、Moli 离线页面，以及 npm、pip 和 Git 的公开网络测试。
@@ -118,7 +142,7 @@ v1.8.0 增加[分平台必测项](../tests/ci_platform.py)。平台不符、用�
 | 系统 | 命令 | 验证范围 |
 | --- | --- | --- |
 | macOS | `DEVELOPER_DIR=/Library/Developer/CommandLineTools CVM_TEST_SANDBOX=1 /usr/bin/python3 -B -W error::ResourceWarning tests/ci_platform.py darwin` | 真实沙箱、两个项目并行隔离、断开重连、单窗口撤权、后台清理、受限 SFTP 读写 |
-| Linux | `python3 -B -W error::ResourceWarning tests/ci_platform.py linux` | 真实进程退出、`pidfd` 通知和定向终止、最后一个进程退出后才清理、清理回执。挂载表和卸载动作使用测试替身。 |
+| Linux | `python3 -B -W error::ResourceWarning tests/ci_platform.py linux` | 读取实际 `/proc` 核对会话采样与退出计数、真实进程退出、`pidfd` 通知和定向终止、最后一个进程退出后才清理、清理回执。挂载表和卸载动作使用测试替身。 |
 
 macOS 运行器默认的 Xcode 目录名带版本号，沙箱可能拒绝启动其中的 Python。上面的命令只为该测试进程选择已安装的 Apple Command Line Tools，不修改全局工具链或沙箱权限。
 

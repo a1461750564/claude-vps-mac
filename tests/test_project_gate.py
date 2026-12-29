@@ -503,6 +503,96 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
         second.communicate(timeout=4)
         self.assertNotEqual(server.wait(timeout=4), 0)
 
+    def test_all_channels_lost_reopen_latest_and_revoke_during_outage(self):
+        # Real gate, tools, watcher and SFTP. A pipe EOF replaces the network.
+        # Drop a write acknowledgement before consuming it. Reconcile by
+        # reopening the file, never by issuing a second append.
+        first, ticket = self.window(self.root)
+        second, sibling = self.window(self.root)
+        shared = ticket.partition('.')[0]
+        self.assertEqual(sibling.partition('.')[0], shared)
+        path = self.root / 'sample'
+        path.write_bytes(b'old')
+
+        def monitor(token, state='live'):
+            key = hashlib.sha256(token.encode()).hexdigest()
+            remote = ['cvm-watch-v1:' + key, self.account.pw_name, self.account.pw_dir]
+            proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(remote))
+            with selectors.DefaultSelector() as ready:
+                ready.register(proc.stdout, selectors.EVENT_READ)
+                self.assertTrue(ready.select(5))
+            self.assertEqual(proc.stdout.readline(), (state + ' ' + key + '\n').encode())
+            return proc
+
+        def disconnect(proc):
+            proc.communicate(timeout=5)
+            self.assertEqual(proc.returncode, 0)
+
+        def field(data):
+            return struct.pack('>I', len(data)) + data
+
+        def connect(token, flags):
+            proc = self.channel(token, self.root)
+            self.assertEqual(self.sftp(proc, struct.pack('>BI', 1, 3))[0], 2)
+            request = struct.pack('>BI', 3, 1) + field(os.fsencode(path)) + struct.pack('>II', flags, 0)
+            reply = self.sftp(proc, request)
+            self.assertEqual(reply[:5], struct.pack('>BI', 102, 1))
+            return proc, reply[5:]
+
+        def reopen(token, expected):
+            proc, handle = connect(token, 1)
+            read = struct.pack('>BI', 5, 2) + handle + struct.pack('>QI', 0, 256)
+            self.assertEqual(self.sftp(proc, read), struct.pack('>BI', 103, 2) + field(expected))
+            disconnect(proc)
+
+        watch = monitor(ticket)
+        command = self.start_routed(launcher.tool_ticket(sibling), 'echo started; exec sleep 30')
+        with selectors.DefaultSelector() as ready:
+            ready.register(command.stdout, selectors.EVENT_READ)
+            self.assertTrue(ready.select(5))
+        self.assertEqual(command.stdout.readline(), b'started\n')
+        original, handle = connect(shared, 2 | 4)  # WRITE | APPEND
+        write = struct.pack('>BI', 6, 2) + handle + struct.pack('>Q', 0) + field(b'-once')
+        original.stdin.write(field(write))
+        original.stdin.flush()
+        with selectors.DefaultSelector() as ready:
+            ready.register(original.stdout, selectors.EVENT_READ)
+            self.assertTrue(ready.select(5))
+        original.stdout.close()
+        command.stdout.close()
+        disconnect(watch)
+        disconnect(original)
+        self.assertEqual(command.wait(timeout=7), 129)
+        self.assertEqual(path.read_bytes(), b'old-once')
+        first.kill()
+        first.wait(timeout=5)
+        disconnect(monitor(ticket, 'closed'))
+        disconnect(monitor(sibling))
+        reopen(shared, b'old-once')
+
+        # Another editor saves via rename while the transport is down.
+        stale, handle = connect(shared, 2)
+        replacement = self.root / 'save'
+        replacement.write_bytes(b'new-once')
+        replacement.replace(path)
+        # Even a successful stale-handle ACK need not affect the current path.
+        write = struct.pack('>BI', 6, 3) + handle + struct.pack('>Q', 0) + field(b'no-longer-current')
+        self.assertEqual(self.sftp(stale, write)[:9], struct.pack('>BII', 101, 3, 0))
+        disconnect(stale)
+        reopen(shared, b'new-once')
+        self.assertEqual(self.routed(launcher.tool_ticket(sibling), 'cat sample'), b'new-once')
+        self.assertEqual(path.read_bytes(), b'new-once')
+        second.kill()
+        second.wait(timeout=5)
+        fresh_window, fresh = self.window(self.root)
+        disconnect(monitor(sibling, 'closed'))
+        for token, program in ((shared, None), (launcher.tool_ticket(sibling), 'open("sample","w")')):
+            rejected = self.channel(token, self.root, program)
+            self.assertFalse(rejected.communicate(timeout=5)[0])
+            self.assertNotEqual(rejected.returncode, 0)
+        reopen(fresh.partition('.')[0], b'new-once')
+        fresh_window.communicate(timeout=5)
+
     def test_real_window_loss_notifies_vps_waiter_without_touching_sibling(self):
         # Use real leases, kqueue, a dedicated control pipe and an actual
         # disposable target. Replace only SSH and Linux's pidfd on macOS.
@@ -819,12 +909,15 @@ fi
         output = self.run_gate('cvm-tool-v2', bridge.VERIFY + bridge.GUARD, str(self.root), script, *args)
         self.assertEqual(output, b'example')
 
-    def routed(self, token, script, *, timeout=45):
+    def start_routed(self, token, script):
         argv = ['cvm-tool-v2:' + token, self.account.pw_name, self.account.pw_dir, str(self.root),
                 bridge.VERIFY + bridge.GUARD, str(self.root),
                 mac_run.plan(str(self.root), '/mount', '/mount', 'set -e\n' + script)[1],
                 'UTC', 'en_US.UTF-8', 'en_US.UTF-8', 'en_US:en']
-        proc = self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
+        return self.helper('sys.exit(gate["serve"](sys.argv[3], state))', shlex.join(argv))
+
+    def routed(self, token, script, *, timeout=45):
+        proc = self.start_routed(token, script)
         out, err = proc.communicate(timeout=timeout)
         self.assertEqual(proc.returncode, 0, (out, err))
         return out

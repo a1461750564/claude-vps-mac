@@ -47,26 +47,30 @@ def load_config(config=None, *, include_mosh=False):
     return (*entry, mosh, daily) if include_mosh else entry
 
 
-def ssh_options(host_key, daily):
+def ssh_options(host_key, daily, *, fresh=False):
     # The VPS binds a project to the source of this connection. A jump host
     # (even the other registered Mac) would become the apparent caller.
     options = ['-o', 'HostKeyAlias=' + host_key, '-o', 'StrictHostKeyChecking=yes', '-o', 'ForwardAgent=no',
                '-o', 'ProxyCommand=none']
+    if fresh:
+        options += ['-S', 'none', '-o', 'ControlMaster=no', '-o', 'ControlPersist=no']
     if daily:
-        # Never reuse the management master, even with a shared ControlPath in Host *.
-        options += ['-o', 'User=claude', '-o', 'ControlPath=~/.ssh/claude-session-%C',
-                    '-o', 'IdentitiesOnly=yes']
+        options += ['-o', 'User=claude', '-o', 'IdentitiesOnly=yes']
+        if not fresh:
+            # Never reuse the management master, even with a shared ControlPath in Host *.
+            options += ['-o', 'ControlPath=~/.ssh/claude-session-%C']
     return options
 
 
-def check_login(settings):
+def check_login(settings, *, fresh=False):
     admin, address, host_key, _, daily = settings
     if not daily:
         return 'WARN', '旧配置沿用管理入口 %s，建议配置 session_ssh_alias' % admin
     command = 'test "$HOME" = /home/claude && test "$(/usr/bin/id -u)" != 0 && /usr/bin/id -un'
     try:
         result = subprocess.run(['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
-                                 '-o', 'HostName=' + address, *ssh_options(host_key, daily), daily, command],
+                                 '-o', 'HostName=' + address, *ssh_options(host_key, daily, fresh=fresh),
+                                 daily, command],
                                 stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as error:
         return 'FAIL', '日常 SSH 检查失败 %s (%s)' % (daily, type(error).__name__)
@@ -83,12 +87,14 @@ def wants_mosh(name, args, interactive, mosh):
             and not {'-h', '--help', '-v', '--version', '-p', '--print'} & set(args))
 
 
-# A pipeline ending in wc would report zero when ss failed. Check its exit
+# A pipeline would report zero when ss failed. Check its exit
 # status before counting. Missing Mosh is a capability result, not an SSH error.
 MOSH_PROBE = """if ! command -v mosh-server >/dev/null 2>&1; then
     echo missing
 elif sockets=$(ss -Hlun sport ge :60001 and sport le :60004); then
-    if [ -z "$sockets" ]; then echo 0; else printf '%s\\n' "$sockets" | wc -l; fi
+    printf '%s\\n' "$sockets" | /usr/bin/awk '
+        NF { n=split($4,a,":"); p=a[n]; if (n<2 || p !~ /^6000[1-4]$/) bad=1; else used[p]=1 }
+        END { if (bad) print "unknown"; else { for (k in used) count++; print count+0 } }'
 else
     echo unknown
 fi"""
@@ -158,9 +164,13 @@ def main():
     pinned = ssh_options(host_key, daily)
     tailnet = ['-o', 'HostName=' + address, *pinned]
     probe = MOSH_PROBE if use_mosh else 'true'
-    ready = subprocess.run(['/usr/bin/ssh', '-o', batch_mode, '-o', 'ConnectTimeout=6',
+    try:
+        ready = subprocess.run(['/usr/bin/ssh', '-o', batch_mode, '-o', 'ConnectTimeout=6',
                             '-o', 'ControlPersist=1h', *tailnet, alias, probe],
-                           stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace')
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True, errors='replace',
+                               timeout=60 if batch_mode == 'BatchMode=no' else 20)
+    except subprocess.TimeoutExpired:
+        raise SystemExit('私网 SSH 预检超时，尚未授权项目。请检查 Tailscale 和 SSH 复用连接，再重试。')
     if ready.returncode:
         reason = ssh_failure(ready.returncode, ready.stderr, address)
         _, route = route_status(address)
@@ -176,6 +186,8 @@ def main():
             use_mosh = False
     try:
         with lease(root, temporary=args in (['--version'], ['-v']), window=True) as token:
+            if load_config(include_mosh=True) != (admin, address, host_key, prefer_mosh, daily):
+                raise ValueError('启动期间已切换 VPS，请重新运行 claude。')
             remote = [home + '/.local/bin/claude-mac', '--mac-project', root, '--grant', token, '--', *args]
             env = os.environ.copy()
             if use_mosh:

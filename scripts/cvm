@@ -1,10 +1,12 @@
 #!/usr/bin/python3
 """Install this repository's scripts and check the deployment. Run on the Mac, in the repository.
 
-  scripts/cvm setup [--add-mac] [--dry-run]
+  scripts/cvm setup [--auto | --add-mac] [--dry-run]
   scripts/cvm install vps|mac [--dry-run] [--adopt]
   scripts/cvm status
-  scripts/cvm sessions
+  scripts/cvm sessions [--sample [SECONDS]]
+  scripts/cvm devices [remove NUMBER [--dry-run]]
+  scripts/cvm switch-vps TARGET.json [--dry-run]
   scripts/cvm list-old-workspaces
   scripts/cvm doctor [--deep]
   scripts/cvm upgrade [--dry-run]
@@ -221,13 +223,14 @@ def evaluate(report, repository, last_cli, deep=False):
     if not report['mosh_server']:
         rows.append(('WARN', 'VPS Mosh', '未找到 mosh-server，使用 SSH'))
     code, output, _ = report['mosh']
-    if code or any(len(line.split()) < 4 for line in output.splitlines()):
+    sockets = [line.split()[3] if len(line.split()) >= 4 else '' for line in output.splitlines()]
+    if code or any(not re.fullmatch(r'.+:6000[1-4]', socket) for socket in sockets):
         rows.append(('WARN', 'Mosh 端口', '无法确认占用，请核对 VPS 的 ss 命令'))
         return rows
-    addresses = [line.split()[3].rsplit(':', 1)[0] for line in output.splitlines()]
-    exposed = [address for address in addresses if not tailnet(address)]
-    rows.append(('WARN' if exposed or len(addresses) >= 4 else 'OK', 'Mosh 端口', '%d/4 占用%s' % (
-        len(addresses), '，非 tailnet 地址：' + ', '.join(exposed) if exposed else '')))
+    ports = {socket.rsplit(':', 1)[1] for socket in sockets}
+    exposed = any(not tailnet(socket.rsplit(':', 1)[0]) for socket in sockets)
+    rows.append(('WARN' if exposed or len(ports) >= 4 else 'OK', 'Mosh 端口', '%d/4 占用%s' % (
+        len(ports), '，存在非 tailnet 监听地址，请核对绑定。' if exposed else '')))
     return rows
 
 
@@ -303,10 +306,10 @@ def deep_transport(launcher, data, send):
         return job.result()
 
 
-def vps(config, action, data, capture):
+def vps(config, action, data, capture, *, fresh=False):
     alias, address, host_key = config[:3]
     daily = config[4] if action == 'sessions' else None
-    pinned = launcher_module().ssh_options(host_key, daily)
+    pinned = launcher_module().ssh_options(host_key, daily, fresh=fresh)
     check_access = action == 'setup' and data['action'] in (
         'access', 'peer', 'prepare', 'configure', 'add-plan', 'add-mac')
     def send(payload):
@@ -378,9 +381,12 @@ def install(target, dry_run, adopt, config=None, snapshot=None, prepared=None, r
     return vps(config, 'apply', data, capture=False).returncode
 
 
-def query(config, action, data):
-    response = vps(config, action, data, capture=True)
+def query(config, action, data, *, fresh=False):
+    response = vps(config, action, data, capture=True, **({'fresh': True} if fresh else {}))
     if response.returncode:
+        if response.returncode == 255:
+            reason = launcher_module().ssh_failure(255, response.stderr, config[1])
+            raise ValueError(reason + '。连接中断时执行结果可能未知，请核对状态，勿直接重试写入。')
         raise ValueError(response.stderr.strip() or 'SSH 失败，退出码 %s' % response.returncode)
     return json.loads(response.stdout)
 
@@ -421,11 +427,11 @@ def exit_monitor(report):
     return report['pidfd']
 
 
-def verified_environment(config, *, runtime=False):
+def verified_environment(config, *, runtime=False, fresh=False):
     request = {'action': 'environment', 'address': config[1]}
     if runtime:
         request.update(action='runtime', launcher=(ROOT / 'scripts/vps/claude-mac.py').read_text())
-    env = query(config, 'setup', request)
+    env = query(config, 'setup', request, **({'fresh': True} if fresh else {}))
     keys = ('TZ', 'LANG', 'LC_ALL', 'LANGUAGE')
     if not isinstance(env, dict) or not all(isinstance(env.get(key), str) and env[key] for key in keys):
         raise ValueError('VPS 环境检查结果不完整，请重新检查。')
@@ -482,20 +488,45 @@ def show_capacity(metrics):
     if 'registered' in metrics:
         print('全服登记 %d 台 Mac，%d 台有项目进程，共 %d 个窗口（含待退出）' %
               (metrics['registered'], metrics['running'], metrics['sessions']))
+    sample = metrics.get('sample')
+    if sample:
+        if sample['state'] == 'ok':
+            print('观察 %d 秒，活跃 %d 窗、低 CPU %d 窗（可能在等模型），最多 %d 个子进程。' %
+                  (sample['seconds'], sample['busy'], sample['quiet'], sample['children']))
+            print('窗口及其子进程平均使用 %.2f 核，单窗采样峰值 %d MiB。' % (sample['cpu'], sample['peak_mib']))
+            if sample['transient']:
+                print('采样期间子进程有变化，短任务的峰值可能未采到。')
+            if sample['swap_in'] or sample['swap_out']:
+                print('WARN  VPS 采样期间发生交换，读入 %d KiB、写出 %d KiB。' %
+                      (sample['swap_in'], sample['swap_out']))
+        else:
+            print('WARN  ' + ('采样期间会话、登记或资源限制有变化' if sample['state'] == 'changed'
+                               else '采样数据不完整') + '，请稍后重试。')
     if 'extra' not in metrics:
         print('WARN  窗口、挂载或资源状态尚未核实，暂不估算新增窗口。')
     else:
-        print('VPS 有效 CPU %.2g 核，1 分钟负载 %.2f，考虑资源限制后可用内存 %d MiB' %
+        label = '采样期间最高 1 分钟负载 %.2f，最低可用内存 %d MiB' if sample else '1 分钟负载 %.2f，可用内存 %d MiB'
+        print(('VPS 有效 CPU %.2g 核，' + label) %
               (metrics['cores'], metrics['load'], metrics['available']))
+        if metrics.get('budget'):
+            print('预留 %d MiB，每个新增窗口按 %d MiB 估算。' % (metrics['reserve'], metrics['budget']))
         extra = metrics['extra']
         if extra is None:
             print('尚无项目内存样本，建议先开 1 个窗口，工作一段时间后再查 sessions。')
         elif not extra:
-            print('建议暂不增加并发，等待负载下降或释放内存后再查。')
+            reasons = []
+            if metrics['load'] >= metrics['cores'] or sample and sample['cpu'] >= metrics['cores']:
+                reasons.append('CPU 负载高')
+            if metrics.get('reserve', 0) + metrics.get('budget', 0) > metrics['available']:
+                reasons.append('内存余量不足')
+            if sample and (sample['swap_in'] or sample['swap_out']):
+                reasons.append('交换空间有读写')
+            print('建议暂不增加并发，' + ('、'.join(reasons) or '资源紧张') + '。')
         else:
-            print('按会话主进程最高峰值 %d MiB，建议逐个增至 %d 个并发窗口。'
+            peak = max(metrics['peak'], sample['peak_mib']) if sample else metrics['peak']
+            print('按单窗峰值 %d MiB，建议逐个增至 %d 个并发窗口。'
                   '每台新 Mac 开 1 个，可试增至 %d 台同时使用。' %
-                  (metrics['peak'], metrics['sessions'] + extra, metrics['running'] + extra))
+                  (peak, metrics['sessions'] + extra, metrics['running'] + extra))
     ports = metrics['mosh_free']
     print('Mosh 端口余量未知' if ports is None else 'Mosh 可用端口 %d/4，端口不足时走私网 SSH。' % ports)
 
@@ -526,7 +557,8 @@ def show_sessions(result):
     summary = result.get('mounts')
     if result.get('capacity'):
         metrics = dict(result['capacity'])
-        if pending or unconfirmed or not summary or summary['missing'] or summary['unmatched']:
+        if (pending or unconfirmed or not summary or summary['missing'] or summary['unmatched']
+                or summary.get('health', {}).get('state', 'ok') != 'ok'):
             metrics.pop('extra', None)
         show_capacity(metrics)
     if summary is None:
@@ -541,13 +573,29 @@ def show_sessions(result):
         print('WARN  等旧进程退出后再写入。同项目共享挂载期间，已打开的文件仍可能短暂可写。')
     if not result['sessions'] and not summary['total']:
         print('本机没有项目会话或挂载。')
+    health = summary.get('health', {})
+    if health.get('state') == 'ok':
+        print('OK  本机 %d 个活跃挂载均能完成新的路径查询。' % health['checked'])
+    elif health:
+        if health['state'] == 'failed':
+            print('FAIL  %d 个挂载无响应或读失败。网络恢复后再查 status，先核对文件再决定是否重做写入。' % health['failed'])
+        else:
+            print('WARN  挂载已变化或未完成全部探测，请稍后重查 status。')
+        return False
     return not unconfirmed and not summary['missing']
 
 
-def sessions():
+def sessions(sample_seconds=0):
     settings = launcher_module().load_config(include_mosh=True)
     checksums = {dest: digest((ROOT / source).read_bytes()) for source, dest, *_ in VPS_FILES}
-    return 0 if show_sessions(query(settings, 'sessions', {'checksums': checksums})) else 1
+    data = {'checksums': checksums}
+    if sample_seconds:
+        data['sample_seconds'] = sample_seconds
+    result = query(settings, 'sessions', data)
+    ok = show_sessions(result)
+    if sample_seconds and (result.get('capacity') or {}).get('sample', {}).get('state') != 'ok':
+        return 1
+    return 0 if ok else 1
 
 
 def list_workspaces():
@@ -716,9 +764,21 @@ def check_window_policy(root):
     if (len({launcher['project_mount'](control, project, p) for p in peers}) != len(peers)
             or sorted(map(len, launcher['registered_processes'](control, proc).values())) != [1, 2]):
         raise ValueError('同路径项目的多机挂载或会话计数异常。')
-    estimate = runpy.run_path(str(ROOT / 'scripts/cvm_checks.py'))['headroom']
+    server = runpy.run_path(str(ROOT / 'scripts/setup_vps.py'))
+    bridge = runpy.run_path(str(ROOT / 'scripts/vps/mac-project.py'))
+    selected = {n: dict(transport='tailscale', tailscale_ip='100.64.0.%d' % n,
+                        user='example', home='/Users/example') for n in (2, 12)}
+    layout = server['registration_for'](selected)
+    if (server['device_map'](json.dumps(layout).encode()) != selected
+            or bridge['devices_for'](layout) != {'b-': selected[2], 'm12-': selected[12]}):
+        raise ValueError('移除设备后，其余设备的回连编号发生变化。')
+    checks = runpy.run_path(str(ROOT / 'scripts/cvm_checks.py'))
+    estimate = checks['headroom']
+    if checks['budgets'](4096, 800) != (820, 1200):
+        raise ValueError('容量检查预留内存或子进程峰值预算异常。')
     if (estimate(3072, 4096, 4, .2, 600) != 2 or estimate(3072, 4096, 4, 4, 600) != 0
-            or estimate(600, 960, 1, .2, 400) != 0 or estimate(600, 960, 1, .2, None) is not None):
+            or estimate(600, 960, 1, .2, 400) != 0 or estimate(767, 960, 1, .2, None) != 0
+            or estimate(768, 960, 1, .2, None) is not None):
         raise ValueError('容量检查未区分空闲、负载过高或可用内存不足。')
     # A busy unmount is retryable. A changed generation is final.
     attempts = iter((None, False, True))
@@ -752,7 +812,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
     with check_directory() as temp:
         check_maintenance_guard(Path(temp).resolve())
         check_window_policy(Path(temp).resolve())
-        print('OK    本地模拟多机同路径隔离、会话计数、容量建议、同目录重开、临时占用后重试、挂载变化后停止')
+        print('OK    本地模拟移除后编号不变、多机同路径隔离、会话计数、容量建议、同目录重开、临时占用后重试、挂载变化后停止')
         print('OK    本地模拟维护预检，空闲时放行，有挂载或其他 Mac 仍有会话时停止。')
         check_rollback_history(Path(temp).resolve())
         print('OK    本地模拟两端回退候选，单端备份损坏时已排除该版本。')
@@ -786,9 +846,9 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
                 raise ValueError('临时项目的受保护文件已被修改。')
         if type(result.get('ssh_config_d')) is not bool:
             raise ValueError('缺少 VPS 私有挂载命名空间 SSH 回连结果。')
-        if (project / 'reply.txt').read_text() != token[::-1]:
-            raise ValueError('Mac 读回的测试文件与等长改写后的内容不匹配。')
-        print('OK    临时项目 SSHFS 双向读写和等长改写后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
+        if (project / 'reply.txt').read_text() != token:
+            raise ValueError('Mac 读回的测试文件与原子替换后的内容不匹配。')
+        print('OK    临时项目 SSHFS 双向读写、等长改写、原子替换和卸载重挂后重读、Git 和 rg 的 Mac 路由、Bash 与 Monitor 权限、#vps')
         print('OK    Git 复合命令提交说明保留原文，Git 和 rg 报错隐藏 Mac 项目路径')
         print('OK    私有挂载命名空间内 SSH 回连成功，/etc/ssh/ssh_config.d/*.conf',
               '存在' if result['ssh_config_d'] else '未发现，含系统片段的场景仍待验证')
@@ -1052,7 +1112,7 @@ def main(argv):
                      deployment_snapshot, installation_plans)
     if argv[:1] == ['probe']:
         return probe(json.load(sys.stdin))
-    if argv[:1] in (['doctor'], ['status'], ['sessions'], ['list-old-workspaces'],
+    if argv[:1] in (['doctor'], ['status'], ['sessions'], ['devices'], ['switch-vps'], ['list-old-workspaces'],
                     ['upgrade'], ['rollback'], ['uninstall']) and ROOT is not None:
         sys.dont_write_bytecode = True
         try:
@@ -1060,6 +1120,14 @@ def main(argv):
                 return status()
             if argv == ['sessions']:
                 return sessions()
+            if argv[:2] == ['sessions', '--sample'] and len(argv) <= 3:
+                seconds = argv[2] if len(argv) == 3 else '10'
+                if not re.fullmatch(r'[2-9]|[12][0-9]|30', seconds):
+                    raise ValueError('采样时长须为 2 至 30 秒。')
+                return sessions(int(seconds))
+            if argv[0] in ('devices', 'switch-vps'):
+                import runpy
+                return runpy.run_path(str(ROOT / 'scripts/cvm_devices.py'))['manage'](argv, globals())
             if argv == ['list-old-workspaces']:
                 return list_workspaces()
             if argv in (['doctor'], ['doctor', '--deep']):

@@ -55,7 +55,9 @@ class WantsMosh(unittest.TestCase):
             os.symlink('/bin/sh', directory + '/mosh-server')
             self.assertIn('无法确认', probe())
             for body, expected in [('echo partial; exit 1', '无法确认'), ('exit 0', None),
-                                   ('echo one; echo two; echo three; echo four', '已满')]:
+                                   ('echo partial', '无法确认'),
+                                   ('for i in 1 2 3 4; do echo U 0 0 0.0.0.0:6000$i; done', '已满'),
+                                   ('for i in 1 2; do echo U 0 0 0.0.0.0:6000$i; echo U 0 0 [::]:6000$i; done', None)]:
                 with open(directory + '/ss', 'w') as handle:
                     handle.write('#!/bin/sh\n' + body + '\n')
                 os.chmod(directory + '/ss', 0o700)
@@ -132,6 +134,20 @@ class Diagnosis(unittest.TestCase):
             for key in ('controlpath', 'identityfile'):
                 self.assertNotEqual(effective[0][key], effective[1][key])
 
+    def test_fresh_verification_ignores_preexisting_multiplexers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = os.path.join(directory, 'ssh.config')
+            with open(config, 'w') as handle:
+                handle.write('Host *\n ControlMaster auto\n ControlPersist 1h\n ControlPath ~/.ssh/old-master\n')
+            for daily in (None, 'daily'):
+                options = launcher.ssh_options('example.invalid', daily, fresh=True)
+                result = subprocess.run(['/usr/bin/ssh', '-G', '-T', '-F', config, *options, 'example.invalid'],
+                                        text=True, capture_output=True, check=True, timeout=5)
+                fields = dict(line.split(None, 1) for line in result.stdout.splitlines() if ' ' in line)
+                self.assertIn(fields['controlmaster'], ('false', 'no'))
+                self.assertIn(fields['controlpersist'], ('false', 'no', '0'))
+                self.assertIn(fields.get('controlpath'), (None, 'none'))
+
     def test_new_account_is_checked_without_management_fallback(self):
         settings = launcher.load_config(dict(CONFIG, session_ssh_alias='DAILY'), include_mosh=True)
         with mock.patch('subprocess.run') as run:
@@ -198,6 +214,22 @@ class Main(unittest.TestCase):
 
     def remote(self, *args):
         return ['/root/.local/bin/claude-mac', '--mac-project', CWD, '--grant', 'a' * 64 + '.' + 'b' * 32, '--', *args]
+
+    def test_preflight_timeout_or_target_change_cannot_start_a_session(self):
+        old = ('ADMIN', '100.70.1.2', 'old', False, 'DAILY')
+        new = ('NEW', '100.70.1.3', 'new', False, 'DAILY2')
+        with mock.patch('sys.platform', 'darwin'), mock.patch.object(launcher, 'load_config', side_effect=[old, old, new]), \
+                mock.patch('subprocess.run', side_effect=[subprocess.TimeoutExpired('ssh', 20),
+                                                          subprocess.CompletedProcess([], 0)]) as run, \
+                mock.patch.object(launcher, 'lease', return_value=nullcontext('ticket')) as lease, \
+                mock.patch('subprocess.call') as client:
+            with self.assertRaisesRegex(SystemExit, '预检超时'):
+                launcher.main()
+            self.assertEqual(run.call_args.kwargs['timeout'], 20)
+            lease.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, '已切换 VPS'):
+                launcher.main()
+            client.assert_not_called()
 
     def test_daily_never_switches_to_root_on_ssh_mosh_or_public_fallback(self):
         for options in ({}, {'tty': False}):

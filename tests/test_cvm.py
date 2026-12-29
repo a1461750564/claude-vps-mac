@@ -169,6 +169,13 @@ class Evaluate(unittest.TestCase):
         levels = self.levels(healthy(self.repository), last='2.1.296 (Claude Code)')
         self.assertEqual(set(levels.values()), {'OK'}, levels)
 
+    def test_mosh_duplicate_addresses_use_one_port_and_unknown_output_warns(self):
+        report = healthy(self.repository)
+        report['mosh'][1] = '\n'.join([report['mosh'][1]] * 4)
+        self.assertIn(('OK', 'Mosh 端口', '1/4 占用'), cvm.evaluate(report, self.repository, None))
+        report['mosh'][1] = 'invalid record'
+        self.assertEqual(self.levels(report)['Mosh 端口'], 'WARN')
+
     def test_ambiguous_peer_and_unavailable_mosh_diagnostics(self):
         report = healthy(self.repository)
         report['mac'][1] += '\npeer: ' + 'b' * 64

@@ -107,7 +107,7 @@ cat /etc/ssh/ssh_host_ed25519_key.pub
 
 ## 3. Mac 到 VPS 的管理入口
 
-沿用现有已验证的管理入口。根据 `examples/mac-ssh.config` 合并 `~/.ssh/config`，填写固定公网主机名/IP、SSH端口及认证方式。
+沿用现有已验证的管理入口。根据 `examples/mac-ssh.config` 合并 `~/.ssh/config`，将 `HostName` 填为 VPS 的 Tailscale IPv4，另填 SSH 端口及认证方式。`HostKeyAlias` 填已核实的主机密钥名称，可继续使用原主机名或 IP。它只用于匹配已信任的主机公钥。
 
 若使用服务商原密码，去掉模板的 `IdentityFile`，设置 `PubkeyAuthentication no` 和 `PreferredAuthentications password`；保留 `ControlMaster auto`、`ControlPersist` 和 `ControlPath`。先按第 4 节交互登录管理入口建立复用连接，密码不写入启动器配置。`cvm setup`、`cvm install vps` 和 `cvm doctor` 不主动询问密码，需要先通过同一别名、Tailscale地址和HostKeyAlias建立已认证连接。VPS自动回连Mac仍使用前文登记的专用公钥，与管理登录分开。
 

@@ -142,7 +142,9 @@ class TwoMacs(unittest.TestCase):
         shutil.copyfile(ROOT / 'scripts/vps/claude-mac.py', launcher_path)
         table = self.home / 'mounts'
         table.write_text('1 1 0:1 / / rw - ext4 root rw\n')
-        with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=table):
+        entry = self.home / 'bridge'
+        entry.write_text('')
+        with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=table, BRIDGE=entry):
             for n in (3, 4):
                 peer, source = self.extra_device(n)
                 old = self.state.read_bytes()
@@ -466,6 +468,7 @@ class TwoMacs(unittest.TestCase):
                 mock.patch.object(checks, 'invoke', side_effect=[peer, '2.1.358', 'Bash|Monitor onFailure=block']), \
                 mock.patch.object(checks, 'exercise', return_value=(42, {}, {})) as exercise, \
                 mock.patch.object(checks, 'check_exit_cleanup') as automatic, \
+                mock.patch.object(checks, 'check_remount') as remount, \
                 mock.patch.object(checks, 'cleanup') as cleanup, \
                 mock.patch.object(launcher, 'needs_mount_upgrade', return_value=False) as options, \
                 mock.patch.object(launcher, 'mount_project') as mount, mock.patch.object(launcher, 'mounts', return_value={}), \
@@ -485,6 +488,7 @@ class TwoMacs(unittest.TestCase):
         source = ('fuse.sshfs', launcher.mount_source(session.name, peer))
         options.assert_called_once_with(session, source[1])
         self.assertEqual(automatic.call_args.args[1:], (self.control, session, source, peer))
+        self.assertEqual(remount.call_args.args[1:], (project, session, peer, source, token))
         self.assertEqual(cleanup.call_args.args[1:], (self.control, session, source))
 
     def test_enrollment_preserves_original_and_rejects_changed_address(self):
@@ -509,7 +513,9 @@ os.execv = local_ssh
                        launcher_hash=hashlib.sha256(entry.read_bytes()).hexdigest())
         mountinfo = self.home / 'mountinfo'
         mountinfo.write_text('1 1 0:1 / / rw - ext4 root rw\n')
-        with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=mountinfo), \
+        entry = self.home / 'bridge'
+        entry.write_text(source)
+        with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=mountinfo, BRIDGE=entry), \
                 mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]):
             plan = setup.add_mac(request)
             self.assertEqual(self.state.read_bytes(), original)
@@ -536,6 +542,11 @@ os.execv = local_ssh
                 setup.add_mac(dict(request, action='add-mac', **plan))
             self.assertEqual(self.state.read_bytes(), original)
             mountinfo.write_text('1 1 0:1 / / rw - ext4 root rw\n')
+            entry.write_text(source + '# changed\n')
+            with self.assertRaisesRegex(ValueError, '回连入口'):
+                setup.add_mac(dict(request, action='add-mac', **plan))
+            self.assertEqual(self.state.read_bytes(), original)
+            entry.write_text(source)
             result = setup.add_mac(dict(request, action='add-mac', **plan))
             self.assertEqual(Path(result['backup']).read_bytes(), original)
             self.assertEqual(json.loads(self.state.read_bytes()), self.data)

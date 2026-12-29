@@ -107,24 +107,115 @@ def mosh_free():
         return None
 
 
+def budgets(total, peak):
+    # Space for SSHFS, children and short spikes. Never tune down from a brief idle sample.
+    return max(256, (total + 4) // 5), max(512, ((peak or 0) * 3 + 1) // 2)
+
+
 def headroom(available, total, cores, load, peak):
     """Advisory, never a gate. Avoid extrapolating from an idle host."""
-    reserve = max(256, (total + 4) // 5)
+    reserve, budget = budgets(total, peak)
     if load >= cores or available <= reserve:
         return 0
     if peak is None:
-        return None if available >= 512 else 0
-    # Per-window main-process high water mark plus room for SSHFS, children
-    # and short spikes. Recheck after each addition, especially on small VPSs.
-    budget = max(512, (peak * 3 + 1) // 2)
+        return None if available - reserve >= budget else 0
     return min((available - reserve) // budget, max(1, int(cores - load)))
 
 
-def capacity(launcher, bridge, control, sample, *, local_count=0):
+class SampleChanged(Exception):
+    """A window exited, restarted, or changed resource limits during sampling."""
+
+
+def window_usage(root):
+    """Follow only children of registered windows. Account for worker-thread forks."""
+    todo = [(root, None)]
+    seen = set()
+    ticks = pages = tasks = 0
+    while todo:
+        proc, parent = todo.pop()
+        try:
+            # comm is arbitrary bytes and may contain spaces and parentheses.
+            fields = (proc / 'stat').read_bytes().rpartition(b') ')[2].split()
+            if parent is None:
+                if fields[0] in (b'Z', b'X'):
+                    raise SampleChanged
+                birth = fields[19]
+            elif fields[1] != parent or proc.stat().st_uid != os.geteuid():
+                continue
+            key = (proc.name, fields[19])
+            if key in seen:
+                continue
+            seen.add(key)
+            # Include reaped descendants, including short jobs between observations.
+            ticks += sum(map(int, fields[11:15]))
+            pages += int(fields[21])
+            for task in (proc / 'task').iterdir():
+                tasks += 1
+                check(tasks <= 4096, '进程树过大。')
+                try:
+                    children = (task / 'children').read_bytes().split()
+                except (FileNotFoundError, ProcessLookupError):
+                    if task.exists():
+                        raise OSError('无法核实子进程。')
+                    continue  # A short-lived thread ended.
+                for pid in children:
+                    check(pid.isdigit(), '子进程记录无效。')
+                    todo.append((proc.parent / pid.decode('ascii'), proc.name.encode()))
+        except (FileNotFoundError, ProcessLookupError):
+            if parent is None:
+                raise SampleChanged
+    check(tasks > 0 and pages > 0, '缺少进程内存样本。')
+    return birth, ticks, (pages * os.sysconf('SC_PAGE_SIZE') + 1048575) // 1048576, seen
+
+
+def swap_counts(path=Path('/proc/vmstat')):
+    values = dict(line.split() for line in path.read_text().splitlines() if line.startswith(('pswpin ', 'pswpout ')))
+    return tuple(int(values[key]) * os.sysconf('SC_PAGE_SIZE') // 1024 for key in ('pswpin', 'pswpout'))
+
+
+def sample_load(seconds, processes, unchanged, available, total, cores, load):
+    started = time.monotonic()
+    start_in, start_out = swap_counts()
+    peak = children = 0
+    transient = False
+    for offset in range(seconds + 1):
+        if offset:
+            time.sleep(max(0, started + offset - time.monotonic()))
+            current, limit, cpu_limit = resource_limits(memory())
+            if not unchanged() or (limit, cpu_limit) != (total, cores):
+                raise SampleChanged
+            available = min(current, available)
+            load = max(load, os.getloadavg()[0])
+        readings = [window_usage(p) for p in processes]
+        if not offset:
+            first = readings
+        for initial, current in zip(first, readings):
+            if initial[0] != current[0]:
+                raise SampleChanged
+            transient |= initial[3] != current[3]
+            peak = max(peak, current[2])
+        children = max(children, sum(len(item[3]) - 1 for item in readings))
+    duration = time.monotonic() - started
+    end_in, end_out = swap_counts()
+    check(end_in >= start_in and end_out >= start_out, '交换计数异常。')
+    ticks = duration * os.sysconf('SC_CLK_TCK')
+    activity = [max(0, b[1] - a[1]) / ticks for a, b in zip(first, readings)]
+    busy = sum(n >= .05 for n in activity)
+    return dict(seconds=seconds, state='ok', busy=busy, quiet=len(processes) - busy,
+                children=children, peak_mib=peak, cpu=round(sum(activity), 3), transient=transient,
+                min_available=available, max_load=load, swap_in=end_in - start_in, swap_out=end_out - start_out)
+
+
+def capacity(launcher, bridge, control, sample, *, local_count=0, sample_seconds=0):
     """Only aggregate counts cross the wire. Include pending windows in resource use."""
+    check(type(sample_seconds) is int and (sample_seconds == 0 or 2 <= sample_seconds <= 30), '采样时长须为 2 至 30 秒。')
     result = {'mosh_free': mosh_free()}
+    if sample_seconds:
+        result['sample'] = dict(seconds=sample_seconds, state='unavailable')
     try:
-        data = json.loads((control / 'mac-connection.json').read_text(), object_pairs_hook=bridge['unique_keys'])
+        registration = control / 'mac-connection.json'
+        initial = registration.read_bytes()
+        data = json.loads(initial, object_pairs_hook=bridge['unique_keys'])
         devices = bridge['devices_for'](data)
         groups = launcher['registered_processes'](control)
         processes = [p for group in groups.values() for p in group]
@@ -132,6 +223,14 @@ def capacity(launcher, bridge, control, sample, *, local_count=0):
         result.update(registered=len(devices), running=len(groups), sessions=len(processes))
         available, total, cores = resource_limits(sample)
         load = os.getloadavg()[0]
+        if sample_seconds:
+            expected = {k: sorted(v) for k, v in groups.items()}
+
+            def unchanged():
+                current = launcher['registered_processes'](control)
+                return registration.read_bytes() == initial and {k: sorted(v) for k, v in current.items()} == expected
+
+            measured = sample_load(sample_seconds, processes, unchanged, available, total, cores, load)
         peaks = []
         for process in processes:
             lines = (process / 'status').read_text().splitlines()
@@ -139,14 +238,57 @@ def capacity(launcher, bridge, control, sample, *, local_count=0):
             check(peak > 0, '缺少会话内存峰值。')
             peaks.append((peak + 1023) // 1024)
         peak = max(peaks, default=None)
-        result.update(available=available, total=total, cores=cores, load=load, peak=peak,
-                      extra=headroom(available, total, cores, load, peak))
+        required = peak
+        pressure = False
+        if sample_seconds:
+            if not unchanged():
+                raise SampleChanged
+            result['sample'] = measured
+            available = measured['min_available']
+            load = measured['max_load']
+            required = max(peak, measured['peak_mib']) if peak else None
+            pressure = measured['swap_in'] or measured['swap_out']
+        reserve, budget = budgets(total, required)
+        effective_load = max(load, measured['cpu']) if sample_seconds else load
+        result.update(available=available, total=total, cores=cores, load=load, peak=peak, reserve=reserve,
+                      budget=budget, extra=0 if pressure else headroom(available, total, cores, effective_load, required))
+    except SampleChanged:
+        result['sample']['state'] = 'changed'
     except (OSError, AttributeError, KeyError, IndexError, TypeError, ValueError, StopIteration, ZeroDivisionError):
         pass  # No numeric estimate if the metrics or registration could not be verified.
     return result
 
 
-def session_report(checksums):
+def mount_health(launcher, observed, active):
+    """One bounded, fresh lookup per distinct current mount. No automatic repair."""
+    points = active & observed.keys()
+    if not points:
+        return {}
+    # Limit the time spent starting lookups, not the number of connected Macs.
+    deadline = time.monotonic() + 15
+
+    def probe(point):
+        if time.monotonic() >= deadline:
+            return None
+        try:
+            return launcher['probe_mount'](point) is None
+        except (OSError, subprocess.SubprocessError):
+            return False
+    with ThreadPoolExecutor(min(len(points), 8)) as pool:
+        responses = list(pool.map(probe, points))
+    failed = responses.count(False)
+    if None in responses and not failed:
+        return {'state': 'unverified'}
+    try:
+        after = launcher['mounts']()
+    except OSError:
+        return {'state': 'unverified'}
+    if any(after.get(p) != observed[p] for p in points):
+        return {'state': 'changed'}
+    return {'state': 'failed' if failed else 'ok', 'checked': len(points) - responses.count(None), 'failed': failed}
+
+
+def session_report(checksums, sample_seconds=0, *, probe=False):
     sessions = None
     summary = None
     sample = memory()
@@ -160,23 +302,42 @@ def session_report(checksums):
         except SystemExit as error:
             raise ValueError(str(error)) from error
         control = (HOME / 'claude-vps-mac').resolve()
-        try:
-            observed = {point: mount for point, mount in launcher['mounts']().items()
-                        if launcher['belongs_to'](control, point, mount, peer)}
-        except OSError:
-            observed = None
-        sessions = launcher['active_sessions'](control, peer=peer, observed=observed)
-        metrics = capacity(launcher, bridge, control, sample, local_count=len(sessions))
+
+        def local_view():
+            try:
+                observed = {point: mount for point, mount in launcher['mounts']().items()
+                            if launcher['belongs_to'](control, point, mount, peer)}
+            except OSError:
+                observed = None
+            return observed, launcher['active_sessions'](control, peer=peer, observed=observed)
+
+        observed, sessions = local_view()
+        metrics = capacity(launcher, bridge, control, sample, local_count=len(sessions), sample_seconds=sample_seconds)
+        if sample_seconds:
+            sample = memory()
+            latest = local_view()
+            if latest != (observed, sessions) or metrics['sample']['state'] == 'changed':
+                observed, sessions = latest
+                # The first fleet count and port snapshot may now be wrong.
+                metrics = dict(mosh_free=mosh_free(), sample=dict(seconds=sample_seconds, state='changed'))
         if observed is None or any(row.get('state') != 'current' for row in sessions):
             metrics.pop('extra', None)
         if observed is not None:
             points = set(observed)
             active = {launcher['project_mount'](control, os.fsencode(row['project']), peer)
                       for row in sessions if row.get('state') not in ('previous', 'unknown')}
-            # No stat on potentially disconnected SSHFS. Never report another
+            # Passive sessions never probes a disconnected mount. Never report another
             # Mac's project paths, grant digests or even its mount count.
             summary = {'total': len(points), 'unmatched': len(points - active),
                        'missing': len(active - points)}
+            if probe:
+                current = {launcher['project_mount'](control, os.fsencode(row['project']), peer)
+                           for row in sessions if row.get('state') == 'current'}
+                health = mount_health(launcher, observed, current)
+                if health:
+                    summary['health'] = health
+                    if health['state'] != 'ok':
+                        metrics.pop('extra', None)
         else:
             for row in sessions:
                 row['state'] = 'unknown'
@@ -192,7 +353,7 @@ def routing_matcher():
 
 def connection(checksums, token=''):
     result = {'mac': False, 'peer': None, 'cli': None, 'routing': None}
-    result.update(session_report(checksums))
+    result.update(session_report(checksums, probe=True))
     try:
         result['cli'] = invoke([CLI, '--version'])
         if result['sessions'] is not None and verified(HOOK, checksums):
@@ -829,6 +990,10 @@ def exercise(project, session, peer, token, environment, hook_commands):
               + ' && printf %s ' + shlex.quote(token[::-1]) + ' > reply.txt')
     invoke([RUN, update], env=env)
     check(reply.read_text() == token[::-1], 'Mac 等长改写后，SSHFS 未读到最新内容。')
+    # Editors also save by replacing an inode. Close and reopen instead of
+    # attributing an old, still-open descriptor to the new file.
+    invoke([RUN, 'printf %s ' + shlex.quote(token) + ' > atomic.new && mv atomic.new reply.txt'], env=env)
+    check(reply.read_text() == token, 'Mac 原子替换后，SSHFS 未读到最新内容。')
     local = run_hook({'tool_name': 'Bash', 'tool_input': {'command': 'uname -s #vps'}})
     check(not local and invoke(['/bin/bash', '-c', 'uname -s #vps'], env=env) == 'Linux', '#vps 路由异常。')
     privacy = check_tool_environment(env, environment)
@@ -1061,6 +1226,18 @@ def check_mount_launch(launcher):
           '挂载进程未脱离首个终端，关闭该窗口可能中断其他窗口。')
 
 
+def check_remount(launcher, project, session, peer, source, token):
+    # Only reopen our disposable deep-check project after its own watcher
+    # acknowledged a clean unmount. Never disrupt a user's existing transport.
+    check(session not in launcher['mounts'](), '临时挂载未释放，未尝试重新挂载。')
+    launcher['mount_project'](project, session, peer)
+    check(launcher['mounts']().get(session) == source and not launcher['needs_mount_upgrade'](session, source[1]),
+          '重新挂载后来源或 SSHFS 选项不符。')
+    check((session / 'reply.txt').read_text() == token
+          and (session / 'window-probe').read_bytes() == b'first-survivor',
+          '重新挂载后未读到临时项目最新内容。')
+
+
 def deep_locked(request, control):
     project, token = request['project'], request['token']
     check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
@@ -1096,7 +1273,7 @@ def deep_locked(request, control):
     try:
         launcher['mount_project'](project, session, peer)
         check(not launcher['needs_mount_upgrade'](session, source[1]),
-              '无法核实当前 SSHFS 进程的 contain_symlinks 或缓存参数，不能确认挂载可复用。')
+              '无法核实当前 SSHFS 进程的 contain_symlinks、reconnect 或缓存参数，不能确认挂载可复用。')
         check_sshfs_links(session, token)
         check_window_cleanup(launcher, peer, request.get('closed_window', ''), session, source)
         private_ssh_probe(session, env)
@@ -1105,6 +1282,7 @@ def deep_locked(request, control):
         pid, privacy, timings = exercise(project, session, binding, token, request['environment'], hook_commands)
         os.chdir(HOME)
         check_exit_cleanup(launcher, control, session, source, peer)
+        check_remount(launcher, project, session, peer, source, token)
     finally:
         os.chdir(HOME)
         cleanup(launcher, control, session, source)
@@ -1146,7 +1324,7 @@ if __name__ == '__main__':
             os.environ['CVM_GRANT'] = token
             result = deep(data)
         elif action == 'sessions':
-            result = session_report(data['checksums'])
+            result = session_report(data['checksums'], data.get('sample_seconds', 0))
         else:
             result = connection(data['checksums'], token)
         print(json.dumps(result))

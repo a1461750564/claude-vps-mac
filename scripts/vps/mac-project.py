@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 # cvm: numbered-mac-registration-v1
+# cvm: sparse-mac-registration-v2
 """Run project commands on the registered Mac through a pinned SSH connection."""
 import hashlib
 import ipaddress
@@ -56,6 +57,18 @@ def alias_for(slot):
 def devices_for(data):
     if not isinstance(data, dict):
         raise ValueError('无效的 Mac 登记')
+    if 'slots' in data:
+        # After a retirement keep the SSH alias, project path and binding of
+        # each remaining device. Even a single remaining B is still B.
+        slots = data['slots']
+        if set(data) != {'slots'} or not isinstance(slots, dict) or not slots:
+            raise ValueError('无效的 Mac 编号登记')
+        devices = {}
+        for number, device in slots.items():
+            if not re.fullmatch('[1-9][0-9]*', number):
+                raise ValueError('无效的 Mac 登记编号')
+            devices[{'1': 'a-', '2': 'b-'}.get(number, 'm' + number + '-')] = device
+        return devices
     if 'transport' in data:
         if any(k in ('primary', 'secondary') or k.startswith('mac-') for k in data):
             raise ValueError('不能混用单机和多机登记')
@@ -83,7 +96,7 @@ def select_mac(data, peer):
         sources[address] = slot
 
     connection = os.environ.get('SSH_CONNECTION', '').split()
-    if len(devices) > 1:
+    if '' not in devices:
         if peer is None and any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'CVM_SESSION_ID')):
             raise ValueError('项目会话缺少 Mac 身份')
         if peer is not None:

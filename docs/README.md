@@ -2,6 +2,8 @@
 
 [项目首页](../README.md) · [配置模板](../examples/README.md) · [更新日志](../CHANGELOG.md)
 
+**v2.0.0 候选版**　[自动识别安装](deploy.md#自动识别安装方式) · [断线后继续工作](operations.md#断线后继续工作) · [容量采样](operations.md#多会话与容量) · [设备管理](operations.md#设备管理) · [切换 VPS](operations.md#切换-vps) · [升级与回退](operations.md#v200-升级与回退)
+
 ## 第一次部署
 
 从[部署指南](deploy.md)开始。配置两端时，按下面的顺序打开对应章节。使用向导时只做准备部分，等向导提示再登录 Claude。

@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 # cvm: numbered-mac-registration-v1
+# cvm: sparse-mac-registration-v2
 """Run native VPS Claude against a live SSHFS projection of the Mac project."""
 import fcntl
 import hashlib
@@ -17,7 +18,7 @@ import time
 
 
 REQUIRED_MOUNT_OPTIONS = (
-    'contain_symlinks',
+    'contain_symlinks', 'reconnect',
     'dir_cache=yes', 'dcache_timeout=2', 'direct_io', 'sshfs_sync',
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
     'ssh_command=/usr/local/bin/mac-project sftp',
@@ -169,9 +170,14 @@ def check_routing(cli, *, diagnostic=False):
     for path in [managed / 'managed-settings.json', *(managed / 'managed-settings.d').glob('*.json')]:
         if path.is_file():
             check_settings(json.loads(path.read_text()), path)
-    check_hook_script(script, hook.get('timeout', 10), 'args' in hook)
-    version = subprocess.run([cli, '--version'], stdin=subprocess.DEVNULL, text=True,
-                             capture_output=True, timeout=10)
+    # The probes share no input. Complete both before opening a mount, and
+    # join the worker before the launcher forks its exit watcher.
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(1) as pool:
+        version_check = pool.submit(subprocess.run, [cli, '--version'], stdin=subprocess.DEVNULL,
+                                    text=True, capture_output=True, timeout=10)
+        check_hook_script(script, hook.get('timeout', 10), 'args' in hook)
+        version = version_check.result()
     match = re.match(r'^(\d+)\.(\d+)\.(\d+)\b', version.stdout.strip())
     if version.returncode or not match or tuple(map(int, match.groups())) < (2, 1, 314):
         raise RuntimeError('当前桥接要求 Claude Code 2.1.314 或更新版本，请核对 CLI 版本。')
@@ -182,7 +188,7 @@ def check_routing(cli, *, diagnostic=False):
 
 def mount_options_outdated(options):
     """Reject implicit defaults as well as conflicting cache or link options."""
-    conflicts = {b'auto_cache', b'no_contain_symlinks', b'follow_symlinks', b'transform_symlinks'}
+    conflicts = {b'no_reconnect', b'auto_cache', b'no_contain_symlinks', b'follow_symlinks', b'transform_symlinks'}
     return not conflicts.isdisjoint(options) or any(o.encode() not in options for o in REQUIRED_MOUNT_OPTIONS)
 
 
@@ -365,7 +371,8 @@ def follow_window(fd, peer, key, connection, startup=None, *, on_live=None):
     registration = startup
 
     def confirm():
-        nonlocal startup, on_live
+        nonlocal startup, on_live, delay
+        delay = 1000
         if startup:
             startup.sendall(b'1')
             startup = None
@@ -375,7 +382,7 @@ def follow_window(fd, peer, key, connection, startup=None, *, on_live=None):
 
     while not exited(fd, 0):
         try:
-            closed = window_event(fd, peer, key, connection, confirm if startup or on_live else None)
+            closed = window_event(fd, peer, key, connection, confirm)
         except (OSError, subprocess.TimeoutExpired):
             closed = False
         if startup is not None:
@@ -586,7 +593,7 @@ def mount_project(project, session, peer):
             if mount != expected:
                 reason = '挂载属于旧版本或其他 Mac'
             elif needs_mount_upgrade(session, source):
-                reason = '无法确认旧挂载的 contain_symlinks 或缓存参数'
+                reason = '无法确认旧挂载的 contain_symlinks、reconnect 或缓存参数'
             else:
                 reason = probe_mount(session)
             if reason:
@@ -618,7 +625,7 @@ def mount_project(project, session, peer):
             if any(session.iterdir()):
                 raise RuntimeError('项目挂载目录非空，请先核对，未覆盖文件。')
             options = [
-                'fsname=' + source, 'idmap=user', 'reconnect',
+                'fsname=' + source, 'idmap=user',
                 'BatchMode=yes', 'ConnectTimeout=10',
                 'ServerAliveInterval=10', 'ServerAliveCountMax=2',
                 *REQUIRED_MOUNT_OPTIONS, 'nodev', 'nosuid',

@@ -266,6 +266,16 @@ class Routing(unittest.TestCase):
         paths.start().side_effect = lambda p: self.home / 'managed' if p == '/etc/claude-code' else Path(p)
         self.addCleanup(paths.stop)
 
+    def test_version_and_hook_overlap_and_both_must_pass(self):
+        import threading
+        rendezvous = threading.Barrier(2, timeout=4)
+        def version(*args, **kwargs):
+            rendezvous.wait()
+            return subprocess.CompletedProcess([], 0, '2.1.314 (Claude Code)')
+        with mock.patch.object(claude_mac, 'check_hook_script', side_effect=lambda *_: rendezvous.wait()), \
+                mock.patch('subprocess.run', side_effect=version):
+            self.assertEqual(claude_mac.check_routing('cli'), 'Bash|Monitor')
+
     def test_routing_still_rejects_project_variables_and_managed_overrides(self):
         with mock.patch.dict(os.environ, MAC_PROJECT_DIR='/sample'), self.assertRaisesRegex(RuntimeError, '路由变量'):
             claude_mac.check_routing('unused')
@@ -613,11 +623,12 @@ assert 'hostname 100.64.0.2' in result.stdout.splitlines()
 
 
 class MountOptions(unittest.TestCase):
-    current = [option.encode() for option in claude_mac.REQUIRED_MOUNT_OPTIONS] + [b'reconnect', b'nodev']
+    current = [option.encode() for option in claude_mac.REQUIRED_MOUNT_OPTIONS] + [b'nodev']
 
     def test_current_policy_is_kept(self):
         self.assertFalse(claude_mac.mount_options_outdated(self.current))
         self.assertIn(b'contain_symlinks', self.current)
+        self.assertTrue(claude_mac.mount_options_outdated([o for o in self.current if o != b'reconnect']))
         for option in (b'no_contain_symlinks', b'follow_symlinks', b'transform_symlinks'):
             self.assertTrue(claude_mac.mount_options_outdated(self.current + [option]))
 

@@ -23,6 +23,7 @@ MOUNTINFO = Path('/proc/self/mountinfo')
 SETTINGS = HOME / '.claude/settings.json'
 REGISTRATION = HOME / 'claude-vps-mac/mac-connection.json'
 CLI = HOME / '.local/bin/claude'
+BRIDGE = Path('/usr/local/bin/mac-project')
 
 
 def require(condition, message):
@@ -224,7 +225,7 @@ def verify_peer(source, proposed, project):
     existing = read_file(REGISTRATION)
     if existing is not None:
         actual = json.loads(existing, object_pairs_hook=unique_keys)
-        require(isinstance(actual, dict) and not {'primary', 'secondary'}.intersection(actual),
+        require(isinstance(actual, dict) and not {'primary', 'secondary', 'slots'}.intersection(actual),
                 '已有多台 Mac 登记，勿重复初始化。维护请用 upgrade，接入请用 setup --add-mac。')
         require(all(actual.get(k) == v for k, v in proposed.items()),
                 '已有 mac-connection.json 与本次 Mac 不符，未替换。接入其他 Mac 请用 setup --add-mac。')
@@ -254,32 +255,111 @@ def check_access(source, registration, proposed, project):
     return fields.get('peer')
 
 
+def device_map(raw):
+    if raw is None:
+        return {}
+    data = json.loads(raw, object_pairs_hook=unique_keys)
+    require(isinstance(data, dict) and data, '请核对已有 mac-connection.json。')
+    if 'transport' in data:
+        require(not any(key in ('primary', 'secondary', 'slots') or key.startswith('mac-') for key in data),
+                '请核对单机登记。')
+        devices = {1: data}
+    elif 'slots' in data:
+        slots = data['slots']
+        require(set(data) == {'slots'} and isinstance(slots, dict) and slots and
+                all(re.fullmatch('[1-9][0-9]*', k) for k in slots), '请核对已有编号。')
+        devices = {int(k): v for k, v in slots.items()}
+    else:
+        require({'primary', 'secondary'} <= data.keys(), '请核对已有多机登记。')
+        devices = {1: data.pop('primary'), 2: data.pop('secondary')}
+        for key, device in data.items():
+            require(re.fullmatch('mac-(?:[3-9]|[1-9][0-9]+)', key), '请核对已有多机编号。')
+            devices[int(key[4:])] = device
+    addresses = set()
+    for device in devices.values():
+        require(isinstance(device, dict) and device.get('transport') == 'tailscale'
+                and isinstance(device.get('user'), str) and device['user']
+                and isinstance(device.get('home'), str) and device['home'].startswith('/')
+                and isinstance(device.get('tailscale_ip'), str)
+                and ipaddress.IPv4Address(device['tailscale_ip']) in ipaddress.ip_network('100.64.0.0/10')
+                and device['tailscale_ip'] not in addresses, '请核对登记账号或重复的私网地址。')
+        addresses.add(device['tailscale_ip'])
+    return devices
+
+
+def registration_for(devices):
+    require(devices, '不能移除最后一台 Mac。')
+    if set(devices) == {1}:
+        return devices[1]
+    if {1, 2} <= devices.keys():
+        return {{1: 'primary', 2: 'secondary'}.get(i, 'mac-%d' % i): d for i, d in devices.items()}
+    return {'slots': {str(i): d for i, d in devices.items()}}
+
+
+def alias_for(index):
+    return 'mac-project' if index == 1 else 'mac-project-%d' % index
+
+
+def device_index(devices, ip):
+    return next((n for n, item in devices.items() if item['tailscale_ip'] == ip), None)
+
+
+def discovery(source):
+    raw = read_file(REGISTRATION)
+    devices = device_map(raw)
+    index = device_index(devices, source)
+    role = ('new' if not devices else 'join' if index is None else 'primary' if index == 1 else 'member')
+    return dict(role=role, registered=len(devices), alias=alias_for(index or max(devices, default=0) + 1),
+                registration_hash=fingerprint(raw))
+
+
+def manage_devices(request, source):
+    raw = read_file(REGISTRATION)
+    devices = device_map(raw)
+    current = device_index(devices, source)
+    require(current, '本机尚未登记。请先用 setup --auto --dry-run 核对。')
+    control = REGISTRATION.parent.resolve()
+    entry = HOME / '.local/bin/claude-mac'
+    require(fingerprint(read_file(entry)) == request['launcher_hash'] and request['launcher_hash'],
+            'VPS 启动器与仓库不同，请先核对 status。')
+    groups = runpy.run_path(str(entry))['registered_processes'](control)
+    counts = dict.fromkeys(devices, 0)
+    for folder, processes in groups.items():
+        slot = folder.name.partition('-')[0]
+        index = 1 if folder == control else 2 if slot == 'b' else int(slot[1:]) if slot.startswith('m') else None
+        require(index in devices, '出现未匹配到设备的窗口，请先核对 sessions。')
+        counts[index] += len(processes)
+    if request['action'] == 'devices':
+        return dict(registration_hash=fingerprint(raw), devices=[
+            dict(number=i, alias=alias_for(i), current=i == current, sessions=counts[i],
+                 label=fingerprint(json.dumps(devices[i], sort_keys=True).encode())[:12])
+            for i in sorted(devices)])
+    index = request['number']
+    require(type(index) is int and index in devices and index != current, '只能移除其他已登记的 Mac。')
+    require(request['registration_hash'] == fingerprint(raw), '登记已变化，请重新预览。')
+    require(request.get('bridge_hash'), '请核对回连版本。')
+    del devices[index]
+    return write_registration(raw, registration_for(devices), request['launcher_hash'],
+                              preview=request['action'] == 'remove-plan', bridge_hash=request['bridge_hash'])
+
+
 def add_mac(request):
     """Only expand an existing registration. No shared CLI, settings or script writes."""
     raw = read_file(REGISTRATION)
     require(raw is not None, '请先从第一台 Mac 完成单机部署。')
-    actual = json.loads(raw, object_pairs_hook=unique_keys)
-    require(isinstance(actual, dict), '请核对已有 mac-connection.json。')
+    devices = device_map(raw)
     peer = request['peer']
-    if 'transport' in actual:
-        require(actual.get('tailscale_ip') != peer['tailscale_ip'], '请在另一台 Mac 运行 --add-mac。')
-        slot, registration, new = 'b-', {'primary': actual, 'secondary': peer}, True
-    else:
-        require({'primary', 'secondary'} <= actual.keys() and
-                all(isinstance(value, dict) for value in actual.values()), '请核对已有多机登记。')
-        existing = next((name for name, item in actual.items()
-                         if item.get('tailscale_ip') == peer['tailscale_ip']), None)
-        if existing:
-            require(existing != 'primary' and actual[existing] == peer, '当前地址已登记其他账号，未替换。')
-            slot = 'b-' if existing == 'secondary' else 'm' + existing[4:] + '-'
-            registration, new = actual, False
-        else:
-            # Keep existing identifiers stable even if a later device is retired.
-            indices = [int(k[4:]) for k in actual if re.fullmatch('mac-[1-9][0-9]*', k)]
-            index = max([2, *indices]) + 1
-            slot = 'm%d-' % index
-            registration, new = dict(actual, **{'mac-%d' % index: peer}), True
-    alias = 'mac-project-' + ('2' if slot == 'b-' else slot[1:-1])
+    existing = device_index(devices, peer['tailscale_ip'])
+    if existing == 1 and len(devices) == 1:
+        raise ValueError('请在另一台 Mac 运行 --add-mac。')
+    if existing:
+        require(existing != 1 and devices[existing] == peer, '当前地址已登记其他账号，未替换。')
+    new = existing is None
+    index = existing or max(devices) + 1
+    devices[index] = peer
+    registration = registration_for(devices)
+    slot = 'b-' if index == 2 else 'm%d-' % index
+    alias = alias_for(index)
     try:
         identity = check_access(request['bridge'], registration, peer, request['project'])
     except ValueError as error:
@@ -292,8 +372,14 @@ def add_mac(request):
     require(all(request.get(k) == v for k, v in plan.items()), '回连登记或 SSH 目标已变化，请重新预检。')
     if not new:
         return {'backup': None}
+    return write_registration(raw, registration, request['launcher_hash'],
+                              bridge_hash=fingerprint(request['bridge'].encode()))
+
+
+def write_registration(raw, registration, launcher_hash, *, preview=False, bridge_hash=None):
+    require(launcher_hash, '缺少启动器版本。')
     launcher = HOME / '.local/bin/claude-mac'
-    require(fingerprint(read_file(launcher)) == request['launcher_hash'], 'VPS 启动器已变化，请重新预检。')
+    require(fingerprint(read_file(launcher)) == launcher_hash, 'VPS 启动器已变化，请重新预检。')
     control = REGISTRATION.parent.resolve()
     directory = os.open(control, os.O_RDONLY)
     try:
@@ -301,12 +387,15 @@ def add_mac(request):
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError('项目会话正在启动，未切换登记。请先退出会话。') from error
-        require(fingerprint(read_file(REGISTRATION)) == plan['registration_hash'] and
-                fingerprint(read_file(launcher)) == request['launcher_hash'], '登记或启动器已变化，请重新预检。')
+        require(read_file(REGISTRATION) == raw and
+                fingerprint(read_file(launcher)) == launcher_hash, '登记或启动器已变化，请重新预检。')
         require(not runpy.run_path(str(launcher))['registered_processes'](control),
                 '仍有活跃项目会话，未切换登记。请在对应的 Mac 用 /exit 退出后重试。')
         require_unmounted(control)
-        return {'backup': save(REGISTRATION, raw, registration)}
+        if bridge_hash is not None:
+            require(bridge_hash and not BRIDGE.is_symlink() and fingerprint(BRIDGE.read_bytes()) == bridge_hash,
+                    'VPS 回连入口与仓库不同，未更改登记。')
+        return {'backup': None if preview else save(REGISTRATION, raw, registration)}
     finally:
         os.close(directory)
 
@@ -524,6 +613,12 @@ def detach(request):
     return {'backup': save(SETTINGS, raw, current) if remove else None}
 
 
+def auth_status():
+    status = subprocess.run([str(CLI), 'auth', 'status'], stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, timeout=15)
+    return {'logged_in': status.returncode == 0}
+
+
 def remote(request):
     source_ip = as_claude(request['address'])
     token = request.pop('_grant', '')
@@ -533,6 +628,12 @@ def remote(request):
         require(request.get('dry_run') is True or globals().get('GUARDED_DETACH') is True,
                 '撤销设置需要与卸载共用维护锁。')
         return detach(request)
+    if action == 'target-login':
+        return auth_status()
+    if action == 'discovery':
+        return discovery(source_ip)
+    if action in ('devices', 'remove-plan', 'remove-mac'):
+        return manage_devices(request, source_ip)
     if action == 'environment':
         return check_environment()
     if action == 'runtime':
@@ -541,9 +642,13 @@ def remote(request):
         return dict(env, pidfd=check_runtime(request.get('launcher')))
     if action == 'access':
         os.environ['CVM_GRANT'] = token
+        raw = read_file(REGISTRATION)
+        if 'expected_registration' in request:
+            require(raw and request['expected_registration'] == fingerprint(raw)
+                    and request['peer']['tailscale_ip'] == source_ip, '来源或登记已变化，请重新预检。')
         request['peer']['tailscale_ip'] = source_ip
-        actual = json.loads(read_file(REGISTRATION) or '{}', object_pairs_hook=unique_keys)
-        selected = actual.values() if 'primary' in actual else [actual]
+        actual = json.loads(raw or '{}', object_pairs_hook=unique_keys)
+        selected = device_map(raw).values()
         require(any(item == request['peer'] for item in selected),
                 '登记与本机启动账号不一致，请核对回连入口。')
         check_access(request['bridge'], actual, request['peer'], request['project'])
@@ -565,9 +670,7 @@ def remote(request):
         os.environ['CVM_GRANT'] = token
         return add_mac(request)
     if action == 'auth':
-        status = subprocess.run([str(CLI), 'auth', 'status'], stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL, timeout=15)
-        return {'logged_in': status.returncode == 0}
+        return auth_status()
     if action in ('peer', 'prepare', 'configure'):
         os.environ['CVM_GRANT'] = token
         new_peer = verify_peer(request['bridge'], request['peer'], request['project'])

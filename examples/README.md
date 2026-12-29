@@ -17,6 +17,8 @@
 
 详细步骤见 [Mac 侧 SSH](../docs/setup-mac.md#3-mac-到-vps-的管理入口)与 [VPS 回连 Mac](../docs/setup-vps.md#4-vps-到-mac-的-ssh)。旧版沿用管理入口时，先验证新的日常 SSH，再调整启动器。
 
+两份 Mac 模板中的 `HostName` 都填同一 VPS 的 Tailscale IPv4。`HostKeyAlias` 保留已核对的主机密钥名称。v2 候选版的[自动向导](../docs/deploy.md#自动识别安装方式)可以从这两个别名推导启动器配置。
+
 ## 连接登记
 
 首次使用向导时，它会在确认安装后创建缺少的登记文件。手动安装时按下表填写，已有文件先备份并核对。
