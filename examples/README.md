@@ -13,7 +13,7 @@
 | [mac-ssh.config](mac-ssh.config) | Mac 日常账号 | `CLAUDE-VPS` → VPS 的 root，供安装和维护使用 |
 | [mac-session-ssh.config](mac-session-ssh.config) | Mac 日常账号 | `CLAUDE-SESSION` → VPS 的 `claude`，供日常对话使用 |
 | [vps-ssh.config](vps-ssh.config) | VPS 的 `claude` 账号 | `mac-project` → Mac 项目账号，供命令和文件访问使用 |
-| [vps-ssh-second.config](vps-ssh-second.config) | VPS 的 `claude` 账号 | 双机另加 `mac-project-2` → Mac B，使用独立密钥与主机校验 |
+| [vps-ssh-second.config](vps-ssh-second.config) | VPS 的 `claude` 账号 | 第二台使用 `mac-project-2` 和独立密钥与主机校验。第三台起按[多机接入](../docs/deploy.md#接入更多-mac)逐台修改编号 |
 
 详细步骤见 [Mac 侧 SSH](../docs/setup-mac.md#3-mac-到-vps-的管理入口)与 [VPS 回连 Mac](../docs/setup-vps.md#4-vps-到-mac-的-ssh)。旧版沿用管理入口时，先验证新的日常 SSH，再调整启动器。
 

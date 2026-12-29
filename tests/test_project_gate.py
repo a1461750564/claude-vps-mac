@@ -676,6 +676,17 @@ with mock.patch.object(subprocess, 'run', probe), mock.patch.object(subprocess, 
             with self.assertRaises(ValueError):
                 gate.authorized(token, self.state)
 
+    def test_checkout_window_and_temporary_management_grant_can_coexist(self):
+        cvm = load('scripts/cvm', 'doctor_sample')
+        with gate.grant(self.root, self.state, window=True) as live:
+            with mock.patch.object(cvm, 'ROOT', self.root), cvm.check_directory() as sample:
+                with gate.grant(sample, self.state, temporary=True) as probe:
+                    self.assertEqual(gate.authorized(probe, self.state), Path(sample))
+                    self.assertEqual(gate.authorized(live, self.state), self.root)
+                    self.assertFalse(Path(sample).is_relative_to(self.root))
+            self.assertFalse(Path(sample).exists())
+            self.assertEqual(gate.authorized(live, self.state), self.root)
+
     def test_nested_projects_cannot_silently_expand_the_scope(self):
         nested = self.root / 'subproject'
         nested.mkdir()
@@ -732,6 +743,7 @@ print('ok')
 
     @unittest.skipUnless(os.environ.get('CVM_TEST_PUBLIC_NETWORK') == '1', 'requires public DNS and HTTPS')
     def test_public_network_in_real_sandbox(self):
+        self.node_fixture()
         (self.root / 'package.json').write_text('{"name":"test-app","private":true}')
         with gate.grant(self.root, self.state) as token:
             for hostname in ('registry.npmjs.org', 'pypi.org', 'github.com'):

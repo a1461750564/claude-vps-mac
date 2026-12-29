@@ -1,4 +1,4 @@
-"""Exercise two simultaneous local tool chains. Only ssh -G touches OpenSSH."""
+"""Exercise independent devices and simultaneous local tool chains. Only ssh -G touches OpenSSH."""
 from concurrent.futures import ThreadPoolExecutor
 import fcntl
 import io
@@ -68,6 +68,108 @@ class TwoMacs(unittest.TestCase):
             with self.assertRaises(Exec):
                 bridge.main()
         return run.call_args.args[1]
+
+    def extra_device(self, n):
+        address = '100.64.0.%d' % (n + 1)
+        peer = dict(self.data['secondary'], tailscale_ip=address)
+        block = (ROOT / 'examples/vps-ssh-second.config').read_text()
+        block = (block.replace('__SECOND_MAC_USERNAME__', 'same')
+                 .replace('__SECOND_MAC_TAILSCALE_IPV4__', address).replace('-2', '-' + str(n))
+                 .replace('_2_', '_%d_' % n).replace('cvm-b-', 'cvm-m%d-' % n))
+        with self.config.open('a') as config:
+            config.write('\n' + block)
+        return peer, address + ' 41000 100.64.0.1 22'
+
+    def test_numbered_mount_launches_detached_with_the_right_sshfs_target(self):
+        self.data['mac-15'], source = self.extra_device(15)
+        self.state.write_text(json.dumps(self.data))
+        with mock.patch.dict(os.environ, SSH_CONNECTION=source):
+            peer = bridge.registration()[2]
+        point = launcher.project_mount(self.control, PROJECT.encode(), peer)
+        current = {point: ('fuse.sshfs', launcher.mount_source(point.name, peer))}
+        with mock.patch.object(launcher, 'mounts', side_effect=[{}, current]), mock.patch('os.chdir'), \
+                mock.patch.object(launcher, 'probe_mount', return_value=None), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as mount:
+            launcher.mount_project(PROJECT, point, peer)
+        self.assertEqual(mount.call_args.args[0][1], 'mac-project-15:' + PROJECT)
+        self.assertIs(mount.call_args.kwargs['start_new_session'], True)
+        with mock.patch.dict(os.environ, mount.call_args.kwargs['env'], clear=True):
+            self.assertEqual(self.execute('sftp')[-2], 'mac-project-15')
+
+    def test_multi_mac_same_path_binds_tools_mount_and_receipts_without_alias_reuse(self):
+        before = [self.session(self.bind(i)) for i in range(2)]
+        sources = list(SOURCES)
+        for n in range(3, 13):
+            self.data['mac-%d' % n], source = self.extra_device(n)
+            sources.append(source)
+        self.state.write_text(json.dumps(self.data))
+        self.assertEqual(before, [self.session(self.bind(i)) for i in range(2)])
+        sessions, masters, records = set(), set(), set()
+        for n, src in enumerate(sources, 1):
+            alias = 'mac-project' if n == 1 else 'mac-project-%d' % n
+            with mock.patch.dict(os.environ, SSH_CONNECTION=src):
+                peer = bridge.registration()[2]
+                self.assertRegex(peer, '^' + launcher.PEER_PATTERN + '$')
+                self.assertEqual(cvm.peer_id({'mac': [0, 'peer: ' + peer]}), peer)
+                if n >= 3:
+                    self.assertIn('Mac %d' % n, cvm.device_label(peer))
+                self.assertEqual(self.execute('watch', peer, 'c' * 64)[-2], alias)
+            record = launcher.device_control(self.control, peer)
+            records.add(record)
+            env = self.session(peer)
+            point = Path(env['MAC_PROJECT_MOUNT'])
+            sessions.add(point)
+            with mock.patch.dict(os.environ, env):
+                with mock.patch('subprocess.run', wraps=subprocess.run) as ssh:
+                    cmd = self.execute('exec', PROJECT, 'pwd')
+                    self.assertEqual(ssh.call_count, 1)
+                self.assertEqual(cmd[-2], alias)
+                masters.add(next(k for k in cmd if k.startswith('ControlPath=')))
+                self.assertEqual(self.execute('sftp')[-2], alias)
+                with mock.patch.dict(os.environ, SSH_CONNECTION=sources[n % len(sources)]), self.assertRaises(SystemExit):
+                    self.execute('sftp')
+        self.assertEqual([len(i) for i in (sessions, masters, records)], [12, 12, 12])
+        del self.data['mac-3']
+        self.state.write_text(json.dumps(self.data))
+        with mock.patch.dict(os.environ, env):
+            self.assertEqual(self.execute('sftp')[-2], 'mac-project-12')
+        with mock.patch.dict(os.environ, SSH_CONNECTION=sources[2]), self.assertRaises(SystemExit):
+            bridge.registration()
+
+    def test_add_third_and_fourth_with_pending_window_and_repeat_registration(self):
+        launcher_path = self.home / '.local/bin/claude-mac'
+        launcher_path.parent.mkdir(parents=True)
+        shutil.copyfile(ROOT / 'scripts/vps/claude-mac.py', launcher_path)
+        table = self.home / 'mounts'
+        table.write_text('1 1 0:1 / / rw - ext4 root rw\n')
+        with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=table):
+            for n in (3, 4):
+                peer, source = self.extra_device(n)
+                old = self.state.read_bytes()
+                request = dict(bridge='', project=PROJECT, action='add-plan', peer=peer,
+                               launcher_hash=hashlib.sha256(launcher_path.read_bytes()).hexdigest())
+                with mock.patch.dict(os.environ, SSH_CONNECTION=source), mock.patch.object(
+                        setup, 'check_access', side_effect=lambda _, data, *args: bridge.registration(data)[2]):
+                    plan = setup.add_mac(request)
+                    self.assertEqual(plan['alias'], 'mac-project-%d' % n)
+                    self.assertEqual(self.state.read_bytes(), old)
+                    with mock.patch('runpy.run_path', return_value={'registered_processes': lambda _: {1: [1]}}), \
+                            self.assertRaisesRegex(ValueError, '活跃项目'):
+                        setup.add_mac(dict(request, action='add-mac', **plan))
+                    self.assertEqual(self.state.read_bytes(), old)
+                    for invalid in ('', 'invalid mount table'):
+                        table.write_text(invalid)
+                        with self.assertRaisesRegex(ValueError, '挂载表'):
+                            setup.add_mac(dict(request, action='add-mac', **plan))
+                        self.assertEqual(self.state.read_bytes(), old)
+                    table.write_text('1 1 0:1 / / rw - ext4 root rw\n')
+                    result = setup.add_mac(dict(request, action='add-mac', **plan))
+                    self.assertEqual(Path(result['backup']).read_bytes(), old)
+                    repeat = setup.add_mac(request)
+                    self.assertFalse(repeat['new_peer'])
+                    self.assertIsNone(setup.add_mac(dict(request, action='add-mac', **repeat))['backup'])
+                    self.data['mac-%d' % n] = peer
+                    self.assertEqual(json.loads(self.state.read_text()), self.data)
 
     def test_unknown_source_public_fallback_or_ambiguous_registration_never_connects(self):
         for connection in ('', '100.64.0.2', '100.64.0.8 123 100.64.0.1 22',
@@ -385,7 +487,7 @@ class TwoMacs(unittest.TestCase):
         self.assertEqual(automatic.call_args.args[1:], (self.control, session, source, peer))
         self.assertEqual(cleanup.call_args.args[1:], (self.control, session, source))
 
-    def test_enrollment_preserves_original_and_rejects_changed_or_third_mac(self):
+    def test_enrollment_preserves_original_and_rejects_changed_address(self):
         original = json.dumps(self.data['primary'], indent=4).encode()
         self.state.write_bytes(original)
         settings = self.settings.read_bytes()
@@ -406,7 +508,7 @@ os.execv = local_ssh
         request = dict(bridge=source, project=PROJECT, action='add-plan', peer=self.data['secondary'],
                        launcher_hash=hashlib.sha256(entry.read_bytes()).hexdigest())
         mountinfo = self.home / 'mountinfo'
-        mountinfo.write_text('')
+        mountinfo.write_text('1 1 0:1 / / rw - ext4 root rw\n')
         with mock.patch.multiple(setup, REGISTRATION=self.state, HOME=self.home, MOUNTINFO=mountinfo), \
                 mock.patch.dict(os.environ, SSH_CONNECTION=SOURCES[1]):
             plan = setup.add_mac(request)
@@ -417,7 +519,7 @@ os.execv = local_ssh
                 setup.add_mac(dict(request, action='add-mac', **plan))
             self.assertEqual(self.state.read_bytes(), original + b' ')
             self.state.write_bytes(original)
-            with mock.patch('runpy.run_path', return_value={'active_sessions': lambda _: [1]}), \
+            with mock.patch('runpy.run_path', return_value={'registered_processes': lambda _: [1]}), \
                     self.assertRaisesRegex(ValueError, '活跃项目'):
                 setup.add_mac(dict(request, action='add-mac', **plan))
             lock = os.open(self.control, os.O_RDONLY)
@@ -433,7 +535,7 @@ os.execv = local_ssh
             with self.assertRaisesRegex(ValueError, '挂载'):
                 setup.add_mac(dict(request, action='add-mac', **plan))
             self.assertEqual(self.state.read_bytes(), original)
-            mountinfo.write_text('')
+            mountinfo.write_text('1 1 0:1 / / rw - ext4 root rw\n')
             result = setup.add_mac(dict(request, action='add-mac', **plan))
             self.assertEqual(Path(result['backup']).read_bytes(), original)
             self.assertEqual(json.loads(self.state.read_bytes()), self.data)
@@ -441,15 +543,18 @@ os.execv = local_ssh
             self.assertFalse(second['new_peer'])
             self.assertIsNone(setup.add_mac(dict(request, action='add-mac', **second))['backup'])
             with self.assertRaisesRegex(ValueError, '未替换'):
-                setup.add_mac(dict(request, peer=dict(request['peer'], tailscale_ip='100.64.0.4')))
-            with self.assertRaisesRegex(ValueError, '已有双 Mac'):
+                setup.add_mac(dict(request, peer=dict(request['peer'], user='unexpected')))
+            with self.assertRaisesRegex(ValueError, '已有多台 Mac'):
                 setup.verify_peer(source, self.data['primary'], PROJECT)
             self.assertEqual(self.settings.read_bytes(), settings)
 
     @unittest.skipUnless(shutil.which('rg'), 'requires real ripgrep')
     def test_parallel_wrappers_preserve_each_binding_without_client_addresses(self):
-        # Use actual wrapper subprocesses, the real OpenSSH config parser and two
+        # Use actual wrapper subprocesses, the real OpenSSH config parser and three
         # temporary projects. Replace only the network exec with a local transport.
+        self.data['mac-3'], third = self.extra_device(3)
+        self.state.write_text(json.dumps(self.data))
+        aliases = [*ALIASES, 'mac-project-3']
         endpoint = self.home / 'local-bridge'
         code = (ROOT / 'scripts/vps/mac-project.py').read_text()
         stub = """
@@ -470,7 +575,7 @@ os.execv = local_ssh
             src = (ROOT / 'scripts/vps' / (name + '.py')).read_text()
             tools[name].write_text(src.replace('/usr/local/bin/mac-project', str(endpoint)))
             tools[name].chmod(0o700)
-        for alias in ALIASES:
+        for alias in aliases:
             folder = self.home / alias
             folder.mkdir()
             subprocess.run(['git', 'init', '-q', '--template=', str(folder)], cwd=folder, check=True)
@@ -484,11 +589,13 @@ os.execv = local_ssh
             for name, args in [('mac-run', ['cat source.txt']), ('mac-git', ['config', '--get', 'test.machine']),
                                ('mac-rg', ['--no-filename', 'mac-project', 'source.txt'])]:
                 output = subprocess.check_output([str(tools[name]), *args], cwd=mount, env=env, text=True, timeout=15)
-                self.assertEqual(output.strip(), ALIASES[i])
+                self.assertEqual(output.strip(), aliases[i])
             subprocess.run([str(tools['mac-run']), 'printf "%s" ' + str(i) + ' > reply'], check=True,
                            cwd=mount, env=env, timeout=15)
 
         peers = [self.bind(i) for i in range(2)]
-        with ThreadPoolExecutor(max_workers=2) as workers:
-            list(workers.map(run, (0, 1)))
-        self.assertEqual([(self.home / alias / 'reply').read_text() for alias in ALIASES], ['0', '1'])
+        with mock.patch.dict(os.environ, SSH_CONNECTION=third):
+            peers.append(bridge.registration()[2])
+        with ThreadPoolExecutor(max_workers=3) as workers:
+            list(workers.map(run, range(3)))
+        self.assertEqual([(self.home / alias / 'reply').read_text() for alias in aliases], ['0', '1', '2'])

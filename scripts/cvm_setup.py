@@ -89,10 +89,10 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         raise ValueError('写入前需本人确认，请使用交互终端，自动检查可用 --dry-run。')
     print('[1/6] 检查 Mac 和管理入口')
     account, project = project_account(root, mac_user)
-    print('回连使用本机启动账号，预检仅授权仓库内新建的空临时目录。')
+    print('回连使用本机启动账号，预检仅授权系统临时目录下新建的专用空目录。')
     settings, proposed = local_check(launcher, interactive)
     if add_mac and not settings[4]:
-        raise ValueError('第二台 Mac 请先配置独立的 session_ssh_alias，见 docs/setup-mac.md。')
+        raise ValueError('新增 Mac 请先配置独立的 session_ssh_alias，见 docs/setup-mac.md。')
     config = settings[:3]
     revision = None if dry_run else require_clean(['scripts', 'examples'])
     request = {'address': config[1]}
@@ -151,7 +151,7 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     if add_mac:
         request['launcher_hash'] = hashlib.sha256((root / 'scripts/vps/claude-mac.py').read_bytes()).hexdigest()
     request.update(remote('add-plan' if add_mac else 'peer'))
-    change = '将备份并增加第二台' if add_mac else '将创建'
+    change = '将备份并增加 ' + request.get('alias', 'Mac') + ' 到' if add_mac else '将创建'
     print('回连 Darwin 已核对 %s@%s %s，临时目录可读写，%s mac-connection.json。' %
           (peer['user'], peer['tailscale_ip'], peer['home'], change if request['new_peer'] else '沿用'))
     # Reuse the exact preview bytes. Installing the official CLI can take
@@ -163,9 +163,9 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
         if response.returncode:
             raise ValueError(response.stderr.strip() or '无法读取 VPS 安装记录。')
         status = json.loads(response.stdout)
-        if (not status['matches_repository'] or status['pending'] or not status['files']
-                or any(detail != '正常' for detail in status['files'].values())
-                or status['commit'] != plans['mac']['commit']):
+        if (status['matches_repository'] is not True or status['pending']
+                or not status.get('installed_at') or not status.get('commit') or not status['files']
+                or status['files'] != {item['path']: '正常' for item in plans['vps']['files']}):
             raise ValueError('请先从第一台 Mac 将 VPS 升级到本仓库版本并核对 status。')
     else:
         print('[4/6] 预览官方 CLI 和两端桥接文件')
@@ -194,8 +194,8 @@ def wizard(root, launcher, vps, install, require_clean, doctor, deployment_snaps
     if not mosh_ready:
         print('两端 Mosh 未配齐，请用 claude-ssh。')
     if add_mac:
-        print('共用现有 Claude 登录、权限、偏好和额度。仅登记 Mac B 和安装本机入口。'
-              '请先退出 Mac A 的会话，双机要求 Tailscale 直连。')
+        print('共用现有 Claude 登录、权限、偏好和额度。仅登记本机和安装本机入口。'
+              '请先退出各台 Mac 的项目会话，所有设备要求 Tailscale 直连。')
     else:
         examples = root / 'examples'
         template = json.loads((examples / 'claude-settings.json').read_text())
@@ -270,7 +270,7 @@ def setup(argv, root, launcher_module, vps, install, require_clean, doctor, depl
     parser = argparse.ArgumentParser(prog='scripts/cvm setup', description='从 Mac 引导安装 Claude 桥接，详见 docs/deploy.md。')
     parser.add_argument('--dry-run', action='store_true', help='检查双向 SSH，预览文件与设置，不安装或调用 Claude')
     parser.add_argument('--mac-user', help='核对当前 Mac 启动账号（默认自动识别）')
-    parser.add_argument('--add-mac', action='store_true', help='接入第二台 Mac，保留共享 VPS 脚本与个人配置')
+    parser.add_argument('--add-mac', action='store_true', help='接入另一台 Mac，保留共享 VPS 脚本与个人配置')
     args = parser.parse_args(argv)
     try:
         return wizard(root, launcher_module(), vps, install, require_clean, doctor, deployment_snapshot,

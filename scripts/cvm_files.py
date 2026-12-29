@@ -11,6 +11,7 @@ import pwd
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 
@@ -187,6 +188,31 @@ def versions(state):
     return history
 
 
+NUMBERED_COMPONENTS = ('/usr/local/bin/mac-project', '/home/claude/.local/bin/claude-mac')
+
+
+def needs_numbered_devices():
+    # Never follow a user-controlled registration symlink or block on a FIFO
+    # in the privileged file manager. Only read top-level registration keys.
+    try:
+        parent = os.open(CONTROL.resolve(strict=True), os.O_NOFOLLOW | os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            uid = pwd.getpwnam('claude').pw_uid
+            ensure(os.fstat(parent).st_uid == uid, 'VPS 登记目录属主异常，停止回退。')
+            fd = os.open('mac-connection.json', os.O_NOFOLLOW | os.O_NONBLOCK | os.O_RDONLY, dir_fd=parent)
+        finally:
+            os.close(parent)
+    except FileNotFoundError:
+        return False
+    with os.fdopen(fd, 'rb') as handle:
+        info = os.fstat(fd)
+        ensure(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_size <= 2 * 1024 * 1024,
+               '无法核对 Mac 登记文件，停止回退。')
+        data = json.loads(handle.read(2 * 1024 * 1024))
+    ensure(isinstance(data, dict) and data, 'Mac 登记格式异常，停止回退。')
+    return any(name.startswith('mac-') for name in data)
+
+
 def checked_version(state, item, targets, manifest, verified):
     """Status and rollback verify the same files. Cache only within one read."""
     recorded = item['files']
@@ -203,6 +229,16 @@ def checked_version(state, item, targets, manifest, verified):
                 data = metadata(obj)
                 verified[old] = bool(data and data['value'] == old)
             ensure(verified[old], '历史文件缺失或校验失败 ' + path)
+    if set(NUMBERED_COMPONENTS) <= recorded.keys():
+        if 'numbered' not in verified:
+            verified['numbered'] = needs_numbered_devices()
+        if verified['numbered']:
+            for path in NUMBERED_COMPONENTS:
+                old = recorded[path]
+                if ('supports', old) not in verified:
+                    verified['supports', old] = (b'# cvm: numbered-mac-registration-v1' in
+                                                 (state / 'objects' / old).read_bytes().splitlines()[:4])
+                ensure(verified['supports', old], '目标脚本不支持第三台及后续 Mac，请先按文档恢复原登记。')
     # The only compatible change in layout is the status line added after v0.3.0.
     known = manifest.get('files', {})
     for name in known.keys() - recorded.keys():
@@ -417,6 +453,21 @@ def plan(payload):
                 unchanged={k: v for k, v in current.items() if k not in steps}), current, manifest
 
 
+def detach_settings(request):
+    ensure(request.get('action') == 'detach' and request.get('dry_run') is False, '卸载设置请求无效。')
+    try:
+        # Trusted code bundled by cvm, never source from the request. It drops
+        # privileges before opening settings. Keep the parent lock until it exits.
+        result = subprocess.run(['/usr/bin/python3', '-I', '-c', globals()['DETACH_PROGRAM']], input=json.dumps(request),
+                                text=True, capture_output=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        raise ValueError('撤销设置超时，请核对用户设置后重新预览。') from None
+    ensure(not result.returncode, result.stderr.strip() or '未能撤销桥接设置。')
+    backup = json.loads(result.stdout)['backup']
+    if backup:
+        print('已撤销桥接设置，备份', backup)
+
+
 def apply_plan(payload, prepared=None):
     state = Path(payload['state'])
     journal, current, previous = prepared or plan(payload)
@@ -444,6 +495,8 @@ def apply_plan(payload, prepared=None):
     if payload['dry_run']:
         print('dry run：未改动任何文件。')
         return 0
+    if payload.get('detach') is not None:
+        detach_settings(payload['detach'])
     pending = state / 'pending.json'
     if not pending.exists():
         archive(state, previous, current)
@@ -549,10 +602,10 @@ def check_sessions(directory, proc, uid):
     with child(directory, 'devices') as devices:
         if devices is not None:
             for peer in os.listdir(devices):
-                if re.fullmatch('b-[a-f0-9]{64}', peer):
-                    with child(devices, peer) as secondary:
-                        if secondary is not None:
-                            check_peer(secondary)
+                if re.fullmatch('(?:b|m[1-9][0-9]*)-[a-f0-9]{64}', peer):
+                    with child(devices, peer) as device:
+                        if device is not None:
+                            check_peer(device)
 
 
 @contextmanager
@@ -583,12 +636,16 @@ def needs_maintenance_guard(payload):
             CONTROL.lstat()
         except FileNotFoundError:
             return False
-    return action in ('install', 'upgrade', 'rollback')
+    return action in ('install', 'upgrade', 'rollback', 'uninstall')
 
 
 def apply(payload, *, remote=False):
     try:
         guard = nullcontext()
+        uninstall = remote and payload.get('action') == 'uninstall' and not payload['dry_run']
+        if uninstall or 'detach' in payload:
+            ensure(uninstall and isinstance(payload.get('detach'), dict) and 'DETACH_PROGRAM' in globals(),
+                   '请在同一次维护中撤销设置并卸载 VPS 文件。')
         if remote and needs_maintenance_guard(payload):
             guard = maintenance_guard(CONTROL, PROC, pwd.getpwnam('claude').pw_uid)
         with guard:

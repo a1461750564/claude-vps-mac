@@ -148,7 +148,7 @@ def probe(request):
 
 
 def peer_id(report):
-    peers = re.findall(r'^peer: ((?:[ab]-)?[a-f0-9]{64})$', report['mac'][1], re.MULTILINE)
+    peers = re.findall(r'^peer: ((?:(?:[ab]|m(?:[3-9]|[1-9][0-9]+))-)?[a-f0-9]{64})$', report['mac'][1], re.MULTILINE)
     return peers[0] if len(peers) == 1 else None
 
 
@@ -266,8 +266,13 @@ def payload(target, dry_run, adopt):
 
 def remote_command(action, direct=False):
     """Send repository code over the pinned SSH channel. No checkout is needed on the VPS."""
-    if action in ('apply', 'status', 'snapshot'):
-        return '/usr/bin/python3 -I -c ' + shlex.quote((ROOT / 'scripts/cvm_files.py').read_text()) + ' ' + action
+    if action in ('apply', 'status', 'snapshot', 'uninstall'):
+        source = (ROOT / 'scripts/cvm_files.py').read_text()
+        if action == 'uninstall':
+            # Keep the ordinary-user settings edit inside the same VPS maintenance lock.
+            program = 'GUARDED_DETACH = True\n' + (ROOT / 'scripts/setup_vps.py').read_text()
+            source = 'DETACH_PROGRAM = %r\n' % program + source
+        return '/usr/bin/python3 -I -c ' + shlex.quote(source) + ' ' + action
     if action in ('connection', 'deep', 'sessions'):
         prefix = [] if direct else AS_CLAUDE
         return shlex.join([*prefix, '/usr/bin/python3', '-I', '-c',
@@ -279,7 +284,7 @@ def remote_command(action, direct=False):
 
 def check_directory():
     # Maintenance should never grant access to the checkout, including .git or private files.
-    return tempfile.TemporaryDirectory(prefix='.cvm-', dir=ROOT)
+    return tempfile.TemporaryDirectory(prefix='.cvm-', dir=Path('/tmp').resolve())
 
 
 def deep_transport(launcher, data, send):
@@ -450,6 +455,8 @@ def show_memory(sample):
 
 
 def device_label(peer):
+    if peer and peer.startswith('m'):
+        return '（Mac %s）' % peer[1:].partition('-')[0]
     return {'a-': '（Mac A）', 'b-': '（Mac B）'}.get(peer[:2], '') if peer else ''
 
 
@@ -469,6 +476,28 @@ def live_windows(gate=None):
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
         return None
     return windows
+
+
+def show_capacity(metrics):
+    if 'registered' in metrics:
+        print('全服登记 %d 台 Mac，%d 台有项目进程，共 %d 个窗口（含待退出）' %
+              (metrics['registered'], metrics['running'], metrics['sessions']))
+    if 'extra' not in metrics:
+        print('WARN  窗口、挂载或资源状态尚未核实，暂不估算新增窗口。')
+    else:
+        print('VPS 有效 CPU %.2g 核，1 分钟负载 %.2f，考虑资源限制后可用内存 %d MiB' %
+              (metrics['cores'], metrics['load'], metrics['available']))
+        extra = metrics['extra']
+        if extra is None:
+            print('尚无项目内存样本，建议先开 1 个窗口，工作一段时间后再查 sessions。')
+        elif not extra:
+            print('建议暂不增加并发，等待负载下降或释放内存后再查。')
+        else:
+            print('按会话主进程最高峰值 %d MiB，建议逐个增至 %d 个并发窗口。'
+                  '每台新 Mac 开 1 个，可试增至 %d 台同时使用。' %
+                  (metrics['peak'], metrics['sessions'] + extra, metrics['running'] + extra))
+    ports = metrics['mosh_free']
+    print('Mosh 端口余量未知' if ports is None else 'Mosh 可用端口 %d/4，端口不足时走私网 SSH。' % ports)
 
 
 def show_sessions(result):
@@ -495,6 +524,11 @@ def show_sessions(result):
         for project, pids in rows.items():
             print('WARN ', label, json.dumps(project, ensure_ascii=False), 'PID', ', '.join(pids))
     summary = result.get('mounts')
+    if result.get('capacity'):
+        metrics = dict(result['capacity'])
+        if pending or unconfirmed or not summary or summary['missing'] or summary['unmatched']:
+            metrics.pop('extra', None)
+        show_capacity(metrics)
     if summary is None:
         print('WARN  无法核实本机对应的 VPS 挂载，请先核对挂载表。')
         return False
@@ -503,7 +537,11 @@ def show_sessions(result):
         print('WARN  %d 个挂载未匹配到本机会话。可能正在启动、体检或退出，稍后再查。' % summary['unmatched'])
     if summary['missing']:
         print('WARN  %d 个项目进程未匹配到本机挂载，请核对项目连接。' % summary['missing'])
-    return not unconfirmed
+    if pending:
+        print('WARN  等旧进程退出后再写入。同项目共享挂载期间，已打开的文件仍可能短暂可写。')
+    if not result['sessions'] and not summary['total']:
+        print('本机没有项目会话或挂载。')
+    return not unconfirmed and not summary['missing']
 
 
 def sessions():
@@ -543,7 +581,8 @@ def status():
     print('OK  Mac → VPS 管理 SSH')
     remote_ok = show_host('VPS', remote)
     if mac['commit'] != remote['commit']:
-        print('WARN  两端安装版本不同，请核对最近的维护记录。')
+        print('OK  两端安装标识不同，运行文件均与仓库一致，无需重复部署。' if local_ok and remote_ok else
+              'WARN  两端安装版本不同，请核对最近的维护记录。')
     common = common_versions(mac, remote)
     if common is None:
         print('暂不列出回退候选，请先核对两端安装记录、文件和未完成的操作。')
@@ -562,7 +601,7 @@ def status():
     previous = load_json(Path(local['state']) / 'doctor.json') or {}
     if previous.get('cli') and previous['cli'] != result['cli']:
         print('WARN  上次基础体检的 CLI 版本为', previous['cli'])
-    healthy = (local_ok and remote_ok and mac['commit'] == remote['commit']
+    healthy = (local_ok and remote_ok
                and login != 'FAIL' and known and result['mac'] and result['cli'] and result['routing'])
     if not healthy:
         print('FAIL  请先排查以上异常，当前不能确认深度体检结果。')
@@ -626,7 +665,7 @@ def check_maintenance_guard(root):
     else:
         raise ValueError('维护预检未拦截模拟的项目挂载。')
     table.write_bytes(idle)
-    record = control / 'devices' / ('b-' + 'b' * 64) / 'session-pids' / ('42-' + 'a' * 32)
+    record = control / 'devices' / ('m12-' + 'b' * 64) / 'session-pids' / ('42-' + 'a' * 32)
     record.parent.mkdir(parents=True)
     record.touch()
     (proc / '42').mkdir()
@@ -635,8 +674,12 @@ def check_maintenance_guard(root):
         with guard(control, proc, os.geteuid()):
             pass
     except manager['ActiveProject']:
-        return
-    raise ValueError('维护预检未拦截第二台 Mac 的模拟会话。')
+        pass
+    else:
+        raise ValueError('维护预检未拦截其他 Mac 的模拟会话。')
+    for action in ('install', 'upgrade', 'rollback', 'uninstall'):
+        if not manager['needs_maintenance_guard']({'action': action}):
+            raise ValueError('共享维护保护缺失 ' + action)
 
 
 def check_window_policy(root):
@@ -661,6 +704,22 @@ def check_window_policy(root):
     if ([row.get('state') for row in rows] != ['previous', 'current']
             or rows[1].get('window') != digest(b'status\0' + ticket)):
         raise ValueError('未正确区分同目录重新打开前后的窗口。')
+    # Exercise numbered slot separation, including two-digit slots and pending windows.
+    other = 'm12-' + 'd' * 64
+    folder = launcher['device_control'](control, other) / 'session-pids'
+    folder.mkdir(parents=True)
+    name = '13-' + 'e' * 32
+    (folder / name).touch()
+    (proc / '13').mkdir()
+    (proc / '13/environ').write_bytes(b'CVM_SESSION_ID=' + name.encode() + b'\0')
+    peers = ['a-' + 'a' * 64, peer, 'm3-' + 'd' * 64, other]
+    if (len({launcher['project_mount'](control, project, p) for p in peers}) != len(peers)
+            or sorted(map(len, launcher['registered_processes'](control, proc).values())) != [1, 2]):
+        raise ValueError('同路径项目的多机挂载或会话计数异常。')
+    estimate = runpy.run_path(str(ROOT / 'scripts/cvm_checks.py'))['headroom']
+    if (estimate(3072, 4096, 4, .2, 600) != 2 or estimate(3072, 4096, 4, 4, 600) != 0
+            or estimate(600, 960, 1, .2, 400) != 0 or estimate(600, 960, 1, .2, None) is not None):
+        raise ValueError('容量检查未区分空闲、负载过高或可用内存不足。')
     # A busy unmount is retryable. A changed generation is final.
     attempts = iter((None, False, True))
     if launcher['retry_release'](control, lambda: next(attempts)) or next(attempts, None) is not True:
@@ -688,13 +747,13 @@ def check_rollback_history(root):
 
 
 def deep_check(config, checksums, peer, cli, mac_user, environment):
-    _, root = project_account(mac_user)
+    project_account(mac_user)
     token = os.urandom(16).hex()
-    with tempfile.TemporaryDirectory(prefix='.cvm-', dir=root) as temp:
+    with check_directory() as temp:
         check_maintenance_guard(Path(temp).resolve())
         check_window_policy(Path(temp).resolve())
-        print('OK    本地模拟同目录重开、临时占用后重试、挂载变化后停止')
-        print('OK    本地模拟维护预检，空闲时放行，有挂载或第二台 Mac 仍有会话时停止。')
+        print('OK    本地模拟多机同路径隔离、会话计数、容量建议、同目录重开、临时占用后重试、挂载变化后停止')
+        print('OK    本地模拟维护预检，空闲时放行，有挂载或其他 Mac 仍有会话时停止。')
         check_rollback_history(Path(temp).resolve())
         print('OK    本地模拟两端回退候选，单端备份损坏时已排除该版本。')
         project = Path(temp).resolve() / ('cvm-check-' + token)
@@ -758,7 +817,7 @@ def deep_check(config, checksums, peer, cli, mac_user, environment):
             label = '并发 PreToolUse（pwd / whoami / hostname）' if stage == 'parallel' else stage
             print('INFO  VPS 独立模拟 %s，含进程启动，不含 CLI 调度或工具执行，耗时 ms' % label, *samples)
         print('OK    SSHFS 挂载期间两个 SSH 命令通道同时可用')
-        print('OK    已关闭窗口的 VPS 测试进程已回收，同项目存活窗口读写正常，最后退出后子进程和临时挂载已清理')
+        print('OK    挂载启动方式已脱离首个终端，已关闭窗口的 VPS 测试进程已回收，同项目存活窗口读写正常，最后退出后子进程和临时挂载已清理')
         show_memory(result['memory'])
         pid = result['pid']
         if type(pid) is not int or pid <= 1:
@@ -805,7 +864,8 @@ def maintain(action, dry_run, version=None):
         for target, data in plans.items():
             print('预览' if preview else '执行', target, flush=True)
             data['dry_run'] = preview
-            code = (apply(data) if target == 'mac' else vps(config, 'apply', data, capture=False).returncode)
+            operation = 'uninstall' if action == 'uninstall' and not preview else 'apply'
+            code = (apply(data) if target == 'mac' else vps(config, operation, data, capture=False).returncode)
             if code:
                 raise ValueError('%s 未完成。用 scripts/cvm status 核对两端，再决定是否重试。' % target)
 
@@ -835,10 +895,7 @@ def maintain(action, dry_run, version=None):
     if deployment_snapshot(config, plans) != before:
         raise ValueError('确认期间部署文件、安装记录或回退目标已变化，请重新预览。')
     if action == 'uninstall':
-        settings['dry_run'] = False
-        detached = query(config, 'setup', settings)
-        if detached['backup']:
-            print('已撤销桥接设置，备份', detached['backup'])
+        plans['vps']['detach'] = dict(settings, dry_run=False)
     both(False)
     if action == 'uninstall':
         print('已处理清单内的桥接文件，请按 docs/operations.md 核对原生入口、撤销专用 SSH 授权。')
@@ -924,7 +981,10 @@ def _doctor(deep, sample):
         if not isinstance(mac_manifest, dict) or not isinstance(vps_manifest, dict):
             rows.append(('FAIL', '安装记录', '清单格式错误，请核对两端 manifest.json。'))
         elif mac_manifest.get('commit') != vps_manifest.get('commit'):
-            rows.append(('FAIL' if deep else 'WARN', '两端安装版本不同', '请先用 scripts/cvm status 核对维护进度。'))
+            if all(level == 'OK' for level, name, _ in rows if name in tracked or name in repository):
+                rows.append(('OK', '两端安装标识不同', '运行文件和安装记录均匹配，无需重复部署。'))
+            else:
+                rows.append(('WARN', '两端安装版本不同', '请用 scripts/cvm status 核对差异。'))
         try:
             env, pidfd = verified_environment(config, runtime=True)
             rows.append(('OK', 'VPS 时钟与语言', '时钟同步，系统与 Claude 用户配置一致 %s %s' %

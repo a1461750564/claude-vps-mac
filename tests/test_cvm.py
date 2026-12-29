@@ -255,7 +255,8 @@ class Main(unittest.TestCase):
         def lease(path, *, temporary):
             self.assertTrue(temporary)
             sample = Path(path)
-            self.assertEqual(sample.parent, ROOT)
+            self.assertFalse(sample.is_relative_to(ROOT))
+            self.assertEqual(stat.S_IMODE(sample.stat().st_mode), 0o700)
             self.assertEqual(list(sample.iterdir()), [])
             granted.append(sample)
             yield 'a' * 64
@@ -322,7 +323,7 @@ class Main(unittest.TestCase):
                                      mixed_output=True, mac_output=True, bypass=True, tools=True, protected_files=True)
             data = cvm.payload('mac', False, False)
             self.assertEqual(cvm.apply(data), 0)
-            report['manifest']['commit'] = data['commit']
+            report['manifest']['commit'] = 'different-docs-label'
             record = Path(data['state']) / 'doctor.json'
             probe = subprocess.CompletedProcess([], 0, json.dumps(report), '')
             ok = subprocess.CompletedProcess([], 0, json.dumps(dict(ENV, pidfd=True)), '')
@@ -356,6 +357,7 @@ class Main(unittest.TestCase):
                          manifest_digest=cvm.digest(json.dumps(manifest, sort_keys=True).encode()))
             remote.side_effect = [probe, ok, ok, subprocess.CompletedProcess([], 0, json.dumps(after), '')]
             self.assertEqual(cvm.main(['doctor', '--deep']), 0, out.getvalue())
+            self.assertIn('无需重复部署', out.getvalue())
             self.assertEqual(run.call_args.kwargs['cwd'], directory)
             self.assertIn('deep_at', cvm.load_json(record))
             self.assertEqual(cvm.load_json(record)['deep_privacy'], deep.return_value)
@@ -428,10 +430,11 @@ class Main(unittest.TestCase):
                 run.assert_not_called()
                 deep.assert_not_called()
 
-    def test_deep_check_stops_on_mixed_installations_even_if_files_match(self):
+    def test_label_mismatch_cannot_excuse_file_drift(self):
         repository = {dest: (cvm.digest((ROOT / src).read_bytes()), owner, mode)
                       for src, dest, owner, mode in cvm.VPS_FILES}
         report = healthy(repository)
+        report['files'][next(iter(repository))]['mode'] = 0
         with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, HOME=directory), \
                 mock.patch.object(cvm, 'launcher_module') as module, contextlib.redirect_stdout(io.StringIO()) as out, \
                 mock.patch.object(cvm, 'vps', side_effect=[subprocess.CompletedProcess([], 0, json.dumps(report), ''),

@@ -201,7 +201,7 @@ claude-mac 只在 Mac 项目会话把 `~/.local/libexec/claude-mac` 放到 PATH 
 
 ## 4. VPS 到 Mac 的 SSH
 
-本节先配置第一台 Mac。已有 `mac-project` 时，按[接入第二台 Mac](deploy.md#接入第二台-mac)新增 `mac-project-2`，保留原配置。双机模式下请从对应 Mac 经 Tailscale 登录 VPS 的 `claude` 账号执行 `mac-project check`。不带原始 SSH 来源的本地控制台或登录式 `runuser -l` 无法自动选择设备。
+本节先配置第一台 Mac。已有 `mac-project` 时，按[接入第二台 Mac](deploy.md#接入第二台-mac)新增 `mac-project-2`，保留原配置。第三台起按[多机接入](deploy.md#接入更多-mac)准备独立的别名、密钥和主机公钥记录。请从对应 Mac 经 Tailscale 登录 VPS 的 `claude` 账号执行 `mac-project check`。不带原始 SSH 来源的本地控制台或登录式 `runuser -l` 无法自动选择设备。
 
 以 `claude` 用户生成独立访问密钥，私钥只留 VPS。若已存在本项目的密钥，直接读取其公钥，不重新生成：
 
@@ -263,7 +263,7 @@ VPS 上的项目回连统一使用 [`ssh -F ~/.ssh/config`](https://man.openbsd.
 
 以 VPS 的 `claude` 用户备份 `~/.claude/settings.json`，按键合并 [`examples/claude-settings.json`](../examples/claude-settings.json) 中的两项 Hook。文件由 `claude` 用户持有，权限设为 600。保留环境变量、已有 Hook 和其他个人设置，避免重复注册。[官方 hooks 格式](https://code.claude.com/docs/en/hooks)
 
-**在 Mac 会话中维护 VPS 的 Harness**　Claude Code 运行在 VPS。要修改账号级规则，请明确指定 VPS 上的 `/home/claude/.claude/CLAUDE.md`。项目内的 `CLAUDE.md` 属于 Mac 项目，作用范围不同。两台 Mac 共用 VPS 账号时，修改用户级规则会影响两台机器后续的会话。
+**在 Mac 会话中维护 VPS 的 Harness**　Claude Code 运行在 VPS。要修改账号级规则，请明确指定 VPS 上的 `/home/claude/.claude/CLAUDE.md`。项目内的 `CLAUDE.md` 属于 Mac 项目，作用范围不同。多台 Mac 共用 VPS 账号时，修改用户级规则会影响所有设备后续的会话。
 
 启动器不再注入 `permissions.blockReadsOutsideWorkingDirectories` 和 `permissions.blockWritesOutsideWorkingDirectories`。向导也不会将它们写进 `~/.claude/settings.json`。原生文件工具遵循 Claude Code 权限模式、项目规则、受管策略及系统权限。修改 `~/.claude/` 下的文件仍可能需要确认。[官方文件权限说明](https://code.claude.com/docs/en/permissions#block-file-tool-reads-and-writes-outside-the-working-directories) · [受保护路径](https://code.claude.com/docs/en/permission-modes#protected-paths)
 

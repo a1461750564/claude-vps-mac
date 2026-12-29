@@ -45,7 +45,7 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 2. 通过 Tailscale 私网预检 OpenSSH 连接。准备使用 Mosh 时，同时检查服务端程序和端口池占用，复用 SSH 主连接。
 3. Mac 验证命令与 SFTP 两种沙箱，启动器持锁并把本轮授权传给 VPS。新配置固定日常 SSH 用户为 `claude`，与管理连接分开复用。旧配置没有日常别名时由 root 分发器通过 runuser 切换到 `claude`。
 4. VPS 启动器检查 Bash 与 Monitor 路由 Hook 和 CLI 版本，拒绝用户目录和整盘根目录。回连前对照登记与 `ssh -F ~/.ssh/config -G`，在实际连接上核对 Darwin、登录账号、主目录和项目可访问性。
-5. 用设备登记和项目路径确定稳定挂载点。SSH 固定公钥验证主机。每次执行命令或双机重连时，桥接会核对登记、实际 SSH 目标和项目绑定。
+5. 用设备登记和项目路径确定稳定挂载点。SSH 固定公钥验证主机。每次执行命令或多机重连时，桥接会核对登记、实际 SSH 目标和项目绑定。
 6. 按设备、目录和授权代次挂载或复用 SSHFS。VPS 在会话私有的挂载命名空间里只映射本轮 SSHFS，设置 `MAC_PROJECT_DIR`、`MAC_PROJECT_MOUNT`，把 git/rg 包装目录放到 PATH 最前，以 `USE_BUILTIN_RIPGREP=0` 启动官方 CLI。
 
 启动器默认只追加一句 macOS 命令环境说明，不描述设备、网络和回连机制。路由由 Hook、命令包装和挂载完成。CLI 进程环境仍保留两项路径和项目绑定供桥接使用，移除终端连接的 `SSH_CLIENT`、`SSH_CONNECTION`、`SSH_TTY` 和 `SSH_AUTH_SOCK`。进程可见的变量与模型收到的文本是两回事。已有会话历史不会重写。
@@ -63,7 +63,9 @@ Tailscale 不设出口节点、不接受子网路由、不接管 DNS。Mosh 仅�
 | 会话登记与启动锁目录 | `.` | `devices/b-<摘要>/` |
 | SSH 连接复用路径 | `~/.ssh/cvm-a-%C` | `~/.ssh/cvm-b-%C` |
 
-双机模式下，`MAC_PROJECT_PEER` 存放按设备身份和项目路径计算的摘要。工作目录、挂载来源和传入 CLI 的绑定值均不含 A/B 标签。两个同路径项目有不同的目录和挂载锁。清理空闲挂载时按来源核对归属。单机和双机 SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一绑定。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权访问两台机器，详见[使用边界](operations.md#双机验收与回退)。
+v1.8.3 候选版保留 A、B 的算法，后续设备按 `mac-N` 登记，使用 `mac-project-N`、`mN-<摘要>`、`devices/mN-<摘要>/` 和 `~/.ssh/cvm-mN-%C`。挂载目录摘要再包含编号。同路径项目在不同设备上独立，同一设备的同项目窗口继续复用。工具通过挂载目录和项目绑定找出候选设备，只对该设备运行一次 `ssh -G` 核实目标。详见[接入更多 Mac](deploy.md#接入更多-mac)。
+
+多机模式下，`MAC_PROJECT_PEER` 存放按设备身份和项目路径计算的摘要。工作目录、挂载来源和传入 CLI 的绑定值均不含设备编号。两个同路径项目有不同的目录和挂载锁。清理空闲挂载时按来源核对归属。SSHFS 每次建立或重建 SFTP 通道都经 `mac-project sftp` 复查同一绑定。登记或 SSH 目标变了，旧会话会停止相关调用。共享账号仍有权使用已授权的项目，详见[使用边界](operations.md#双机验收与回退)。
 
 启动器和维护命令使用直连 SSH，以免把跳板当成发起机器。排查不同版本的行为时可对照 [Mosh 服务端的 SSH 来源与子进程启动](https://github.com/mobile-shell/mosh/blob/master/src/frontend/mosh-server.cc) 和 [SSHFS 3.7.3 的 ssh_command 处理](https://github.com/libfuse/sshfs/blob/sshfs-3.7.3/sshfs.c#L3680-L3698)。
 

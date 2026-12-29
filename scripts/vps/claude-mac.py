@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+# cvm: numbered-mac-registration-v1
 """Run native VPS Claude against a live SSHFS projection of the Mac project."""
 import fcntl
 import hashlib
@@ -21,7 +22,7 @@ REQUIRED_MOUNT_OPTIONS = (
     'attr_timeout=2', 'entry_timeout=10', 'negative_timeout=2',
     'ssh_command=/usr/local/bin/mac-project sftp',
 )
-PEER_PATTERN = r'(?:[ab]-)?[0-9a-f]{64}'
+PEER_PATTERN = r'(?:(?:[ab]|m(?:[3-9]|[1-9][0-9]+))-)?[0-9a-f]{64}'
 TICKET = r'[0-9a-f]{64}\.[0-9a-f]{32}'
 PROJECT_HINT = '当前项目命令运行于 macOS，使用 Bash 3.2 和 BSD 命令行工具。'
 SETTINGS_LIMIT = 2 * 1024 * 1024
@@ -236,20 +237,22 @@ def device_control(control, peer):
     """Keep session PID records and the startup lock private to the selected device."""
     if not re.fullmatch(PEER_PATTERN, peer):
         raise ValueError('无效的 Mac 回连身份')
-    return control / 'devices' / peer if peer.startswith('b-') else control
+    return control / 'devices' / peer if peer.startswith(('b-', 'm')) else control
 
 
 def project_binding(project, peer):
     """Only the bridge needs the device label. Scope the CLI's binding to one project."""
-    if peer.startswith(('a-', 'b-')):
+    if '-' in peer:
         return hashlib.sha256(peer.encode() + b'\0' + project).hexdigest()
     return peer
 
 
 def project_mount(control, project, peer):
-    """Both devices use projects/<hash>. A keeps its original path for --continue."""
-    if peer.startswith('b-'):
+    """All devices use projects/<hash>. A keeps its original path for --continue."""
+    if peer.startswith(('b-', 'm')):
         project = project_binding(project, peer).encode() + b'\0' + project
+        if peer.startswith('m'):
+            project = peer.partition('-')[0].encode() + b'-\0' + project
     return control / 'projects' / hashlib.sha256(project).hexdigest()
 
 
@@ -560,6 +563,13 @@ def probe_mount(session):
     return None
 
 
+def run_mount(argv, env):
+    # sshfs starts its SFTP connection before daemonizing. Keep both outside
+    # the first window's terminal session so other windows retain open handles.
+    return subprocess.run(argv, stdin=subprocess.DEVNULL, text=True, capture_output=True,
+                          timeout=35, env=env, start_new_session=True)
+
+
 def mount_project(project, session, peer):
     """Keep cwd/history stable. Only the mount source changes when the peer changes."""
     key = session.name
@@ -617,14 +627,10 @@ def mount_project(project, session, peer):
                        MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session))
             env['CVM_GRANT'] = env['CVM_GRANT'].partition('.')[0]
             alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
-            # sshfs starts its first SFTP connection before it daemonizes.
-            # Detach both from the first window's TTY. Reconnecting after a
-            # hangup would invalidate other windows' open file handles.
-            mounted = subprocess.run(
-                ['/usr/bin/sshfs', alias + ':' + project, str(session), '-o', ','.join(options)],
-                stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, env=env,
-                start_new_session=True,
-            )
+            if peer.startswith('m'):
+                alias += '-' + peer[1:].partition('-')[0]
+            mounted = run_mount(['/usr/bin/sshfs', alias + ':' + project, str(session),
+                                 '-o', ','.join(options)], env)
             if mounted.returncode:
                 if 'contain_symlinks' in mounted.stderr:
                     raise RuntimeError('无法启用 contain_symlinks，请按 docs/setup-vps.md 核对 SSHFS。'
@@ -714,6 +720,43 @@ def session_env(environ, wrappers, project=None, mount=None):
         path.insert(0, wrappers)
     env['PATH'] = ':'.join(path)
     return env
+
+
+def registered_processes(control, proc=Path('/proc')):
+    """Return only verified process paths grouped by device. No other Mac's project data."""
+    folders = [control]
+    devices = control / 'devices'
+    if devices.is_symlink():
+        raise OSError('设备记录目录异常。')
+    try:
+        folders.extend(path for path in devices.iterdir() if re.fullmatch(PEER_PATTERN, path.name))
+    except FileNotFoundError:
+        pass
+    by_device = {}
+    for folder in folders:
+        records = folder / 'session-pids'
+        if folder.is_symlink() or records.is_symlink():
+            raise OSError('会话记录目录异常。')
+        try:
+            entries = list(records.iterdir())
+        except FileNotFoundError:
+            continue
+        for entry in entries:
+            match = re.fullmatch(r'([1-9][0-9]*)-[0-9a-f]{32}', entry.name)
+            if not match:
+                continue
+            process = proc / match[1]
+            try:
+                if process.stat().st_uid != os.geteuid():
+                    continue
+                fields = (process / 'environ').read_bytes().split(b'\0')
+            except (FileNotFoundError, ProcessLookupError):
+                if process.exists():
+                    raise OSError('无法核实登记进程。')
+                continue
+            if b'CVM_SESSION_ID=' + entry.name.encode() in fields:
+                by_device.setdefault(folder, []).append(process)
+    return by_device
 
 
 def active_sessions(control, proc=Path('/proc'), *, prune=False, peer='', source=None, observed=None):

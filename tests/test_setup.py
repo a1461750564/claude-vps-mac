@@ -152,7 +152,7 @@ def private_projects(project):
                     mock.patch.object(server, 'check_access') as access:
                 with self.assertRaisesRegex(ValueError, '挂载'):
                     server.remote(req)
-                mounts.write_text('')
+                mounts.write_text('1 1 0:1 / / rw - ext4 root rw\n')
                 self.assertEqual(server.remote(req), {'ok': True, 'pidfd': True})
                 with self.assertRaisesRegex(ValueError, '登记'):
                     server.remote(dict(req, peer=dict(PEER, user='other')))
@@ -537,7 +537,8 @@ class Wizard(unittest.TestCase):
         if action == 'status':
             self.actions.append(action)
             return subprocess.CompletedProcess([], 0, json.dumps(dict(
-                commit=data['commit'], pending=None, files={'bridge': '正常'},
+                commit='docs-only', installed_at='now', pending=None,
+                files={entry['path']: '正常' for entry in data['files']},
                 matches_repository=self.report.get('matches', True))), '')
         self.assertEqual(action, 'setup')
         if data['action'] in ('inspect', 'prepare', 'add-mac'):

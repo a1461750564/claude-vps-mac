@@ -1,4 +1,5 @@
 #!/usr/bin/python3
+# cvm: numbered-mac-registration-v1
 """Run project commands on the registered Mac through a pinned SSH connection."""
 import hashlib
 import ipaddress
@@ -17,7 +18,7 @@ SETTINGS = pathlib.Path.home() / '.claude/settings.json'
 SSH = ['/usr/bin/ssh', '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10', '-o', 'ForwardAgent=no']
 SSH_CONFIG = pathlib.Path.home() / '.ssh/config'
 TAILNET = ipaddress.ip_network('100.64.0.0/10')
-ALIASES = {'': 'mac-project', 'a-': 'mac-project', 'b-': 'mac-project-2'}
+EXTRA = r'(?:[3-9]|[1-9][0-9]+)'
 
 
 def tool_environment():
@@ -43,15 +44,33 @@ def unique_keys(pairs):
 
 
 def peer_slot(identity):
-    return identity[:2] if identity[:2] in ALIASES else ''
+    return identity.partition('-')[0] + '-' if '-' in identity else ''
+
+
+def alias_for(slot):
+    if not slot or slot == 'a-':
+        return 'mac-project'
+    return 'mac-project-' + ('2' if slot == 'b-' else slot[1:-1])
+
+
+def devices_for(data):
+    if not isinstance(data, dict):
+        raise ValueError('无效的 Mac 登记')
+    if 'transport' in data:
+        if any(k in ('primary', 'secondary') or k.startswith('mac-') for k in data):
+            raise ValueError('不能混用单机和多机登记')
+        return {'': data}
+    devices = {'a-': data['primary'], 'b-': data['secondary']}
+    for key in data.keys() - {'primary', 'secondary'}:
+        if not re.fullmatch('mac-' + EXTRA, key):
+            raise ValueError('无效的 Mac 登记编号')
+        devices['m' + key[4:] + '-'] = data[key]
+    return devices
 
 
 def select_mac(data, peer):
     """Only sshd's original connection selects a new session. Tools inherit its binding."""
-    dual = 'primary' in data or 'secondary' in data
-    if dual and set(data) != {'primary', 'secondary'}:
-        raise ValueError('双 Mac 需要且仅允许 primary 和 secondary 两项登记')
-    devices = {'a-': data['primary'], 'b-': data['secondary']} if dual else {'': data}
+    devices = devices_for(data)
     sources = {}
     for slot, device in devices.items():
         user, home, address = device['user'], device['home'], device['tailscale_ip']
@@ -60,11 +79,11 @@ def select_mac(data, peer):
                 and ipaddress.IPv4Address(address) in TAILNET):
             raise ValueError('需要 Tailscale 地址、用户名和绝对 home 路径')
         if address in sources:
-            raise ValueError('两台 Mac 的 Tailscale 地址不能相同')
+            raise ValueError('Mac 的 Tailscale 地址不能重复')
         sources[address] = slot
 
     connection = os.environ.get('SSH_CONNECTION', '').split()
-    if dual:
+    if len(devices) > 1:
         if peer is None and any(os.environ.get(k) for k in ('MAC_PROJECT_DIR', 'MAC_PROJECT_MOUNT', 'CVM_SESSION_ID')):
             raise ValueError('项目会话缺少 Mac 身份')
         if peer is not None:
@@ -75,10 +94,14 @@ def select_mac(data, peer):
             # its actual SSH target in registration() before executing anything.
             root = STATE.parent.resolve() / 'projects'
             mount = os.environ.get('MAC_PROJECT_MOUNT')
-            if mount == str(root / hashlib.sha256(project.encode()).hexdigest()):
-                slot = 'a-'
-            elif mount == str(root / hashlib.sha256((peer + '\0' + project).encode()).hexdigest()):
-                slot = 'b-'
+            # The CLI inherits only opaque digests. Derive a candidate without
+            # running ssh -G per device, then revalidate the binding below.
+            for slot in devices:
+                key = project if slot == 'a-' else peer + '\0' + project
+                if slot.startswith('m'):
+                    key = slot + '\0' + key
+                if mount == str(root / hashlib.sha256(key.encode()).hexdigest()):
+                    break
             else:
                 raise ValueError('Mac 身份与项目挂载不匹配，未执行命令')
     else:
@@ -119,7 +142,7 @@ def registration(data=None):
         user, home, address = data['user'], data['home'], data['tailscale_ip']
     except (OSError, KeyError, TypeError, ValueError) as error:
         raise SystemExit('Mac 登记文件 mac-connection.json 无效：%s' % error)
-    alias = ALIASES[slot]
+    alias = alias_for(slot)
     try:
         config = subprocess.run([*ssh_options(slot), '-G', alias], stdin=subprocess.DEVNULL,
                                 capture_output=True, text=True, timeout=5)
@@ -434,7 +457,7 @@ def main(proposed=None):
         remote = shlex.join(['cvm-watch-v1:' + args[1], user, home])
         os.execv(SSH[0], [ssh[0], '-o', 'ControlPath=none', '-o', 'ControlMaster=no', '-o', 'ControlPersist=no',
                           '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
-                          *ssh[1:], ALIASES[slot], remote])
+                          *ssh[1:], alias_for(slot), remote])
     token = os.environ.get('CVM_GRANT', '')
     if not re.fullmatch(r'[0-9a-f]{64}|(?:w-)?[0-9a-f]{64}\.[0-9a-f]{32}', token):
         raise SystemExit('缺少 Mac 目录授权，请从 Mac 项目目录重新启动。')
@@ -449,7 +472,7 @@ def main(proposed=None):
         user, home, identity = registration()
         slot = peer_slot(identity)
         os.execv(SSH[0], [*ssh_options(slot), '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
-                          ALIASES[slot], shlex.join(['cvm-sftp-v2:' + token, user, home, project])])
+                          alias_for(slot), shlex.join(['cvm-sftp-v2:' + token, user, home, project])])
     if not (action == 'check' and len(args) <= 1 or action in ('exec', 'search') and len(args) == 2):
         raise SystemExit('Usage: mac-project check [PROJECT] | mac-project exec|search /absolute/project/path "command"')
     if args:
@@ -474,7 +497,7 @@ def main(proposed=None):
     options = ssh_options(slot)
     if os.environ.get('CVM_SESSION_ID'):
         options += ['-o', 'ControlMaster=no', '-o', 'ControlPersist=no']
-    os.execv(SSH[0], [*options, ALIASES[slot], remote])
+    os.execv(SSH[0], [*options, alias_for(slot), remote])
 
 
 if __name__ == '__main__':

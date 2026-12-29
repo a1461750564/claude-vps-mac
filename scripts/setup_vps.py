@@ -225,9 +225,9 @@ def verify_peer(source, proposed, project):
     if existing is not None:
         actual = json.loads(existing, object_pairs_hook=unique_keys)
         require(isinstance(actual, dict) and not {'primary', 'secondary'}.intersection(actual),
-                '已有双 Mac 登记，勿重复初始化。维护请用 upgrade，第二台请用 setup --add-mac。')
+                '已有多台 Mac 登记，勿重复初始化。维护请用 upgrade，接入请用 setup --add-mac。')
         require(all(actual.get(k) == v for k, v in proposed.items()),
-                '已有 mac-connection.json 与本次 Mac 不符，未替换。接入第二台请用 setup --add-mac。')
+                '已有 mac-connection.json 与本次 Mac 不符，未替换。接入其他 Mac 请用 setup --add-mac。')
     check_access(source, proposed, proposed, project)
     return existing is None
 
@@ -261,16 +261,32 @@ def add_mac(request):
     actual = json.loads(raw, object_pairs_hook=unique_keys)
     require(isinstance(actual, dict), '请核对已有 mac-connection.json。')
     peer = request['peer']
-    new = 'secondary' not in actual and 'primary' not in actual
-    if new:
-        require(actual.get('tailscale_ip') != peer['tailscale_ip'], '请在第二台 Mac 运行 --add-mac。')
-        registration = {'primary': actual, 'secondary': peer}
+    if 'transport' in actual:
+        require(actual.get('tailscale_ip') != peer['tailscale_ip'], '请在另一台 Mac 运行 --add-mac。')
+        slot, registration, new = 'b-', {'primary': actual, 'secondary': peer}, True
     else:
-        require(actual.get('secondary') == peer, '第二台 Mac 已登记或登记不完整，未替换。')
-        registration = actual
-    identity = check_access(request['bridge'], registration, peer, request['project'])
-    require(identity and re.fullmatch('b-[0-9a-f]{64}', identity), '未确认第二台 Mac 的回连身份。')
-    plan = {'new_peer': new, 'registration_hash': fingerprint(raw), 'identity': identity}
+        require({'primary', 'secondary'} <= actual.keys() and
+                all(isinstance(value, dict) for value in actual.values()), '请核对已有多机登记。')
+        existing = next((name for name, item in actual.items()
+                         if item.get('tailscale_ip') == peer['tailscale_ip']), None)
+        if existing:
+            require(existing != 'primary' and actual[existing] == peer, '当前地址已登记其他账号，未替换。')
+            slot = 'b-' if existing == 'secondary' else 'm' + existing[4:] + '-'
+            registration, new = actual, False
+        else:
+            # Keep existing identifiers stable even if a later device is retired.
+            indices = [int(k[4:]) for k in actual if re.fullmatch('mac-[1-9][0-9]*', k)]
+            index = max([2, *indices]) + 1
+            slot = 'm%d-' % index
+            registration, new = dict(actual, **{'mac-%d' % index: peer}), True
+    alias = 'mac-project-' + ('2' if slot == 'b-' else slot[1:-1])
+    try:
+        identity = check_access(request['bridge'], registration, peer, request['project'])
+    except ValueError as error:
+        raise ValueError('请先核对 VPS 回连别名 %s。%s' % (alias, error)) from error
+    require(identity and re.fullmatch(slot + '[0-9a-f]{64}', identity),
+            '未确认新 Mac 的回连身份，未替换。请核对 ' + alias)
+    plan = {'new_peer': new, 'registration_hash': fingerprint(raw), 'identity': identity, 'alias': alias}
     if request['action'] == 'add-plan':
         return plan
     require(all(request.get(k) == v for k, v in plan.items()), '回连登记或 SSH 目标已变化，请重新预检。')
@@ -285,8 +301,10 @@ def add_mac(request):
             fcntl.flock(directory, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as error:
             raise ValueError('项目会话正在启动，未切换登记。请先退出会话。') from error
-        require(not runpy.run_path(str(launcher))['active_sessions'](control),
-                'Mac A 仍有活跃项目会话，未切换登记。请用 /exit 退出后重试。')
+        require(fingerprint(read_file(REGISTRATION)) == plan['registration_hash'] and
+                fingerprint(read_file(launcher)) == request['launcher_hash'], '登记或启动器已变化，请重新预检。')
+        require(not runpy.run_path(str(launcher))['registered_processes'](control),
+                '仍有活跃项目会话，未切换登记。请在对应的 Mac 用 /exit 退出后重试。')
         require_unmounted(control)
         return {'backup': save(REGISTRATION, raw, registration)}
     finally:
@@ -455,7 +473,12 @@ def settings_step(action, request, facts):
 
 
 def require_unmounted(control):
-    for line in MOUNTINFO.read_text().splitlines():
+    rows = MOUNTINFO.read_text().splitlines()
+    require(rows, '无法核实 VPS 挂载表，停止维护。')
+    for line in rows:
+        left, separator, right = line.partition(' - ')
+        require(separator and len(left.split()) >= 6 and left.split()[4].startswith('/') and len(right.split()) >= 3,
+                '无法核实 VPS 挂载表，停止维护。')
         point = Path(re.sub(r'\\([0-7]{3})', lambda m: chr(int(m[1], 8)), line.split()[4]))
         require(not any(point.is_relative_to(control / name) for name in ('projects', 'devices')),
                 '仍有项目挂载，请按 docs/operations.md 退出会话并正常卸载 ' + str(point))
@@ -507,6 +530,8 @@ def remote(request):
     os.environ.pop('CVM_GRANT', None)
     action = request['action']
     if action == 'detach':
+        require(request.get('dry_run') is True or globals().get('GUARDED_DETACH') is True,
+                '撤销设置需要与卸载共用维护锁。')
         return detach(request)
     if action == 'environment':
         return check_environment()

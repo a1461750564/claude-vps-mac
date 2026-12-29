@@ -56,7 +56,7 @@ Mac 把临时记录放在当前用户私有的 `~/.local/state/claude-mac/grants
 
 ### 本机开发工具
 
-每个项目的第一个窗口启动时识别本机工具，不运行这些工具。普通命令的 PATH 先查原有系统和 Homebrew 目录，再查项目专用的 `tools/`。同项目多窗口共用这份结果。安装、升级或切换版本后，退出该项目的所有窗口再打开。两台 Mac 各自识别。
+每个项目的第一个窗口启动时识别本机工具，不运行这些工具。普通命令的 PATH 先查原有系统和 Homebrew 目录，再查项目专用的 `tools/`。同项目多窗口共用这份结果。安装、升级或切换版本后，退出该项目的所有窗口再打开。每台 Mac 各自识别。
 
 | 安装方式 | 识别范围 |
 | --- | --- |
@@ -140,7 +140,7 @@ no-port-forwarding,no-agent-forwarding,no-X11-forwarding ssh-ed25519 __MAC_SESSI
 
 ## 4. 准备启动器配置
 
-[两台 Mac 共用 VPS](deploy.md#接入第二台-mac)时，两份 `tailscale_host` 都填 VPS 的私网 IPv4。各自的日常 SSH 使用本机密钥。VPS 按 SSH 来源自动回连，启动器无需填写 Mac 地址或设备编号。单机和双机都只接受已登记的私网来源。
+[多台 Mac 共用 VPS](deploy.md#接入更多-mac)时，每台的 `tailscale_host` 都填 VPS 的私网 IPv4。各自的日常 SSH 使用本机密钥。VPS 按 SSH 来源自动回连，启动器无需填写 Mac 地址或设备编号。只接受已登记的私网来源。
 
 首次使用[部署向导](deploy.md#使用向导)可跳过手动建文件，仍需用下方 SSH 命令验证管理入口。向导仅在文件缺失且确认安装时创建它。
 

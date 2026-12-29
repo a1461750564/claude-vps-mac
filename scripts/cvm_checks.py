@@ -66,14 +66,97 @@ def memory(path=Path('/proc/meminfo')):
     return None
 
 
+def resource_limits(sample, proc=Path('/proc'), root=Path('/sys/fs/cgroup')):
+    """Bound the host snapshot by the current SSH process's cgroup v2 hierarchy."""
+    available, total = sample
+    cores = float(len(os.sched_getaffinity(0)))
+    group = next(line[3:] for line in (proc / 'self/cgroup').read_text().splitlines() if line.startswith('0::/'))
+    check('..' not in Path(group).parts, '无法核对资源限制。')
+    path = root / group.lstrip('/')
+    check(path.is_dir() and (root / 'cgroup.controllers').is_file(), '缺少 cgroup v2 资源信息。')
+    while path != root:
+        if (path / 'memory.max').exists():
+            maximum = (path / 'memory.max').read_text().strip()
+            if maximum != 'max':
+                limit = int(maximum)
+                used = int((path / 'memory.current').read_text())
+                total = min(total, limit // 1048576)
+                available = min(available, max(0, limit - used) // 1048576)
+        if (path / 'cpu.max').exists():
+            quota, period = (path / 'cpu.max').read_text().split()
+            if quota != 'max':
+                cores = min(cores, int(quota) / int(period))
+        path = path.parent
+    return available, total, cores
+
+
+def mosh_free():
+    if not shutil.which('mosh-server'):
+        return 0
+    try:
+        ports = set()
+        result = subprocess.run(['ss', '-Hlun', 'sport', 'ge', ':60001', 'and', 'sport', 'le', ':60004'],
+                                text=True, capture_output=True, timeout=3, check=True)
+        for line in result.stdout.splitlines():
+            port = int(line.split()[3].rsplit(':', 1)[1])
+            if not 60001 <= port <= 60004:
+                return None
+            ports.add(port)
+        return 4 - len(ports)
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return None
+
+
+def headroom(available, total, cores, load, peak):
+    """Advisory, never a gate. Avoid extrapolating from an idle host."""
+    reserve = max(256, (total + 4) // 5)
+    if load >= cores or available <= reserve:
+        return 0
+    if peak is None:
+        return None if available >= 512 else 0
+    # Per-window main-process high water mark plus room for SSHFS, children
+    # and short spikes. Recheck after each addition, especially on small VPSs.
+    budget = max(512, (peak * 3 + 1) // 2)
+    return min((available - reserve) // budget, max(1, int(cores - load)))
+
+
+def capacity(launcher, bridge, control, sample, *, local_count=0):
+    """Only aggregate counts cross the wire. Include pending windows in resource use."""
+    result = {'mosh_free': mosh_free()}
+    try:
+        data = json.loads((control / 'mac-connection.json').read_text(), object_pairs_hook=bridge['unique_keys'])
+        devices = bridge['devices_for'](data)
+        groups = launcher['registered_processes'](control)
+        processes = [p for group in groups.values() for p in group]
+        check(local_count <= len(set(processes)) == len(processes) and len(groups) <= len(devices), '会话记录不一致。')
+        result.update(registered=len(devices), running=len(groups), sessions=len(processes))
+        available, total, cores = resource_limits(sample)
+        load = os.getloadavg()[0]
+        peaks = []
+        for process in processes:
+            lines = (process / 'status').read_text().splitlines()
+            peak = next(int(line.split()[1]) for line in lines if line.startswith('VmHWM:'))
+            check(peak > 0, '缺少会话内存峰值。')
+            peaks.append((peak + 1023) // 1024)
+        peak = max(peaks, default=None)
+        result.update(available=available, total=total, cores=cores, load=load, peak=peak,
+                      extra=headroom(available, total, cores, load, peak))
+    except (OSError, AttributeError, KeyError, IndexError, TypeError, ValueError, StopIteration, ZeroDivisionError):
+        pass  # No numeric estimate if the metrics or registration could not be verified.
+    return result
+
+
 def session_report(checksums):
     sessions = None
     summary = None
+    sample = memory()
+    metrics = None
     if verified(LAUNCHER, checksums) and verified(BRIDGE, checksums):
         launcher = runpy.run_path(LAUNCHER)
         # Resolve the sshd source locally. Listing sessions needs no outgoing SSH or mount.
         try:
-            _, _, peer = runpy.run_path(BRIDGE)['registration']()
+            bridge = runpy.run_path(BRIDGE)
+            _, _, peer = bridge['registration']()
         except SystemExit as error:
             raise ValueError(str(error)) from error
         control = (HOME / 'claude-vps-mac').resolve()
@@ -83,6 +166,9 @@ def session_report(checksums):
         except OSError:
             observed = None
         sessions = launcher['active_sessions'](control, peer=peer, observed=observed)
+        metrics = capacity(launcher, bridge, control, sample, local_count=len(sessions))
+        if observed is None or any(row.get('state') != 'current' for row in sessions):
+            metrics.pop('extra', None)
         if observed is not None:
             points = set(observed)
             active = {launcher['project_mount'](control, os.fsencode(row['project']), peer)
@@ -94,7 +180,7 @@ def session_report(checksums):
         else:
             for row in sessions:
                 row['state'] = 'unknown'
-    return {'sessions': sessions, 'mounts': summary, 'memory': memory()}
+    return {'sessions': sessions, 'mounts': summary, 'memory': sample, 'capacity': metrics}
 
 
 def routing_matcher():
@@ -116,7 +202,7 @@ def connection(checksums, token=''):
     if verified(BRIDGE, checksums):
         try:
             lines = invoke([BRIDGE, 'check'], env=dict(os.environ, CVM_GRANT=token)).splitlines()
-            peers = [line[6:] for line in lines if re.fullmatch(r'peer: (?:[ab]-)?[0-9a-f]{64}', line)]
+            peers = [line[6:] for line in lines if re.fullmatch(r'peer: (?:(?:[ab]|m(?:[3-9]|[1-9][0-9]+))-)?[0-9a-f]{64}', line)]
             scopes = [line[7:] for line in lines if re.fullmatch(r'scope: [0-9a-f]{64}', line)]
             if 'system: Darwin' in lines and len(peers) == len(scopes) == 1:
                 result.update(mac=True, peer=peers[0], scope=scopes[0])
@@ -967,6 +1053,14 @@ def deep(request):
         os.close(directory)
 
 
+def check_mount_launch(launcher):
+    # Probe the same spawn path used for SSHFS without starting a second mount.
+    probe = launcher['run_mount']([sys.executable, '-I', '-S', '-c',
+                                   'import os; print(int(os.getsid(0) == os.getpid()))'], os.environ)
+    check(probe.returncode == 0 and probe.stdout.strip() == '1',
+          '挂载进程未脱离首个终端，关闭该窗口可能中断其他窗口。')
+
+
 def deep_locked(request, control):
     project, token = request['project'], request['token']
     check(re.fullmatch('[0-9a-f]{32}', token) and Path(project).name == 'cvm-check-' + token,
@@ -978,6 +1072,7 @@ def deep_locked(request, control):
     session = launcher['project_mount'](control, project.encode(), request['peer'])
     binding = launcher['project_binding'](project.encode(), request['peer'])
     check_session_commands(launcher)
+    check_mount_launch(launcher)
     check(session.parent == control / 'projects'
           and re.fullmatch('[0-9a-f]{64}', session.name) and re.fullmatch('[0-9a-f]{64}', binding),
           '项目工作目录或会话标识含设备标签。')

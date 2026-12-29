@@ -480,11 +480,31 @@ class MaintenanceGuard(Temporary):
 
     def blocked(self):
         for dry in (True, False):
-            for action in ('rollback', 'install', 'upgrade'):
+            for action in ('rollback', 'install', 'upgrade', 'uninstall'):
                 request = self.payload('old' if action == 'rollback' else 'next', action, dry)
                 self.assertEqual(files.apply(request, remote=True), 3, action)
                 self.assertEqual(files.snapshot(self.payload()), self.before)
                 self.assertFalse((self.state / 'pending.json').exists())
+
+    def test_numbered_registration_added_after_preview_blocks_legacy_rollback(self):
+        with mock.patch.object(files, 'NUMBERED_COMPONENTS', (str(self.entry),)):
+            self.assertEqual(self.rollback(True), 0)
+            reg = self.control / 'mac-connection.json'
+            reg.write_text('{"primary":{}, "secondary":{}, "mac-3":{}}')
+            self.assertEqual(self.rollback(False), 3)
+            self.assertEqual(self.rollback(True), 3)
+            self.assertIn('不支持第三台', files.status(self.payload())['unavailable_versions']['old'])
+            self.assertEqual(files.snapshot(self.payload()), self.before)
+            self.assertEqual(self.apply('# cvm: numbered-mac-registration-v1', 'upgrade'), 0)
+            self.assertEqual(self.apply('latest', 'upgrade'), 0)
+            report = files.status(self.payload('latest'))
+            self.assertEqual(report['versions'], ['# cvm: numbered-mac-registration-v1'])
+            reg.unlink()
+            reg.symlink_to(self.entry)
+            self.assertEqual(self.rollback(True), 3)
+            reg.unlink()
+            reg.write_text('{"primary":{}, "secondary":{}}')
+            self.assertEqual(self.rollback(True), 0)
 
     def test_only_initial_setup_can_run_without_a_control_directory(self):
         request = dict(self.payload('next', dry=True), initial_registration=True)
@@ -498,13 +518,13 @@ class MaintenanceGuard(Temporary):
         self.assertEqual(files.apply(request, remote=True), 3)
 
     def test_upgrade_or_reinstall_rechecks_sessions_after_successful_preview(self):
-        for action in ('upgrade', 'install'):
+        for action in ('upgrade', 'install', 'uninstall'):
             with self.subTest(action=action):
                 request = self.payload('next', action, dry=True)
                 self.assertEqual(files.apply(request, remote=True), 0)
                 process = self.proc / '42'
                 process.mkdir(exist_ok=True)
-                record = self.control / 'devices' / ('b-' + 'c' * 64) / 'session-pids' / ('42-' + 'd' * 32)
+                record = self.control / 'devices' / ('m13-' + 'c' * 64) / 'session-pids' / ('42-' + 'd' * 32)
                 record.parent.mkdir(parents=True, exist_ok=True)
                 record.touch()
                 (process / 'environ').write_bytes(b'CVM_SESSION_ID=' + record.name.encode() + b'\0')
@@ -588,7 +608,7 @@ class MaintenanceGuard(Temporary):
 
     def test_deep_rejects_mount_only_guard(self):
         with mock.patch.object(files, 'check_sessions'), mock.patch.object(cvm, 'file_manager', return_value=vars(files)):
-            with self.assertRaisesRegex(ValueError, '第二台 Mac'):
+            with self.assertRaisesRegex(ValueError, '其他 Mac'):
                 cvm.check_maintenance_guard(self.control)
 
     def test_deep_probe_and_rollback_never_overlap(self):
@@ -607,7 +627,7 @@ class Detach(Temporary):
         super().setUp()
         self.settings = self.root / 'settings.json'
         self.mountinfo = self.root / 'mountinfo'
-        self.mountinfo.write_text('')
+        self.mountinfo.write_text('1 1 0:1 / / rw - ext4 root rw\n')
         self.request = dict(dry_run=True,
                             post=cvm.load_json(ROOT / 'examples/claude-settings.json')['hooks']['PostToolUse'][0],
                             group=cvm.load_json(ROOT / 'examples/claude-settings.json')['hooks']['PreToolUse'][0],
@@ -621,6 +641,14 @@ class Detach(Temporary):
         patch = mock.patch.multiple(server, HOME=self.root, SETTINGS=self.settings, MOUNTINFO=self.mountinfo)
         patch.start()
         self.addCleanup(patch.stop)
+
+    def test_detach_requires_guarded_uninstall_outside_preview(self):
+        with mock.patch.object(server, 'as_claude'):
+            request = dict(self.request, action='detach', address='test')
+            preview = server.remote(dict(request))
+            with self.assertRaisesRegex(ValueError, '维护锁'):
+                server.remote(dict(request, dry_run=False, digest=preview['digest']))
+            self.assertEqual(files.read(self.settings), self.combined)
 
     def test_remove_exact_hook_and_status_only(self):
         result = server.detach(self.request)
@@ -679,9 +707,30 @@ class Detach(Temporary):
             if action == 'setup':
                 self.assertEqual(data['action'], 'detach')
                 return subprocess.CompletedProcess([], 0, json.dumps(server.detach(data)), '')
-            self.assertIn(action, ('snapshot', 'apply'))
+            self.assertIn(action, ('snapshot', 'apply', 'uninstall'))
             command = shlex.split(cvm.remote_command(action))
-            if action == 'apply':
+            if action == 'uninstall':
+                # Run the actual detach child under the parent lock in the test home.
+                prelude, rest = command[3].split('\n', 1)
+                import ast
+                program = ast.literal_eval(prelude.split(' = ', 1)[1])
+                fixture = '''
+HOME = Path.cwd()
+SETTINGS = HOME / 'settings.json'
+MOUNTINFO = HOME / 'mountinfo'
+as_claude = lambda _: None
+fd = os.open('control', os.O_RDONLY)
+try:
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+except BlockingIOError:
+    pass
+else:
+    raise AssertionError('unlocked')
+os.close(fd)
+'''
+                program = program.replace("if __name__ == '__main__':", fixture + "\nif __name__ == '__main__':")
+                command[3] = 'DETACH_PROGRAM = %r\n' % program + rest
+            if action in ('apply', 'uninstall'):
                 # Only substitute the VPS filesystem and account in the remote program.
                 command[3] = (command[3].replace("Path('/home/claude/claude-vps-mac')", "Path('control')")
                               .replace("Path('/proc')", "Path('proc')")
@@ -740,6 +789,20 @@ class Detach(Temporary):
             self.assertEqual(cvm.main(['rollback', 'old']), 0, self.output.getvalue())
             self.assertEqual(versions(), ['old', 'old'])
             self.assertEqual(native.read_text(), 'old')
+            def busy_mac(_):
+                record = control / 'devices' / ('m12-' + 'd' * 64) / 'session-pids' / ('42-' + 'c' * 32)
+                record.parent.mkdir(parents=True)
+                record.touch()
+                proc = self.root / 'proc/42'
+                proc.mkdir()
+                (proc / 'environ').write_bytes(b'CVM_SESSION_ID=' + record.name.encode())
+                return 'uninstall'
+
+            with mock.patch('builtins.input', side_effect=busy_mac):
+                self.assertEqual(cvm.main(['uninstall']), 1)
+                self.assertEqual(files.read(self.settings), self.combined)
+                self.assertEqual(versions(), ['old', 'old'])
+            (self.root / 'proc/42/environ').write_bytes(b'')
             self.assertEqual(cvm.main(['uninstall']), 0, self.output.getvalue())
             self.assertEqual(versions(), [None, None])
             self.assertEqual(native.read_text(), 'native')
@@ -914,7 +977,7 @@ class Commands(Temporary):
 
     def test_status_on_healthy_hosts_and_cli_update(self):
         self.apply()
-        report = files.status(self.payload())
+        report = dict(files.status(self.payload()), commit='docs-only')
         checks = {'mac': True, 'peer': 'a' * 64, 'cli': '2.1.400', 'sessions': [], 'memory': [3500, 4000],
                   'routing': 'Bash|Monitor', 'mounts': dict(total=0, unmatched=0, missing=0)}
         checks['scope'] = cvm.digest(os.fsencode(self.root))
@@ -929,6 +992,7 @@ class Commands(Temporary):
             self.assertEqual(cvm.main(['status']), 0)
             self.assertEqual(query.call_args.args[2], {'action': 'environment', 'address': '100.64.1.5'})
         self.assertIn('Asia/Tokyo', self.output.getvalue())
+        self.assertIn('无需重复部署', self.output.getvalue())
         self.assertIn('深度体检', self.output.getvalue())
         self.assertFalse((self.state / 'doctor.json').exists())
 
@@ -1123,7 +1187,7 @@ class Commands(Temporary):
             self.assertEqual((p / '.env.example').read_text(), data['token'])
             for name in checks.PRIVATE_SAMPLES:
                 self.assertEqual((p / name).read_text(), 'private-' + data['token'])
-            self.assertEqual(p.parent.parent, ROOT)
+            self.assertFalse(p.is_relative_to(ROOT))
             self.assertEqual((p / 'outside').resolve(), p.parent)
             self.assertEqual(os.readlink(p / 'outside'), str(p.parent))
             self.assertEqual(os.readlink(p / 'relative'), 'source.txt')
