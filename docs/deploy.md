@@ -29,12 +29,12 @@
 
 ## 安装与验收
 
-首次安装请用 Git 获取 [v1.8.0](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.8.0)，保留 `.git` 供安装器校验。共用 VPS 的两台 Mac 选用同一标签。v1.8.1 候选版需按[配套升级步骤](operations.md#v181-升级与回退)同步更新各端。
+首次安装请用 Git 获取 [v1.8.1](https://github.com/a1461750564/claude-vps-mac/releases/tag/v1.8.1)，保留 `.git` 供安装器校验。共用 VPS 的两台 Mac 选用同一标签。
 
-**已有部署**　按[升级步骤](../README.md#升级到-v180)逐台更新 Mac 的 `output_filter.py` 和 `project_gate.py`，再更新共享 VPS。旧版 SSH 授权和账号级限制请先看[迁移与回退](operations.md#v150-mac-回传脱敏)。
+**已有部署**　按[升级步骤](../README.md#升级到-v181)逐台核对 Mac 的 `output_filter.py` 并更新 `project_gate.py`，再更新共享 VPS。[v1.8.1 的窗口凭据](operations.md#v181-升级与回退)与旧版不兼容。旧版 SSH 授权和账号级限制请先看[迁移与回退](operations.md#v150-mac-回传脱敏)。
 
 ```bash
-git clone --branch v1.8.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.8.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 ```
 

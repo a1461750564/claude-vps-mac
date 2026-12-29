@@ -4,7 +4,7 @@
 
 在 Mac 的项目目录输入 `claude`。模型请求从 VPS 发出，文件改动直接写入本地工作区。你可以继续用熟悉的编辑器查看 diff，无需同步仓库，也不用在 VPS 上重装项目依赖。
 
-[安装](#安装) · [日常使用](#日常使用) · [权限与隐私](#权限与隐私) · [升级](#升级到-v180) · [架构](docs/architecture.md) · [更新日志](CHANGELOG.md)
+[安装](#安装) · [日常使用](#日常使用) · [权限与隐私](#权限与隐私) · [升级](#升级到-v181) · [架构](docs/architecture.md) · [更新日志](CHANGELOG.md)
 
 ![Mac 通过 SSH 或 Mosh 发起会话，VPS 上的 Claude Code 通过 SSH 连回 Mac 操作项目。](docs/assets/mac-vps.webp)
 
@@ -28,10 +28,10 @@ Mac 通过 Tailscale 私网连接 VPS，终端支持 SSH 和 Mosh。VPS 再通�
 
 ### 1. 在 Mac 获取稳定版
 
-以下命令获取稳定版 v1.8.0。已有部署请看[升级步骤](#升级到-v180)。v1.8.1 仍在本地验证，切换方法见[升级和回退](docs/operations.md#v181-升级与回退)。
+以下命令获取稳定版 v1.8.1。已有部署请看[升级步骤](#升级到-v181)。
 
 ```bash
-git clone --branch v1.8.0 https://github.com/a1461750564/claude-vps-mac.git
+git clone --branch v1.8.1 https://github.com/a1461750564/claude-vps-mac.git
 cd claude-vps-mac
 scripts/cvm install mac --dry-run
 ```
@@ -109,11 +109,11 @@ scripts/cvm status
 
 **别把真实密钥写进日志。** 部分自然语句中的口令可能漏过过滤。原生 Read、搜索命中、提交说明和 `#vps` 输出也可能保留敏感原文。陌生的业务键和复杂管道里的源码可能被多隐藏。[脱敏范围与已知限制](docs/operations.md#bash-返回脱敏)
 
-## v1.8.1 本地候选版
+## v1.8.1 有哪些变化
 
 **关掉一个窗口，只清理这个窗口的任务。** 同一项目的其他窗口可以继续使用原挂载。Mac 启动器异常退出时，Mac 拒绝该窗口的新命令，并停止它正在执行的工具。VPS 收到关闭确认后，回收对应的 Claude 进程及留在该窗口私有挂载视图中的子进程。最后一个会话退出后，VPS 尝试正常卸载。
 
-每个窗口增加一条独立 SSH 连接，用于确认窗口是否还在。工具调用不增加网络往返。断网期间 VPS 会等待重连，无法保证立即清理。其他窗口仍在用共享挂载时，旧进程在退出前仍可能通过它读写文件。[核对退出状态](docs/operations.md#退出后核对挂载) · [本地测试范围](docs/validation.md#v181-窗口退出与断线恢复)
+每个窗口增加一条独立 SSH 连接，用于确认窗口是否还在。工具调用不增加网络往返。断网期间 VPS 会等待重连，无法保证立即清理。其他窗口仍在用共享挂载时，旧进程在退出前仍可能通过它读写文件。[核对退出状态](docs/operations.md#退出后核对挂载) · [双端验证记录](docs/validation.md#v181-窗口退出与断线恢复)
 
 ## v1.8.0 有哪些变化
 
@@ -128,12 +128,12 @@ scripts/cvm status
 
 已有部署先用 `scripts/cvm upgrade --dry-run` 预检。查版本和基础体检不会挂载 Mac 项目。安装后用 `scripts/cvm doctor --deep` 验证真实读写和退出清理。
 
-## 升级到 v1.8.0
+## 升级到 v1.8.1
 
-从 v1.5.0 可直接升级，无需逐版安装。**先更新每台 Mac 的两个受限入口文件，再升级共享 VPS。** `cvm upgrade` 不会替换管理员维护的文件。
+**窗口凭据格式已变化，不能混用新旧入口。** 先更新每台 Mac 的受限入口，再升级共享 VPS。`cvm upgrade` 不会替换管理员维护的文件。
 
-1. 在原版本运行 `scripts/cvm status`，备份配置和入口文件。退出所有项目会话，按[升级与回退手册](docs/operations.md#v180-升级与回退)释放空闲挂载。更早版本先核对 SSH 授权和旧版文件权限。
-2. 每台 Mac 使用同一份 `v1.8.0` 提交，按[受限入口说明](docs/setup-mac.md#动态目录沙箱)依次安装并核对 `output_filter.py`、`project_gate.py`。确认项目能使用默认值或无密钥的开发配置。
+1. 在原版本运行 `scripts/cvm status`，备份配置和入口文件。退出所有项目会话，按[升级与回退手册](docs/operations.md#v181-升级与回退)核对会话和挂载均已清理。更早版本先核对 SSH 授权和旧版文件权限。
+2. 每台 Mac 使用同一份 `v1.8.1` 代码，按[受限入口说明](docs/setup-mac.md#动态目录沙箱)核对 `output_filter.py` 并更新 `project_gate.py`。从 v1.8.0 升级时，内容一致的过滤器可保留。
 3. 第一台 Mac 运行 `scripts/cvm upgrade --dry-run`，核对后运行 `scripts/cvm upgrade`。如果还有第二台已接入的 Mac，在该机只运行 `scripts/cvm install mac --dry-run` 和 `scripts/cvm install mac`。
 4. 每台 Mac 分别运行 `scripts/cvm doctor --deep` 和 `scripts/cvm status`。确认版本一致、深检通过后，再开新会话。
 
