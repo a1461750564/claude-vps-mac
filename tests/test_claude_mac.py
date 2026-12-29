@@ -440,6 +440,17 @@ class MountHealth(unittest.TestCase):
             self.assertEqual(run.call_args.args[0][-1].split(',').count('contain_symlinks'), 1)
             enter.assert_not_called()
 
+    def test_sshfs_starts_outside_the_first_windows_terminal(self):
+        with mock.patch.object(claude_mac, 'mounts', side_effect=[{}, self.mount]), \
+                mock.patch.object(claude_mac, 'probe_mount', return_value=None), \
+                mock.patch('subprocess.run', return_value=subprocess.CompletedProcess([], 0)) as run, \
+                mock.patch('os.chdir'):
+            claude_mac.mount_project(self.project, self.session, PEER)
+        run.assert_called_once()
+        self.assertEqual(run.call_args.args[0][0], '/usr/bin/sshfs')
+        self.assertIs(run.call_args.kwargs.get('start_new_session'), True)
+        self.assertEqual(run.call_args.kwargs['stdin'], subprocess.DEVNULL)
+
     def test_reuse_healthy_mount_without_unmounting(self):
         with mock.patch.object(claude_mac, 'mounts', return_value=self.mount), \
                 mock.patch.object(claude_mac, 'needs_mount_upgrade', return_value=False), \

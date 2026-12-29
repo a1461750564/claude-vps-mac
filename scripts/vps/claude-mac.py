@@ -617,9 +617,13 @@ def mount_project(project, session, peer):
                        MAC_PROJECT_DIR=project, MAC_PROJECT_MOUNT=str(session))
             env['CVM_GRANT'] = env['CVM_GRANT'].partition('.')[0]
             alias = 'mac-project-2' if peer.startswith('b-') else 'mac-project'
+            # sshfs starts its first SFTP connection before it daemonizes.
+            # Detach both from the first window's TTY. Reconnecting after a
+            # hangup would invalidate other windows' open file handles.
             mounted = subprocess.run(
                 ['/usr/bin/sshfs', alias + ':' + project, str(session), '-o', ','.join(options)],
                 stdin=subprocess.DEVNULL, text=True, capture_output=True, timeout=35, env=env,
+                start_new_session=True,
             )
             if mounted.returncode:
                 if 'contain_symlinks' in mounted.stderr:
